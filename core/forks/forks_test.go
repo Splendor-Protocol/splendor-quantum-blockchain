@@ -269,6 +269,19 @@ func TestGenesisHashV1UnscheduledMeansNever(t *testing.T) {
 	}
 }
 
+func TestAuthPolicyEnrollmentFork(t *testing.T) {
+	if err := (Schedule{AuthPolicyEnrollV1: 2}).Validate(); err == nil {
+		t.Fatal("enrollment requires module rollback")
+	}
+	schedule := Schedule{ModuleRevertV1: 1, AuthPolicyEnrollV1: 2}
+	if err := schedule.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if schedule.Active(AuthPolicyEnrollV1, 1) || !schedule.Active(AuthPolicyEnrollV1, 2) {
+		t.Fatal("wrong enrollment activation boundary")
+	}
+}
+
 func TestLiveGenesisDoesNotScheduleGenesisHashV1(t *testing.T) {
 	for _, path := range []string{"../../genesis-production.json", "../../genesis-local.json"} {
 		raw, err := os.ReadFile(path)

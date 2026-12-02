@@ -206,3 +206,5 @@ export { SplendorClient } from './client.js';
 export { loadWasmSigner, resetWasmLoader } from './wasm-loader.js';
 export { installBrowserSessionPolicy } from './wallet/browser-session-policy.js';
 export { WasmSession } from './wallet/wasm-session.js';
+export { authPolicyDigest } from './wasm-types.js';
+export type { AuthPolicyDigestParams } from './wasm-types.js';

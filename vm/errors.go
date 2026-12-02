@@ -4,11 +4,9 @@
 //
 //   - HARD: the call could never have been meant for this chain as it stands —
 //     an unparseable envelope, an unknown module, an unknown action, or an
-//     action whose fork is not active at this height. Every one of these is
-//     statically detectable at admission, so a producer never packs one; a
-//     block that still carries one was built by a node running different rules,
-//     and the follower rejects the whole block ("unappliable tx") rather than
-//     applying it and diverging on state root later.
+//     action whose fork is not active at this height. Failure of a mandatory
+//     authorization rule, such as a fork-gated signing policy, is also HARD.
+//     A producer skips the call and a follower rejects a block carrying it.
 //   - SOFT: everything an action itself returns (insufficient balance, not
 //     owner, expired deadline, a StateDB read error, a recovered panic). Under
 //     module_revert_v1 the executor reverts the module's writes, records a
@@ -16,7 +14,7 @@
 //     account moves on instead of jamming at that nonce forever.
 //
 // Modules signal HARD by wrapping the error in HardModuleError; anything
-// unwrapped is SOFT. Keep HARD to the four classes above: a HARD error
+// unwrapped is SOFT. Keep HARD to the classes above: a HARD error
 // classified differently on two nodes is a chain split, a SOFT error is only a
 // failed receipt.
 package vm

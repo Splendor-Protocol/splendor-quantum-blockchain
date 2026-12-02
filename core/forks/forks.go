@@ -139,6 +139,8 @@ const (
 	// Schedule it (by fork extension, above the head) only once every node
 	// runs a binary that knows it. Unscheduled on live genesis.
 	GenesisHashV1 = "genesis_hash_v1"
+	// AuthPolicyEnrollV1 activates the native secondary-key enrollment action.
+	AuthPolicyEnrollV1 = "auth_policy_enroll_v1"
 )
 
 // Known lists every upgrade name this build understands.
@@ -151,6 +153,7 @@ var Known = []string{
 	MultiValidator, ModuleRevertV1, QRC20V2, QRC1155V1, ExchangeV1, VMRevertV1, BridgeV1,
 	VerifyV1, ValidatorsV1, LendingV1, OracleV1, MultisigV1, GovernanceV1, QRC721V1, QRC4626V1, MinFeeV1,
 	ModulesV2, ValidatorsAdmissionV1, BFTRoundsV1, VMGasV1, VerifyIdentityV1, VMCallV1, GenesisHashV1,
+	AuthPolicyEnrollV1,
 }
 
 // Schedule maps an upgrade name to the height at which it takes effect.
@@ -206,7 +209,7 @@ func (s Schedule) Validate() error {
 	for _, name := range []string{
 		BridgeV1, ExchangeV1, QRC1155V1, QRC20V2,
 		VerifyV1, ValidatorsV1, LendingV1, OracleV1, MultisigV1, GovernanceV1, QRC721V1, QRC4626V1,
-		ModulesV2, ValidatorsAdmissionV1, VerifyIdentityV1,
+		ModulesV2, ValidatorsAdmissionV1, VerifyIdentityV1, AuthPolicyEnrollV1,
 	} {
 		at, ok := s.At(name)
 		if !ok {
