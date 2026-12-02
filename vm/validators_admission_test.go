@@ -63,6 +63,25 @@ func TestProducerMayRegisterItself(t *testing.T) {
 	}
 }
 
+func TestValidatorSlashingIsRejectedUnderExistingForks(t *testing.T) {
+	sdb := newAdmissionState(t)
+	schedule := admissionForks(1)
+	caller, publicKey := fundedValidator(t, sdb)
+	ctx := ctxProduced(caller, caller, 1, 1, schedule)
+	if err := register(t, sdb, ctx, publicKey); err != nil {
+		t.Fatal(err)
+	}
+	data := moduleData(t, "validators", "slash", map[string]string{
+		"target": qcrypto.Address{1}.String(), "amount": "1",
+	})
+	if _, err := PreflightModuleCall(data, schedule, ctx.Height); err == nil || !strings.Contains(err.Error(), "unknown action") {
+		t.Fatalf("preflight accepted slashing: %v", err)
+	}
+	if err := DispatchModuleCall(sdb, ctx, data, &types.Receipt{}); err == nil || !IsHardModuleError(err) {
+		t.Fatalf("dispatch accepted slashing: %v", err)
+	}
+}
+
 // A stranger with the bond is refused SOFT, keeps its SPLD, and is not
 // registered. This is the C5 halt: without it that stranger would become the
 // leader set.

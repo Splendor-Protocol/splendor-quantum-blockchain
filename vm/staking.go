@@ -128,7 +128,11 @@ func (s *StakingContract) register(caller qcrypto.Address, pubKey []byte, curren
 	if len(pubKey) != qcrypto.PublicKeySize {
 		return fmt.Errorf("validators: invalid public key size")
 	}
-	derived := qcrypto.DeriveAddress(mustPub(pubKey))
+	pk, err := qcrypto.PublicKeyFromBytes(pubKey)
+	if err != nil {
+		return fmt.Errorf("validators: invalid public key: %w", err)
+	}
+	derived := qcrypto.DeriveAddress(pk)
 	if derived != caller {
 		return fmt.Errorf("validators: pubkey does not match caller")
 	}
@@ -177,10 +181,20 @@ func (s *StakingContract) register(caller qcrypto.Address, pubKey []byte, curren
 	if err := s.addIndex(caller); err != nil {
 		return err
 	}
-	total, _ := s.TotalStaked()
-	s.setBigInt(slotStakingTotalStaked, new(big.Int).Add(total, bond))
-	count, _ := s.ValidatorCount()
-	s.setBigInt(slotStakingValidatorCount, big.NewInt(int64(count+1)))
+	total, err := s.TotalStaked()
+	if err != nil {
+		return err
+	}
+	if err := s.setBigInt(slotStakingTotalStaked, new(big.Int).Add(total, bond)); err != nil {
+		return err
+	}
+	count, err := s.ValidatorCount()
+	if err != nil {
+		return err
+	}
+	if err := s.setBigInt(slotStakingValidatorCount, big.NewInt(int64(count+1))); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -226,7 +240,7 @@ func (s *StakingContract) Revoke(approver, addr qcrypto.Address) error {
 
 // IsApproved reports whether addr holds a standing approval.
 func (s *StakingContract) IsApproved(addr qcrypto.Address) (bool, error) {
-	v, err := s.stateDB.GetStorageValue(s.contract, stakingApprovalSlot(addr))
+	v, err := s.readSlot(stakingApprovalSlot(addr))
 	if err != nil {
 		return false, err
 	}
@@ -255,9 +269,14 @@ func (s *StakingContract) Unregister(caller qcrypto.Address, currentHeight uint6
 	if err := s.setValidator(rec); err != nil {
 		return err
 	}
-	count, _ := s.ValidatorCount()
+	count, err := s.ValidatorCount()
+	if err != nil {
+		return err
+	}
 	if count > 0 {
-		s.setBigInt(slotStakingValidatorCount, big.NewInt(int64(count-1)))
+		if err := s.setBigInt(slotStakingValidatorCount, big.NewInt(int64(count-1))); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -296,8 +315,13 @@ func (s *StakingContract) FinalizeExit(caller qcrypto.Address, currentHeight uin
 	if err := s.setValidator(rec); err != nil {
 		return err
 	}
-	total, _ := s.TotalStaked()
-	s.setBigInt(slotStakingTotalStaked, new(big.Int).Sub(total, bond))
+	total, err := s.TotalStaked()
+	if err != nil {
+		return err
+	}
+	if err := s.setBigInt(slotStakingTotalStaked, new(big.Int).Sub(total, bond)); err != nil {
+		return err
+	}
 	return s.removeIndex(caller)
 }
 
@@ -339,11 +363,7 @@ func (s *StakingContract) ValidatorCount() (uint64, error) {
 	return v.Uint64(), nil
 }
 
-// ListActive returns every active validator (for BFT).
-//
-// An empty index is "no validators", not an error. An unreadable index or
-// record is an error so callers fail closed instead of shrinking the set.
-func (s *StakingContract) ListActive() ([]ValidatorRecord, error) {
+func (s *StakingContract) readIndex() ([]qcrypto.Address, error) {
 	raw, err := s.readSlot(slotStakingIndex)
 	if err != nil {
 		return nil, fmt.Errorf("validators: read index: %w", err)
@@ -354,6 +374,18 @@ func (s *StakingContract) ListActive() ([]ValidatorRecord, error) {
 	var addrs []qcrypto.Address
 	if err := json.Unmarshal(raw, &addrs); err != nil {
 		return nil, fmt.Errorf("validators: decode index: %w", err)
+	}
+	return addrs, nil
+}
+
+// ListActive returns every active validator (for BFT).
+//
+// An unreadable index or record is an error so callers fail closed instead of
+// shrinking the set.
+func (s *StakingContract) ListActive() ([]ValidatorRecord, error) {
+	addrs, err := s.readIndex()
+	if err != nil {
+		return nil, err
 	}
 	var out []ValidatorRecord
 	for _, a := range addrs {
@@ -373,10 +405,9 @@ func (s *StakingContract) ListActive() ([]ValidatorRecord, error) {
 }
 
 func (s *StakingContract) addIndex(addr qcrypto.Address) error {
-	raw, _ := s.stateDB.GetStorageValue(s.contract, slotStakingIndex)
-	var addrs []qcrypto.Address
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &addrs)
+	addrs, err := s.readIndex()
+	if err != nil {
+		return err
 	}
 	for _, a := range addrs {
 		if a == addr {
@@ -392,12 +423,11 @@ func (s *StakingContract) addIndex(addr qcrypto.Address) error {
 }
 
 func (s *StakingContract) removeIndex(addr qcrypto.Address) error {
-	raw, _ := s.stateDB.GetStorageValue(s.contract, slotStakingIndex)
-	var addrs []qcrypto.Address
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &addrs)
+	addrs, err := s.readIndex()
+	if err != nil {
+		return err
 	}
-	next := addrs[:0]
+	next := make([]qcrypto.Address, 0, len(addrs))
 	for _, a := range addrs {
 		if a != addr {
 			next = append(next, a)
@@ -423,17 +453,9 @@ func (s *StakingContract) setBigInt(slot [32]byte, v *big.Int) error {
 }
 
 func (s *StakingContract) getBigInt(slot [32]byte) (*big.Int, error) {
-	b, err := s.stateDB.GetStorageValue(s.contract, slot)
-	if err != nil || len(b) == 0 {
-		return big.NewInt(0), nil
+	b, err := s.readSlot(slot)
+	if err != nil {
+		return nil, fmt.Errorf("validators: read counter: %w", err)
 	}
 	return new(big.Int).SetBytes(b), nil
-}
-
-func mustPub(b []byte) *qcrypto.PublicKey {
-	pk, err := qcrypto.PublicKeyFromBytes(b)
-	if err != nil {
-		return &qcrypto.PublicKey{}
-	}
-	return pk
 }
