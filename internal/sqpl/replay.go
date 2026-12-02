@@ -40,7 +40,7 @@ func OpenReplayStore(path string, capacity int) (*ReplayStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !stat.IsDir() || stat.Mode().Perm()&0o077 != 0 {
+	if !stat.IsDir() || worldAccessible(stat.Mode()) {
 		return nil, errors.New("replay store requires a private directory")
 	}
 	db, err := leveldb.OpenFile(path, &opt.Options{Strict: opt.StrictAll})

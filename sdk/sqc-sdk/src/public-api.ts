@@ -27,6 +27,7 @@ export { fromSPLD, toSPLD, assertSafeRpcUrl, redactRpcUrl } from './rpc.js';
 /** @deprecated Removed in the next major version. Prefer Connection / Transport. SqRpc remains the private adapter behind RpcTransport. */
 export { SqRpc } from './rpc.js';
 export type { RpcOptions } from './rpc.js';
+export type { PrivateRpcOptions } from './core/transport/sqpl.js';
 export { SqcProvider } from './provider.js';
 export type { ProviderOptions } from './provider.js';
 export { BridgeError, isBridgeError, WalletError, isWalletError, wrapUnknown, mapProviderError } from './errors.js';

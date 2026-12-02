@@ -213,6 +213,7 @@ func New(
 	s.httpServer = &http.Server{
 		Addr:         cfg.ListenAddr,
 		Handler:      s.router,
+		ErrorLog:     ListenerErrorLogger(),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  60 * time.Second,

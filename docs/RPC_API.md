@@ -344,6 +344,50 @@ This API does not expose Ethereum `finalized` / `safe` tags. What
 
 A healthy HTTP `/status` and a climbing `height` are not a valid QC.
 
+## SQPL private RPC
+
+The opt-in **Splendor Quantum Private Lane (SQPL)** exposes only four node
+routes to browser and SDK clients through an OHTTP relay and gateway:
+
+| Method | Node route |
+| --- | --- |
+| `GET` | `/balance/{address}` |
+| `GET` | `/nonce/{address}` |
+| `GET` | `/tx/{hash}/receipt` |
+| `POST` | `/tx/submit` |
+
+Clients POST sealed requests to the relay (`/sqpl/relay`); the gateway opens
+them and forwards a fresh HTTPS request to the configured **target
+authority** (the devnet node). Nothing else is proxied — no `/status`, no
+subscribe, no block explorer reads.
+
+**Receipt amounts:** On the private lane the SDK always requests
+`GET /tx/{hash}/receipt?amounts=string` so `amount` and `fee` stay exact
+decimal strings (see [Units and status codes](#units-and-status-codes)).
+
+**Client configuration:** Pin in the authenticated pilot channel (and in
+`RpcOptions.privateRpc` / `Connection`):
+
+- Relay URL (`relayUrl`, normalized to `/sqpl/relay`)
+- Gateway key config (`gatewayKeyConfig` / `SQPL_GATEWAY_KEYS_HEX` —
+  RFC 9458 `application/ohttp-keys`)
+- Target authority (`targetAuthority` — `host[:port]` of the node as seen by
+  the gateway)
+- Key expiry (`expiresAt` / `SQPL_KEY_EXPIRY`)
+- Expected chain id (`chainId` / `SQPL_CHAIN_ID`)
+
+**Errors and retries:** Inner HTTP **409** means a duplicate or replayed
+sealed envelope (relay or gateway replay store). A private **submit** whose
+outcome cannot be determined (timeout, network loss, bad OHTTP body) must be
+treated as ambiguous: the SDK throws `TX_OUTCOME_UNKNOWN`; poll
+`/tx/{hash}/receipt` with a hash you already know — **do not** auto-resubmit
+the same signed JSON. Private mode does not use `rpcUrls` failover, does not
+retry submits, and rejects `subscribe` and other routes up front.
+
+Deploy and operator notes: [`contrib/sqpl/README.md`](../contrib/sqpl/README.md).
+SDK usage: `Connection` / `SqRpc` with `privateRpc` and
+[`examples/sqpl-devnet-demo.mjs`](../sdk/sqc-sdk/examples/sqpl-devnet-demo.mjs).
+
 ## Not present
 
 - `/eth_*`, `net_*`, `web3_*`

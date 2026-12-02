@@ -5,6 +5,7 @@
  * Gateway HTTP service remains under sdk/sqc-sdk/gateway/ (no GatewayTransport class).
  */
 import type { ModuleCall } from '../module-call.js';
+import type { PrivateRpcOptions } from './sqpl.js';
 import type {
   EstimateGasRequest,
   EstimateGasResponse,
@@ -63,6 +64,8 @@ export interface Transport {
   /** Optional timeout/retries metadata for toRpcOptions. */
   readonly timeoutMs?: number;
   readonly retries?: number;
+  /** SQPL private-lane config, when this transport tunnels through an OHTTP relay. */
+  readonly privateRpc?: PrivateRpcOptions;
 
   get<T>(path: string): Promise<T>;
   post<T>(path: string, body: unknown, stickyOnSuccess?: boolean): Promise<T>;

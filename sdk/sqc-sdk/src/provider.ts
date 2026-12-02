@@ -42,6 +42,7 @@ export class SqcProvider {
       timeoutMs: this.rpc.timeoutMs,
       chainId: this.rpc.chainId,
       retries: this.rpc.retries,
+      ...(this.rpc.privateRpc ? { privateRpc: this.rpc.privateRpc } : {}),
     };
   }
 

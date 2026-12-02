@@ -16,6 +16,18 @@ import type { ChainIo } from './core/chain-io.js';
 import { VerifyClient } from './verify.js';
 import { ValidatorsClient } from './validators.js';
 import { subscribe } from './core/subscribe.js';
+import {
+  type PrivateRpcOptions,
+  type ValidatedPrivateRpc,
+  validatePrivateRpcOptions,
+  sealOhttpRequest,
+  openOhttpResponse,
+  encodeBhttpRequest,
+  decodeBhttpResponse,
+  preparePrivateSignedTx,
+  RequestContentType,
+  ResponseContentType,
+} from './core/transport/sqpl.js';
 import { fromUnits, toUnits } from './units.js';
 import type {
   EstimateGasRequest,
@@ -50,7 +62,15 @@ export type RpcOptions = {
    * CORS allow-list includes the header.
    */
   requestId?: boolean | (() => string);
+  /**
+   * SQPL private lane: tunnel allowlisted calls (balance, nonce, receipt, submit) through an
+   * Oblivious HTTP relay. When set, `rpcUrl` / `rpcUrls` are ignored — there is never a direct
+   * endpoint, failover, retry, or redirect.
+   */
+  privateRpc?: PrivateRpcOptions;
 };
+
+export type { PrivateRpcOptions };
 
 /** Origin only — drops credentials, path and query (which may carry API keys) from error details. */
 export function redactRpcUrl(url: string): string {
@@ -127,9 +147,34 @@ export class SqRpc {
   /** Coalesce identical in-flight GETs. */
   private inflight = new Map<string, Promise<any>>();
   private readonly requestIdOpt: RpcOptions['requestId'];
+  /** Validated SQPL config; non-null switches every request onto the OHTTP relay. */
+  private readonly privateMode: ValidatedPrivateRpc | null = null;
+  /** Defensive copy of the caller's private options (for the `privateRpc` getter). */
+  private readonly privateOptions: PrivateRpcOptions | null = null;
 
   constructor(options: RpcOptions = {}) {
     const defaults = getDefaultNetwork();
+    if (options.privateRpc) {
+      const cfg = clonePrivateOptions(options.privateRpc);
+      const validated = validatePrivateRpcOptions(clonePrivateOptions(cfg), {
+        allowInsecureHttp: options.allowInsecureHttp,
+        allowPrivateRpcHosts: options.allowPrivateRpcHosts,
+        assertSafeUrl: assertSafeRpcUrl,
+      });
+      const wantChain = options.chainId?.trim();
+      if (wantChain && wantChain !== validated.chainId) {
+        throw BridgeError.chainMismatch(wantChain, validated.chainId);
+      }
+      this.privateMode = validated;
+      this.privateOptions = cfg;
+      // Never touch the direct RPC defaults in private mode: the relay is the only endpoint.
+      this.rpcUrls = [validated.relayUrl];
+      this.chainId = validated.chainId;
+      this.timeoutMs = options.timeoutMs ?? defaults.timeoutMs;
+      this.retries = 0;
+      this.requestIdOpt = undefined;
+      return;
+    }
     let list: string[];
     if (options.rpcUrls !== undefined) {
       list = options.rpcUrls
@@ -186,6 +231,11 @@ export class SqRpc {
     return this.stickyUrl || this.rpcUrls[0];
   }
 
+  /** A copy of the configured SQPL options when in private mode, else `undefined`. */
+  get privateRpc(): PrivateRpcOptions | undefined {
+    return this.privateOptions ? clonePrivateOptions(this.privateOptions) : undefined;
+  }
+
   async getBalance(address: string): Promise<{
     address: string;
     balance: string;
@@ -215,6 +265,12 @@ export class SqRpc {
   }
 
   async assertChainId(): Promise<void> {
+    if (this.privateMode) {
+      // /status is not on the private allowlist. The chain id is pinned in the SQPL config and
+      // re-checked against every submitted tx, so only local key expiry can fail here.
+      this.assertPrivateKeyFresh();
+      return;
+    }
     const status = await this.getStatus();
     const remote = String(status.chain_id ?? '').trim();
     // Fail-closed: missing/empty chain_id must not pass (SQDP-1).
@@ -241,13 +297,19 @@ export class SqRpc {
   }
 
   async submitTransaction(signedTx: string | object): Promise<{ status: string; hash: string }> {
-    const body = typeof signedTx === 'string' ? JSON.parse(signedTx) : signedTx;
-    const remote = body?.chain_id != null ? String(body.chain_id).trim() : '';
-    if (!remote) {
-      throw BridgeError.chainMismatch('(missing)', this.chainId);
-    }
-    if (remote !== this.chainId) {
-      throw BridgeError.chainMismatch(remote, this.chainId);
+    let body: any;
+    if (this.privateMode) {
+      // Lossless path: the exact validated JSON text is sent; never JSON.parse/stringify a signed tx.
+      body = preparePrivateSignedTx(signedTx, this.chainId);
+    } else {
+      body = typeof signedTx === 'string' ? JSON.parse(signedTx) : signedTx;
+      const remote = body?.chain_id != null ? String(body.chain_id).trim() : '';
+      if (!remote) {
+        throw BridgeError.chainMismatch('(missing)', this.chainId);
+      }
+      if (remote !== this.chainId) {
+        throw BridgeError.chainMismatch(remote, this.chainId);
+      }
     }
     try {
       // A timed-out submit may already be in the mempool: never resend it, to this or another node.
@@ -358,7 +420,9 @@ export class SqRpc {
 
   async getTxReceipt(hash: string, timeoutMs?: number): Promise<Record<string, unknown>> {
     const h = String(hash).replace(/^0x/i, '');
-    return this.get(`/tx/${encodeURIComponent(h)}/receipt`, timeoutMs);
+    // Private lane always asks for string amounts so large values survive JSON.parse intact.
+    const qs = this.privateMode ? '?amounts=string' : '';
+    return this.get(`/tx/${encodeURIComponent(h)}/receipt${qs}`, timeoutMs);
   }
 
   async getContractInfo(address: string): Promise<Record<string, unknown>> {
@@ -494,6 +558,7 @@ export class SqRpc {
     onEvent: (ev: WsEvent) => void,
     onError?: (err: unknown) => void,
   ): Subscription {
+    if (this.privateMode) throw BridgeError.privateRpcUnsupported('subscribe');
     const urls = this.orderedUrls();
     return subscribe(urls, events, onEvent, onError);
   }
@@ -697,6 +762,155 @@ export class SqRpc {
     return this.post(path, body, stickyOnSuccess) as Promise<T>;
   }
 
+  /** Fail-closed local expiry check for the pinned gateway key (zero network). */
+  private assertPrivateKeyFresh(): ValidatedPrivateRpc {
+    const pm = this.privateMode;
+    if (!pm) throw BridgeError.invalidParams('SQPL private RPC is not configured');
+    if (Date.now() >= pm.expiresAtMs) {
+      throw BridgeError.invalidParams(
+        'SQPL private RPC: gateway key has expired — fetch a fresh key config',
+      );
+    }
+    return pm;
+  }
+
+  /**
+   * One OHTTP round trip through the relay. No retries, no failover, no redirects, no bridge /
+   * request-id headers. A POST /tx/submit whose fate cannot be determined throws TX_OUTCOME_UNKNOWN.
+   */
+  private async privateRequest(
+    method: 'GET' | 'POST',
+    path: string,
+    body: unknown | undefined,
+    _stickyOnSuccess: boolean,
+    timeoutOverrideMs?: number,
+    _retryOnTimeout?: boolean,
+  ): Promise<any> {
+    const pm = this.assertPrivateKeyFresh();
+    const target = normalizePrivatePath(method, path);
+    const isSubmit = method === 'POST';
+
+    let bodyBytes: Uint8Array | undefined;
+    if (isSubmit) {
+      // Exact validated text → UTF-8; never JSON.stringify (that would re-encode a string body).
+      const raw = preparePrivateSignedTx(body as string | object, pm.chainId);
+      bodyBytes = new TextEncoder().encode(raw);
+    }
+
+    const plain = encodeBhttpRequest({
+      method,
+      scheme: 'https',
+      authority: pm.targetAuthority,
+      path: target.pathname,
+      query: target.query,
+      headers: isSubmit ? { 'Content-Type': 'application/json' } : undefined,
+      body: bodyBytes,
+    });
+    const { wire, context } = await sealOhttpRequest(
+      { keyId: pm.keyId, publicKey: pm.publicKey },
+      plain,
+    );
+
+    // Anything below may have reached the gateway: a submit is ambiguous unless proven otherwise.
+    const unknownOutcome = (reason: string, msg: string, extra?: Record<string, unknown>) =>
+      BridgeError.txOutcomeUnknown(`SQPL private submit outcome unknown: ${msg}`, {
+        reason,
+        relay: redactRpcUrl(pm.relayUrl),
+        ...extra,
+      });
+
+    const timeoutMs = timeoutOverrideMs ?? this.timeoutMs;
+    let res: Response;
+    let resBytes: Uint8Array;
+    try {
+      ({ res, bytes: resBytes } = await fetchBytesWithTimeout(
+        pm.relayUrl,
+        {
+          method: 'POST',
+          redirect: 'error',
+          headers: { 'Content-Type': RequestContentType, Accept: ResponseContentType },
+          body: wire as unknown as BodyInit,
+        },
+        timeoutMs,
+      ));
+    } catch (e) {
+      if (isSubmit && e instanceof BridgeError && (e.code === 'TIMEOUT' || e.code === 'NETWORK')) {
+        throw unknownOutcome(e.code === 'TIMEOUT' ? 'timeout' : 'network', e.message);
+      }
+      throw e;
+    }
+
+    const status = res.status;
+    if (status >= 500) {
+      if (isSubmit) throw unknownOutcome('relay_5xx', `relay answered ${status}`, { status });
+      throw BridgeError.rpc(`SQPL relay ${target.pathname} failed (${status})`, { status });
+    }
+    if (status >= 400) {
+      throw BridgeError.rpc(
+        status === 409
+          ? 'SQPL relay rejected the request (409): duplicate or replayed sealed envelope'
+          : `SQPL relay rejected ${method} ${target.pathname} (${status})`,
+        { status },
+      );
+    }
+    const ctype = (res.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+    if (!res.ok || ctype !== ResponseContentType) {
+      if (isSubmit) throw unknownOutcome('bad_response', 'relay answer was not an OHTTP response', { status });
+      throw BridgeError.rpc(`SQPL relay ${target.pathname}: unexpected non-OHTTP response (${status})`, {
+        status,
+      });
+    }
+
+    let inner: ReturnType<typeof decodeBhttpResponse>;
+    try {
+      inner = decodeBhttpResponse(await openOhttpResponse(context, resBytes));
+    } catch {
+      if (isSubmit) throw unknownOutcome('unopenable', 'could not open the sealed response', { status });
+      throw BridgeError.rpc(`SQPL ${target.pathname}: could not open the sealed response`, { status });
+    }
+
+    const text = new TextDecoder().decode(inner.body);
+    let json: any;
+    let parsed = false;
+    try {
+      json = JSON.parse(text);
+      parsed = true;
+    } catch {
+      /* handled below */
+    }
+
+    if (inner.status < 200 || inner.status > 299) {
+      const short =
+        parsed && json && typeof json === 'object' && typeof json.error === 'string'
+          ? String(json.error).slice(0, 120)
+          : undefined;
+      if (inner.status === 409) {
+        throw BridgeError.rpc(
+          `SQPL gateway rejected ${target.pathname} (409): duplicate or replayed sealed envelope` +
+            (short ? ` — ${short}` : ''),
+          { status: 409 },
+        );
+      }
+      throw BridgeError.rpc(
+        short
+          ? `SQC RPC ${target.pathname}: ${inner.status} ${short}`
+          : `SQC RPC ${target.pathname} failed (${inner.status})`,
+        { status: inner.status },
+      );
+    }
+    if (!parsed) {
+      if (isSubmit) {
+        throw unknownOutcome('bad_json', 'gateway answered 2xx with a non-JSON body', {
+          status: inner.status,
+        });
+      }
+      throw BridgeError.rpc(`SQC RPC ${target.pathname} returned invalid JSON (${inner.status})`, {
+        status: inner.status,
+      });
+    }
+    return json;
+  }
+
   private async request(
     method: 'GET' | 'POST',
     path: string,
@@ -705,6 +919,9 @@ export class SqRpc {
     timeoutOverrideMs?: number,
     retryOnTimeout = true,
   ): Promise<any> {
+    if (this.privateMode) {
+      return this.privateRequest(method, path, body, stickyOnSuccess, timeoutOverrideMs, retryOnTimeout);
+    }
     const urls = this.orderedUrls();
     let lastError: unknown;
     const timeoutMs = timeoutOverrideMs ?? this.timeoutMs;
@@ -843,6 +1060,80 @@ async function fetchTextWithTimeout(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Same deadline semantics as {@link fetchTextWithTimeout}, but the body is read as raw bytes. */
+async function fetchBytesWithTimeout(
+  url: string,
+  options: RequestInit,
+  timeoutMs: number,
+): Promise<{ res: Response; bytes: Uint8Array }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...options, signal: controller.signal });
+    const buf = await Promise.race([
+      res.arrayBuffer(),
+      new Promise<never>((_, reject) => {
+        if (controller.signal.aborted) reject(abortError());
+        controller.signal.addEventListener('abort', () => reject(abortError()), { once: true });
+      }),
+    ]);
+    return { res, bytes: new Uint8Array(buf) };
+  } catch (e) {
+    if (e instanceof Error && e.name === 'AbortError') {
+      throw BridgeError.timeout(`RPC request timed out after ${timeoutMs}ms`);
+    }
+    throw BridgeError.network(e instanceof Error ? e.message : String(e));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function clonePrivateOptions(o: PrivateRpcOptions): PrivateRpcOptions {
+  return {
+    ...o,
+    gatewayKeyConfig:
+      o.gatewayKeyConfig instanceof Uint8Array ? o.gatewayKeyConfig.slice() : o.gatewayKeyConfig,
+    expiresAt: o.expiresAt instanceof Date ? new Date(o.expiresAt.getTime()) : o.expiresAt,
+  };
+}
+
+// Addresses may arrive URL-encoded (`SQ%3A…`) because callers use encodeURIComponent.
+const PRIVATE_ADDR = 'SQ(?::|%3[Aa])[0-9a-fA-F]{64}';
+const PRIVATE_BALANCE_RE = new RegExp(`^/balance/${PRIVATE_ADDR}$`);
+const PRIVATE_NONCE_RE = new RegExp(`^/nonce/${PRIVATE_ADDR}$`);
+const PRIVATE_RECEIPT_RE = /^\/tx\/[0-9a-fA-F]{64}\/receipt$/;
+const PRIVATE_RECEIPT_QUERY = 'amounts=string';
+
+/**
+ * Allowlist for the private lane: balance, nonce, receipt (`?amounts=string` enforced) and submit.
+ * Anything else throws {@link BridgeError.privateRpcUnsupported} before any network I/O.
+ */
+function normalizePrivatePath(
+  method: 'GET' | 'POST',
+  path: string,
+): { pathname: string; query?: string } {
+  const shown = (p: unknown) => `${method} ${String(p).slice(0, 64)}`;
+  if (typeof path !== 'string' || path.includes('#')) throw BridgeError.privateRpcUnsupported(shown(path));
+  const qi = path.indexOf('?');
+  const pathname = qi === -1 ? path : path.slice(0, qi);
+  const query = qi === -1 ? undefined : path.slice(qi + 1);
+
+  if (method === 'GET') {
+    if (PRIVATE_RECEIPT_RE.test(pathname)) {
+      if (query !== undefined && query !== PRIVATE_RECEIPT_QUERY) {
+        throw BridgeError.privateRpcUnsupported(shown(path));
+      }
+      return { pathname, query: PRIVATE_RECEIPT_QUERY };
+    }
+    if ((PRIVATE_BALANCE_RE.test(pathname) || PRIVATE_NONCE_RE.test(pathname)) && query === undefined) {
+      return { pathname };
+    }
+  } else if (method === 'POST' && pathname === '/tx/submit' && query === undefined) {
+    return { pathname };
+  }
+  throw BridgeError.privateRpcUnsupported(shown(pathname));
 }
 
 function rpcHttpStatus(e: BridgeError): number | undefined {

@@ -4,6 +4,7 @@
  */
 import { SqRpc, type RpcOptions } from '../../rpc.js';
 import { BridgeError } from '../../errors.js';
+import type { PrivateRpcOptions } from './sqpl.js';
 import type { ModuleCall } from '../module-call.js';
 import type {
   EstimateGasRequest,
@@ -41,6 +42,11 @@ export class RpcTransport implements Transport {
 
   get chainId(): string {
     return this.rpc.chainId;
+  }
+
+  /** SQPL private-lane options when this transport is private; otherwise `undefined`. */
+  get privateRpc(): PrivateRpcOptions | undefined {
+    return this.rpc.privateRpc;
   }
 
   get rpcUrls(): string[] {

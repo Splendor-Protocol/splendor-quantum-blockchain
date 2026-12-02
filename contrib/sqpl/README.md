@@ -102,3 +102,35 @@ gateway sees only the relay connection and that neither logging system records
 client IP together with decrypted request data. Record the operators,
 independent reviewer and evidence for the deployed endpoints before admitting
 pilot clients.
+
+## Service ownership
+
+Three separate operational roles; credentials and backups must not be shared
+across them.
+
+| Role | Owns | Must not |
+| --- | --- | --- |
+| **Relay operator** | Public relay TLS, browser CORS origins, client IP quota at the relay socket, relay logs | Gateway private keys, node RPC auth, decrypted request bodies |
+| **Gateway operator** | Gateway TLS, OHTTP key material (`keygen` / rotation), mTLS trust to relay, replay store (`--replay-dir`), upstream node origin | End-user wallet seeds, relay client certs (issued to relay operator) |
+| **Node operator** | Devnet chain process, mempool, tx index, `--rpc-auth-token` for writes, direct RPC access policy | OHTTP keys, relay ingress configuration |
+
+Incident response and log review stay within each tier. The relay sees only
+opaque envelopes; the gateway sees only relay-authenticated connections; the
+node sees only gateway-forwarded HTTPS.
+
+## `@splendor/sqc-sdk` client compatibility
+
+| Topic | SDK behavior |
+| --- | --- |
+| Entry | `Connection` / `SqRpc` with `RpcOptions.privateRpc` |
+| Operations | `getBalance`, `getNonce`, `submitTransaction`, `getTxReceipt` only |
+| Receipt query | `getTxReceipt` appends `?amounts=string` in private mode |
+| Chain id | Pinned `privateRpc.chainId`; submit JSON must match |
+| Submit body | Lossless signed JSON string (no re-`JSON.stringify` of validated text) |
+| Failover / retries | Disabled in private mode (`retries: 0`, single relay URL) |
+| Duplicate envelope | RPC error on inner **409** (relay or gateway replay) |
+| Ambiguous submit | `BridgeError` code `TX_OUTCOME_UNKNOWN` — poll receipt by known hash |
+| Demo | `sdk/sqc-sdk/examples/sqpl-devnet-demo.mjs` (`--fixture` or live env) |
+
+Direct `SQC_RPC` / gateway REST remain supported alongside this opt-in lane;
+do not mix private and direct URLs on the same `Connection` expecting failover.

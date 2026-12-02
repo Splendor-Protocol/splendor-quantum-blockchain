@@ -74,12 +74,14 @@ export class Connection {
   }
 
   toRpcOptions(): RpcOptions {
+    const privateRpc = this.transport.privateRpc;
     return {
       rpcUrl: this.transport.rpcUrls[0],
       rpcUrls: this.transport.rpcUrls,
       timeoutMs: this.transport.timeoutMs,
       chainId: this.transport.chainId,
       retries: this.transport.retries,
+      ...(privateRpc ? { privateRpc } : {}),
     };
   }
 

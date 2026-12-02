@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/openpcc/twoway"
@@ -53,6 +54,15 @@ func GenerateKey(id uint8, expiresAt time.Time) (GatewayKey, PublicKeyConfig, er
 		PublicKeyConfig{Keys: hex.EncodeToString(collection), ExpiresAt: expiresAt}, nil
 }
 
+// worldAccessible reports whether POSIX group/other bits are set. On Windows,
+// file mode bits are not a meaningful ACL signal for this check, so it is skipped.
+func worldAccessible(mode os.FileMode) bool {
+	if runtime.GOOS == "windows" {
+		return false
+	}
+	return mode.Perm()&0o077 != 0
+}
+
 func WriteGatewayKeyFile(path string, key GatewayKey) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -71,7 +81,7 @@ func ReadGatewayKeyFile(path string) ([]GatewayKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !stat.Mode().IsRegular() || stat.Mode().Perm()&0o077 != 0 || stat.Size() > 64<<10 {
+	if !stat.Mode().IsRegular() || worldAccessible(stat.Mode()) || stat.Size() > 64<<10 {
 		return nil, errors.New("key file must be a private regular file of at most 64 KiB")
 	}
 	decoder := json.NewDecoder(io.LimitReader(f, 64<<10))

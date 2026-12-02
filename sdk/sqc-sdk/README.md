@@ -411,9 +411,45 @@ npm run sync:config    # mirror networks JSON + check Go domain message
 npm test               # vitest unit + WASM session + phase2
 npm run test:e2e       # offline smoke
 npm run test:live      # optional live node (skips if RPC down; LIVE_E2E=1 to require)
+node examples/sqpl-devnet-demo.mjs --fixture   # SQPL private RPC offline demo (after build)
 # from repo root:
 go test ./sdk/sqc-sdk/signer -count=1
 ```
+
+## SQPL private RPC
+
+Opt-in **private lane** for balance, nonce, submit, and receipt only. Configure
+`privateRpc` on `RpcOptions` (used by `Connection`, `SplendorPQBridge`, and
+`SqRpc`):
+
+| Field | Meaning |
+| --- | --- |
+| `relayUrl` | HTTPS relay ending in `/sqpl/relay` |
+| `gatewayKeyConfig` | RFC 9458 `ohttp_keys_hex` from the gateway operator |
+| `targetAuthority` | Fixed `host[:port]` the gateway uses for the node |
+| `expiresAt` | Gateway key expiry (ISO, `Date`, or ms) |
+| `chainId` | Pinned chain id; checked on every submit |
+
+When `privateRpc` is set, all chain I/O goes through one OHTTP round trip per
+call. `assertChainId()` checks local key freshness instead of `GET /status`.
+Receipts always use `?amounts=string`. Other routes throw
+`SQPL private RPC does not support …` before any network I/O.
+
+**Limits:** No `subscribe`, no `rpcUrls` failover, `retries` forced to `0`, no
+automatic submit retries. Duplicate sealed envelopes surface as RPC **409**.
+Ambiguous submit outcomes throw `BridgeError` code **`TX_OUTCOME_UNKNOWN`** —
+poll `getTxReceipt` with the known hash; do not resubmit the same signed JSON.
+
+Pass the exact signed transaction JSON string (or object serialized losslessly
+via `preparePrivateSignedTx`) to `submitTransaction`. In production, sign with
+the WASM wallet; the offline demo uses a synthetic JSON body in fixture mode.
+
+**Demo:** [`examples/sqpl-devnet-demo.mjs`](examples/sqpl-devnet-demo.mjs) — env
+`SQPL_RELAY_URL`, `SQPL_GATEWAY_KEYS_HEX`, `SQPL_TARGET_AUTHORITY`,
+`SQPL_KEY_EXPIRY`, `SQPL_CHAIN_ID`; optional `SQC_RPC` for direct read comparison;
+`--fixture` for an in-process relay/gateway/node without live infra.
+
+Service deploy notes: [`../../contrib/sqpl/README.md`](../../contrib/sqpl/README.md).
 
 ## Security notes
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -34,11 +35,14 @@ func TestKeyConfigAndRotation(t *testing.T) {
 	if err != nil || len(keys) != 1 || keys[0] != first {
 		t.Fatal("failed to load the generated private key")
 	}
-	if err := os.Chmod(path, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadGatewayKeyFile(path); err == nil {
-		t.Fatal("permissive private key file passed validation")
+	if runtime.GOOS != "windows" {
+		// POSIX mode bits are not a reliable ACL signal on Windows.
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadGatewayKeyFile(path); err == nil {
+			t.Fatal("permissive private key file passed validation")
+		}
 	}
 	second := testKey(t, 25, timeout.Add(time.Hour))
 	receivers, err := receiversFor([]GatewayKey{first, second})

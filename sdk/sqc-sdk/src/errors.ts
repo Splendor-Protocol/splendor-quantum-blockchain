@@ -17,6 +17,7 @@ export type BridgeErrorCode =
   | 'TX_NOT_CONFIRMED'
   | 'TX_FAILED'
   | 'CHAIN_MISMATCH'
+  | 'TX_OUTCOME_UNKNOWN'
   | 'UNKNOWN';
 
 export class BridgeError extends Error {
@@ -108,6 +109,31 @@ export class BridgeError extends Error {
 
   static txFailed(msg: string, details?: unknown): BridgeError {
     return new BridgeError('TX_FAILED', msg, details, 'Transaction failed');
+  }
+
+  /**
+   * A submit whose outcome cannot be determined (private relay: timeout / network / 5xx / unopenable
+   * response). The tx may or may not be in the mempool — never retry blindly.
+   */
+  static txOutcomeUnknown(msg: string, details?: unknown): BridgeError {
+    const extra = { outcome: 'unknown', ambiguous: true, retryable: false };
+    const merged =
+      details && typeof details === 'object' && !Array.isArray(details)
+        ? { ...(details as Record<string, unknown>), ...extra }
+        : details === undefined
+          ? extra
+          : { ...extra, cause: details };
+    return new BridgeError(
+      'TX_OUTCOME_UNKNOWN',
+      msg,
+      merged,
+      'The transaction may or may not have been accepted — do not retry blindly. If you have the transaction hash, check its receipt before sending again.',
+    );
+  }
+
+  /** The SQPL private lane only proxies a small allowlist of endpoints. */
+  static privateRpcUnsupported(op: string): BridgeError {
+    return BridgeError.invalidParams(`SQPL private RPC does not support ${op}`);
   }
 
   static chainMismatch(got: string, want: string): BridgeError {
