@@ -1,0 +1,27 @@
+[Unit]
+Description=SQPL private RPC devnet gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sqpl-gateway
+Group=sqpl-gateway
+StateDirectory=sqpl-gateway
+StateDirectoryMode=0700
+LoadCredential=server.crt:/etc/sqpl-gateway/server.crt
+LoadCredential=server.key:/etc/sqpl-gateway/server.key
+LoadCredential=relay-ca.pem:/etc/sqpl-gateway/relay-ca.pem
+LoadCredential=ohttp-keys.json:/etc/sqpl-gateway/ohttp-keys.json
+ExecStart=/usr/local/bin/sqpl-gateway --listen :8443 \
+    --tls-cert %d/server.crt --tls-key %d/server.key \
+    --relay-ca %d/relay-ca.pem --relay-name relay.devnet.example \
+    --keys %d/ohttp-keys.json --target-authority rpc.devnet.example --rpc-origin http://127.0.0.1:8080 \
+    --timeout 10s --requests 1200 --window 1m --concurrency 32
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
