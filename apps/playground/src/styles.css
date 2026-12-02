@@ -2993,6 +2993,26 @@ kbd {
   flex-wrap: wrap;
 }
 
+/* —— Stable-first: Show beta toggle —— */
+.pg-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: var(--pg-text-sm);
+  color: var(--pg-muted);
+  cursor: pointer;
+  user-select: none;
+}
+.pg-check input {
+  margin: 0;
+}
+.pg-show-beta {
+  white-space: nowrap;
+}
+.pg-palette-head .pg-show-beta {
+  margin: 0.35rem 0 0.15rem;
+}
+
 /* —— Gallery overview and Learn navigation —— */
 .pg-gallery-filters {
   display: grid;

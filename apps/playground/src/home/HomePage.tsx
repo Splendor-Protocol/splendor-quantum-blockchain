@@ -16,6 +16,7 @@ import {
   renameLocalWorkspace,
 } from '../workspaces/local';
 import { EmptyState, Skeleton } from '../components/Notice';
+import { ShowBetaToggle } from '../components/ShowBetaToggle';
 import { KitCards } from './KitCards';
 import { Faq, FeatureGrid, HowItWorks, ProductHero, TemplateShowcase } from './ProductSections';
 import { LocalUpload } from './LocalUpload';
@@ -32,7 +33,7 @@ function errorText(e: unknown): string {
 }
 
 export function HomePage() {
-  const { templates, catalog, recipes } = useRegistry();
+  const { templates, catalog, recipes, showBeta, setShowBeta } = useRegistry();
   const { session, ready: sessionReady } = useSession();
   const [confirmDialog, confirm] = useConfirm();
   const navigate = useNavigate();
@@ -334,8 +335,16 @@ export function HomePage() {
   const returning = !!session || (loaded && workspaces.length > 0);
   const kits = (
     <section aria-labelledby="home-kits-title" data-testid="home-kits">
-      <h2 id="home-kits-title">Start with a ready-made app</h2>
-      <p className="pg-muted">A landing page and a dashboard, wired to your token or contract. Point it at your own address, or try the demo first.</p>
+      <div className="pg-row" style={{ alignItems: 'baseline', gap: '1rem', flexWrap: 'wrap' }}>
+        <h2 id="home-kits-title" style={{ margin: 0 }}>
+          Start with a ready-made app
+        </h2>
+        <ShowBetaToggle showBeta={showBeta} onChange={setShowBeta} id="home-show-beta" />
+      </div>
+      <p className="pg-muted">
+        Stable kits first: a landing page and dashboard wired to your token. Point it at your own address, or try the demo.
+        {!showBeta ? ' NFT and contract-form kits stay under Show beta.' : null}
+      </p>
       <KitCards kits={templates.filter((t) => t.kit)} demoHref={buildHref} onPick={(id) => setWizard({ template: id })} />
     </section>
   );

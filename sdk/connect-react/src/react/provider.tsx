@@ -414,6 +414,35 @@ export function SplendorConnectProvider(props: SplendorConnectProviderProps) {
     [switchNetwork, allowPlaceholderNetworks, networkId, switching],
   );
 
+  // Parity with embed.tsx: mainnet refuses to run without pins unless allowUnpinnedWasm is explicit.
+  // Network-config digests count when allowUnpinnedWasm is off (SDK inherits them).
+  const propPinned = !!(clientOpts.wasmSha256 && clientOpts.execSha256);
+  const net = getNetwork(String(networkId));
+  const networkPinned = !!(net?.wasmSha256 && net?.execSha256);
+  const mainnetUnpinned =
+    networkId === 'mainnet' &&
+    !propPinned &&
+    (clientOpts.allowUnpinnedWasm === true || !networkPinned);
+  const mainnetBlocked = networkId === 'mainnet' && !propPinned && !networkPinned && clientOpts.allowUnpinnedWasm !== true;
+
+  useEffect(() => {
+    if (mainnetUnpinned && clientOpts.allowUnpinnedWasm === true) {
+      console.warn(
+        '@splendor/connect-react: mainnet is running with allowUnpinnedWasm — the signer is not integrity-checked. ' +
+          'Pass wasmSha256 and execSha256 for production mainnet apps.',
+      );
+    }
+  }, [mainnetUnpinned, clientOpts.allowUnpinnedWasm]);
+
+  if (mainnetBlocked) {
+    return (
+      <p role="alert" style={{ font: '14px system-ui, sans-serif', color: '#b42318', padding: 12 }}>
+        Splendor Connect: mainnet requires wasmSha256 and execSha256 (or allowUnpinnedWasm: true for
+        intentional unpinned embeds).
+      </p>
+    );
+  }
+
   return (
     <ControllerContext.Provider value={controller}>
       <BrandContext.Provider value={labels ?? {}}>

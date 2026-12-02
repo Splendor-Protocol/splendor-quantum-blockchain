@@ -3,11 +3,12 @@
  * feature-lab — build the SDKs, run the unit tests, and start the Feature Lab dApp
  * (examples/basic-dapp) where every connect-react feature has a card to verify by hand.
  *
- *   node scripts/feature-lab.mjs                 # build + test + dev server on mainnet (real SPLD)
- *   node scripts/feature-lab.mjs --network=devnet # free faucet coins; also testnet / local
+ *   node scripts/feature-lab.mjs                 # build + test + dev server on testnet
+ *   node scripts/feature-lab.mjs --network=mainnet # real SPLD — use only when you mean to
+ *   node scripts/feature-lab.mjs --network=devnet # free faucet coins; also local
  *   node scripts/feature-lab.mjs --skip-tests    # faster restart (skips both SDKs' unit tests)
  *   node scripts/feature-lab.mjs --skip-build    # just start the dev server
- *   node scripts/feature-lab.mjs --preview       # production build + preview (needs --wasm-sha256)
+ *   node scripts/feature-lab.mjs --preview       # production build + preview (needs wasm + exec pins)
  *   node scripts/feature-lab.mjs --check         # build + test + typecheck, no server (CI)
  *
  * Override the selected network's endpoints (otherwise the SDK built-ins are used):
@@ -60,10 +61,14 @@ function readEnvFile(file) {
 }
 const fileEnv = readEnvFile(envFile);
 
-const network = opt('network', process.env.VITE_SQC_NETWORK || fileEnv.VITE_SQC_NETWORK || 'mainnet');
+const network = opt('network', process.env.VITE_SQC_NETWORK || fileEnv.VITE_SQC_NETWORK || 'testnet');
 const wasmSha256 = opt(
   'wasm-sha256',
   process.env.VITE_SQC_WASM_SHA256 || fileEnv.VITE_SQC_WASM_SHA256 || '',
+);
+const execSha256 = opt(
+  'exec-sha256',
+  process.env.VITE_SQC_EXEC_SHA256 || fileEnv.VITE_SQC_EXEC_SHA256 || '',
 );
 const portFlag = opt('port');
 const skipBuild = flag('skip-build');
@@ -73,6 +78,7 @@ const checkOnly = flag('check');
 
 const env = { ...fileEnv, ...process.env, VITE_SQC_NETWORK: network };
 if (wasmSha256) env.VITE_SQC_WASM_SHA256 = wasmSha256;
+if (execSha256) env.VITE_SQC_EXEC_SHA256 = execSha256;
 
 const netKey = `VITE_SQC_${network.toUpperCase()}`;
 const overrides = { RPC_URL: opt('rpc'), CHAIN_ID: opt('chain-id'), EXPLORER_URL: opt('explorer') };
@@ -115,13 +121,14 @@ function assertWasm() {
   }
 }
 
-console.log(`Splendor Feature Lab — network: ${network}${wasmSha256 ? ' (wasm pinned)' : ''}`);
+const pinned = !!(wasmSha256 && execSha256);
+console.log(`Splendor Feature Lab — network: ${network}${pinned ? ' (signer pinned)' : ''}`);
 for (const key of Object.keys(overrides)) {
   if (env[`${netKey}_${key}`]) console.log(`  ${netKey}_${key}=${env[`${netKey}_${key}`]}`);
 }
 if (network === 'mainnet') {
   console.log(
-    '\x1b[33mMainnet: transactions spend real SPLD. Use --network=devnet for free faucet coins.\x1b[0m',
+    '\x1b[33mMainnet: transactions spend real SPLD. Prefer --network=testnet (default) or --network=devnet.\x1b[0m',
   );
 }
 
@@ -147,10 +154,12 @@ if (checkOnly) {
 }
 
 if (preview) {
-  if (!wasmSha256) {
+  if (!wasmSha256 || !execSha256) {
     console.error(
-      '\n--preview is a production build and needs the signer pin:\n' +
-        '  node scripts/feature-lab.mjs --preview --wasm-sha256=<sha256 of sqc_signer.wasm>\n',
+      '\n--preview is a production build and needs both signer pins:\n' +
+        '  node scripts/feature-lab.mjs --preview \\\n' +
+        '    --wasm-sha256=<sha256 of sqc_signer.wasm> \\\n' +
+        '    --exec-sha256=<sha256 of wasm_exec.js>\n',
     );
     process.exit(1);
   }

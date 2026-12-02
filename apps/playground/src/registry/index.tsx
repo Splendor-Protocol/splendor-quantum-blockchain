@@ -3,6 +3,7 @@ import { WIDGET_MANIFESTS } from '@splendor/connect-react/manifest';
 import { TEMPLATES, createCatalog, type CatalogEntry, type DappTemplate } from '@splendor/dapp-spec';
 import { api, type CatalogFlag } from '../api/client';
 import { PACKAGE_VERSIONS } from '../config';
+import { BETA_TEMPLATE_IDS, readShowBeta, writeShowBeta } from '../prefs';
 import { RECIPES, type SdkRecipeManifest } from './recipes';
 
 /** Template flags share the catalog flag table under `template:<id>`. */
@@ -12,11 +13,14 @@ export const recipeFlagId = (id: string) => `recipe:${id}`;
 type Registry = {
   /** Every known entry (widgets + blocks), with admin status overrides but including hidden ones. */
   all: CatalogEntry[];
-  /** Entries a user may place: not hidden by an admin. */
+  /** Entries a user may place: not admin-hidden, and stable unless Show beta is on. */
   catalog: CatalogEntry[];
   templates: DappTemplate[];
   recipes: SdkRecipeManifest[];
   flags: Record<string, CatalogFlag>;
+  /** When false (default), beta widgets/blocks/templates are omitted from pickers. */
+  showBeta: boolean;
+  setShowBeta: (on: boolean) => void;
   isFeatured: (id: string) => boolean;
   /** "requires connect-react >= x" when an entry is newer than the version bundled here. */
   compatibilityNote: (entry: CatalogEntry) => string | null;
@@ -33,8 +37,23 @@ function cmpSemver(a: string, b: string): number {
   return 0;
 }
 
-export function RegistryProvider({ children, initialFlags = {} }: { children: ReactNode; initialFlags?: Record<string, CatalogFlag> }) {
+export function RegistryProvider({
+  children,
+  initialFlags = {},
+  initialShowBeta,
+}: {
+  children: ReactNode;
+  initialFlags?: Record<string, CatalogFlag>;
+  /** Override for tests; otherwise reads localStorage (default off). */
+  initialShowBeta?: boolean;
+}) {
   const [flags, setFlags] = useState<Record<string, CatalogFlag>>(initialFlags);
+  const [showBeta, setShowBetaState] = useState(() => initialShowBeta ?? readShowBeta());
+
+  const setShowBeta = useCallback((on: boolean) => {
+    writeShowBeta(on);
+    setShowBetaState(on);
+  }, []);
 
   const reloadFlags = useCallback(async () => {
     try {
@@ -53,13 +72,17 @@ export function RegistryProvider({ children, initialFlags = {} }: { children: Re
       Object.entries(flags).map(([id, f]) => [id, f.status ? { status: f.status } : {}]),
     );
     const all = createCatalog(WIDGET_MANIFESTS, statusOnly);
-    const catalog = all.filter((e) => !flags[e.id]?.hidden);
+    const catalog = all.filter((e) => !flags[e.id]?.hidden && (showBeta || e.status === 'stable'));
     return {
       all,
       catalog,
-      templates: TEMPLATES.filter((t) => !flags[templateFlagId(t.id)]?.hidden),
+      templates: TEMPLATES.filter(
+        (t) => !flags[templateFlagId(t.id)]?.hidden && (showBeta || !BETA_TEMPLATE_IDS.has(t.id)),
+      ),
       recipes: RECIPES.filter((r) => !flags[recipeFlagId(r.id)]?.hidden),
       flags,
+      showBeta,
+      setShowBeta,
       isFeatured: (id) => !!flags[id]?.featured,
       compatibilityNote: (entry) => {
         const min = flags[entry.id]?.minVersion ?? entry.since;
@@ -69,7 +92,7 @@ export function RegistryProvider({ children, initialFlags = {} }: { children: Re
       reloadFlags,
       setFlags,
     };
-  }, [flags, reloadFlags]);
+  }, [flags, reloadFlags, showBeta, setShowBeta]);
 
   return <RegistryContext.Provider value={value}>{children}</RegistryContext.Provider>;
 }

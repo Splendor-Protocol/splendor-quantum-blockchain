@@ -150,3 +150,7 @@ Final run on Node 22.23, Windows, against the final working tree:
 | `npm audit` (workspace, including dev tooling) and gateway `npm audit` | **0 vulnerabilities** |
 | Security review (automated agent, uncommitted diff) | no issues |
 | Bugbot (automated agent, uncommitted diff) | 4 reported. 1 false: the archive files exist, the tool could not see git renames. 3 valid, all fixed with tests: `devWarn` also honours Vite's `import.meta.env.PROD`; `useAddressBook().save()` without a network returns `reason: 'no-network'`; overlapping `useWaitForConfirmation` calls no longer overwrite the latest status. |
+
+## Follow-up: stable-first surface and mainnet (same branch)
+
+Fewer features by default, same npm APIs. Playground `catalog` / Home templates hide beta until **Show beta** (localStorage). Gallery gains a network picker with mainnet confirm + pin guidance. Feature Lab App and `feature-lab.mjs` default to **testnet**; `--preview` requires both wasm and exec pins. Shell `NetworkSelect` confirms before mainnet. `SplendorConnectProvider` refuses mainnet when neither prop nor network pins exist (embed opt-in via `allowUnpinnedWasm` still works). Tester cases: S-01b, S-04b and gallery network notes in [TESTER_MANUAL.md](../TESTER_MANUAL.md).

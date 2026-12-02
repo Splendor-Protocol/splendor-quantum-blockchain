@@ -164,9 +164,10 @@ Run these in the Feature Lab (testnet) unless noted. Each case: **Preconditions 
 
 ## 4. The 12 widgets
 
-Each widget can be tried three ways: the Feature Lab (live network), the Studio **Widgets** page
-(`/widgets/<id>`, mock wallet, editable props), and inside a Studio dApp. Do the mock version for
-every case and the live version where a case says **Live**.
+Each widget can be tried three ways: the Feature Lab (live network, **testnet by default**), the Studio
+**Widgets** page (`/widgets/<id>`, mock wallet, editable props), and inside a Studio dApp. The gallery
+and Studio palette show **stable** widgets only until you turn on **Show beta**. Do the mock version
+for every case and the live version where a case says **Live**. For W-06–W-12, enable Show beta first.
 
 Every widget shares this behavior; check it once per widget:
 - Disconnected: a "Connect a wallet" prompt with a Connect button (Validators, Bridge and Activity also show read-only data without a wallet).
@@ -206,13 +207,17 @@ Open `http://localhost:5180`. Clear site data between runs if a case says "fresh
 
 ### 5.1 Home, Learn and the widget gallery
 
-**S-01 Home**: Expected: product sections, ready-made kits, templates, FAQ, and your workspaces. No sideways scrolling at 360px. [ ] Pass [ ] Fail
+**S-01 Home**: Expected: product sections, ready-made **stable** kits (Token project, Wallet dashboard, …), FAQ, and your workspaces. NFT / contract-form kits stay hidden until **Show beta**. No sideways scrolling at 360px. [ ] Pass [ ] Fail
+
+**S-01b Show beta**: on Home or **Widgets**, turn on **Show beta**. Expected: beta widgets and NFT/contract templates appear; turn it off and they disappear again after reload (preference is saved). [ ] Pass [ ] Fail
 
 **S-02 Learn**: open **Learn** → a guide → a recipe → **Run in sandbox** (mock) and, if connected, live. Expected: code examples scroll inside their own box and can be scrolled with the keyboard (Tab to the box, then arrow keys); on phones a topic picker replaces the sidebar. [ ] Pass [ ] Fail
 
-**S-03 Gallery search**: **Widgets** → search "transfer". Expected: only matching widgets; nonsense text shows an empty state. [ ] Pass [ ] Fail
+**S-03 Gallery search**: **Widgets** → search "transfer". Expected: only matching **stable** widgets by default; nonsense text shows an empty state. [ ] Pass [ ] Fail
 
-**S-04 Widget page**: open a widget → change props (Settings), theme (Theme), copy the code (Code) → **Add to my dApp**. Expected: the preview updates live; the Code tab's snippet matches the props; Add opens the builder with the widget on a blank page. [ ] Pass [ ] Fail
+**S-04 Widget page**: open a widget → change props (Settings), theme (Theme), pick a **Network** (testnet / mainnet) → copy the code (Code) → **Add to my dApp**. Expected: the preview updates live; Code snippets use the selected network; mainnet asks for confirmation and reminds you to pin the signer; Add opens the builder with the widget on a blank page. [ ] Pass [ ] Fail
+
+**S-04b Shell network**: in the header, switch Network to **Mainnet**. Expected: a confirmation dialog ("Switch wallet to mainnet?"); Cancel leaves the previous network. [ ] Pass [ ] Fail
 
 ### 5.2 Building a dApp
 

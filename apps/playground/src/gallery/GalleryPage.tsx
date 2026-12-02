@@ -7,15 +7,18 @@ import {
   wrapBlocks,
   type CatalogEntry,
   type DappSpec,
+  type NetworkId,
   type PropValue,
 } from '@splendor/dapp-spec';
 import { CodeBlock } from '../components/CodeBlock';
+import { useConfirm } from '../components/ConfirmDialog';
 import { EmptyState } from '../components/Notice';
+import { ShowBetaToggle } from '../components/ShowBetaToggle';
 import { PieceArt } from '../studio/PieceArt';
 import { PropsForm } from '../components/PropsForm';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { ThemeEditor, type ThemeValue } from '../components/ThemeEditor';
-import { DEFAULT_NETWORK, PACKAGE_VERSIONS, wasmPinsFromEnv } from '../config';
+import { DEFAULT_NETWORK, PACKAGE_VERSIONS, PLAYGROUND_NETWORKS, wasmPinsFromEnv } from '../config';
 import { DEMO_RECIPIENT, type MockWalletState } from '../preview/mock';
 import { PreviewFrame } from '../preview/PreviewFrame';
 import { useRegistry } from '../registry';
@@ -69,18 +72,34 @@ const GALLERY_TABS: readonly TabItem<GalleryTab>[] = [
 function GalleryDetail({ entry }: { entry: CatalogEntry }) {
   const { compatibilityNote } = useRegistry();
   const navigate = useNavigate();
+  const [confirmDialog, confirm] = useConfirm();
   const [props, setProps] = useState<Record<string, PropValue>>(() => galleryProps(entry));
   const [theme, setTheme] = useState<ThemeValue>({ base: 'splendor', overrides: {} });
   const [walletState, setWalletState] = useState<MockWalletState>('connected');
+  const [network, setNetwork] = useState<NetworkId>(DEFAULT_NETWORK);
   const [tab, setTab] = useState<GalleryTab>('props');
   const [codeView, setCodeView] = useState<CodeView>('react');
   /** Props for copied code: demo values never leave the preview. */
   const shown = snippetProps(props);
-  const embed = embedSnippet(entry, shown, DEFAULT_NETWORK, PACKAGE_VERSIONS.connectReact, WASM_PINS);
+  const embed = embedSnippet(entry, shown, network, PACKAGE_VERSIONS.connectReact, WASM_PINS);
+  const mainnetNeedsPins = network === 'mainnet' && !WASM_PINS;
+
+  const pickNetwork = async (next: NetworkId) => {
+    if (next === 'mainnet' && network !== 'mainnet') {
+      const ok = await confirm({
+        title: 'Export and preview for mainnet?',
+        message:
+          'Mainnet code samples target real SPLD. Preview stays a mock wallet; Live mode in the Studio spends real funds. Pin the signer (wasmSha256 + execSha256) before deploying.',
+        confirmLabel: 'Use mainnet',
+      });
+      if (!ok) return;
+    }
+    setNetwork(next);
+  };
 
   /** One .tsx file plus a README; browsers ask once before saving a second file. */
   const downloadComponent = () => {
-    const out = componentExport(entry, shown, DEFAULT_NETWORK);
+    const out = componentExport(entry, shown, network);
     downloadText(out.fileName, out.source, 'text/typescript');
     window.setTimeout(() => downloadText(out.readmeName, out.readme, 'text/markdown'), 250);
   };
@@ -91,12 +110,12 @@ function GalleryDetail({ entry }: { entry: CatalogEntry }) {
       return {
         version: DAPP_SPEC_VERSION,
         name: entry.title,
-        network: DEFAULT_NETWORK,
+        network,
         theme,
         pages: [{ path: '/', title: entry.title, root: wrapBlocks([block]), blocks: [block] }],
       };
     },
-    [entry, props, theme],
+    [entry, props, theme, network],
   );
   const validation = validateSpec(spec, { catalog: [entry] });
   const errors = Object.fromEntries(
@@ -106,12 +125,28 @@ function GalleryDetail({ entry }: { entry: CatalogEntry }) {
 
   return (
     <div className="pg-gallery-main">
+      {confirmDialog}
       <section className="pg-stack pg-gallery-stage">
         <div className="pg-row">
           <h1 style={{ margin: 0 }}>{entry.title}</h1>
           <StatusBadge status={entry.status} />
           {note ? <span className="pg-badge pg-badge-beta">{note}</span> : null}
           <span className="pg-spacer" />
+          <label className="pg-network">
+            <span className="pg-sr-only">Network for preview and code</span>
+            <select
+              aria-label="Network for preview and code"
+              data-testid="gallery-network"
+              value={network}
+              onChange={(e) => void pickNetwork(e.target.value as NetworkId)}
+            >
+              {PLAYGROUND_NETWORKS.map((n) => (
+                <option key={n.id} value={n.id}>
+                  {n.label}
+                </option>
+              ))}
+            </select>
+          </label>
           <div className="pg-segmented" role="group" aria-label="Mock wallet">
             {(['connected', 'disconnected'] as const).map((s) => (
               <button key={s} type="button" aria-pressed={walletState === s} onClick={() => setWalletState(s)}>
@@ -124,7 +159,7 @@ function GalleryDetail({ entry }: { entry: CatalogEntry }) {
           {entry.description}
         </p>
         {entry.placeable ? (
-          <PreviewFrame spec={spec} pagePath="/" network={DEFAULT_NETWORK} walletState={walletState} height="max(420px, calc(100dvh - 280px))" title={`${entry.title} preview`} />
+          <PreviewFrame spec={spec} pagePath="/" network={network} walletState={walletState} height="max(420px, calc(100dvh - 280px))" title={`${entry.title} preview`} />
         ) : (
           <div className="pg-panel pg-stack">
             <p style={{ margin: 0 }}>
@@ -136,7 +171,14 @@ function GalleryDetail({ entry }: { entry: CatalogEntry }) {
         )}
         <p className="pg-muted" style={{ margin: 0 }}>
           Preview uses a mock wallet: signatures succeed instantly and nothing is sent. Use the builder's Live mode to try a real wallet.
+          {network === 'mainnet' ? ' Code samples below target mainnet — pin the signer before deploying.' : null}
         </p>
+        {mainnetNeedsPins ? (
+          <p className="pg-error" role="status" data-testid="gallery-mainnet-pins">
+            Mainnet embeds and production builds need <code>wasmSha256</code> and <code>execSha256</code>. Set{' '}
+            <code>VITE_SQC_WASM_SHA256</code> / <code>VITE_SQC_EXEC_SHA256</code> or paste the digests from <code>sqcWasmPlugin</code>.
+          </p>
+        ) : null}
       </section>
       <aside className="pg-sidebar pg-panel">
         <Tabs idPrefix="gallery" label="Widget details" tabs={GALLERY_TABS} value={tab} onChange={setTab}>
@@ -167,7 +209,7 @@ function GalleryDetail({ entry }: { entry: CatalogEntry }) {
             </div>
             {codeView === 'react' ? (
               <>
-                <CodeBlock code={reactUsage(entry, shown, theme, DEFAULT_NETWORK)} />
+                <CodeBlock code={reactUsage(entry, shown, theme, network)} />
                 {entry.kind === 'block' ? (
                   <p className="pg-muted">
                     Blocks are small source files: use <strong>Download as component</strong> below, or export a project from the builder.
@@ -189,7 +231,7 @@ function GalleryDetail({ entry }: { entry: CatalogEntry }) {
                 </p>
               )
             ) : null}
-            {codeView === 'page' ? <CodeBlock code={fullPageSource(entry, shown, theme, DEFAULT_NETWORK, WASM_PINS, PACKAGE_VERSIONS.connectReact)} /> : null}
+            {codeView === 'page' ? <CodeBlock code={fullPageSource(entry, shown, theme, network, WASM_PINS, PACKAGE_VERSIONS.connectReact)} /> : null}
             <button type="button" className="pg-btn pg-btn-ghost" onClick={downloadComponent}>
               Download as component
             </button>
@@ -220,7 +262,7 @@ export function galleryMatches(entry: CatalogEntry, query: string): boolean {
 
 /** /widgets: every widget as a card, with search and category filters. */
 function GalleryOverview({ entries }: { entries: readonly CatalogEntry[] }) {
-  const { isFeatured } = useRegistry();
+  const { isFeatured, showBeta, setShowBeta } = useRegistry();
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<string | null>(null);
   const categories = groupOrder([...new Set(entries.map((e) => e.category))]);
@@ -232,7 +274,7 @@ function GalleryOverview({ entries }: { entries: readonly CatalogEntry[] }) {
       <header className="pg-stack">
         <h1 style={{ margin: 0 }}>Widget gallery</h1>
         <p className="pg-muted" style={{ margin: 0 }}>
-          Every piece you can put on a page, live with a test wallet. Open one to change its settings and copy the code.
+          Stable pieces you can put on a page, live with a mock wallet. Open one to change settings and copy code for any network.
         </p>
       </header>
       <div className="pg-gallery-filters">
@@ -245,6 +287,7 @@ function GalleryOverview({ entries }: { entries: readonly CatalogEntry[] }) {
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
+        <ShowBetaToggle showBeta={showBeta} onChange={setShowBeta} id="gallery-show-beta" />
         <div className="pg-chips pg-gallery-cats" role="group" aria-label="Category">
           <button type="button" className="pg-chip" aria-pressed={category === null} onClick={() => setCategory(null)}>
             All
@@ -257,7 +300,10 @@ function GalleryOverview({ entries }: { entries: readonly CatalogEntry[] }) {
         </div>
       </div>
       <p className="pg-muted" role="status" style={{ margin: 0 }}>
-        {shown.length === entries.length ? `${entries.length} widgets` : `${shown.length} of ${entries.length} widgets`}
+        {shown.length === entries.length
+          ? `${entries.length} ${showBeta ? 'widgets' : 'stable widgets'}`
+          : `${shown.length} of ${entries.length} widgets`}
+        {!showBeta ? ' · turn on Show beta for experimental pieces' : null}
       </p>
       {shown.length ? (
         <div className="pg-template-grid">
@@ -285,13 +331,14 @@ function GalleryOverview({ entries }: { entries: readonly CatalogEntry[] }) {
               onClick={() => {
                 setQuery('');
                 setCategory(null);
+                if (!showBeta) setShowBeta(true);
               }}
             >
-              Clear filters
+              {showBeta ? 'Clear filters' : 'Show beta and clear filters'}
             </button>
           }
         >
-          Try a shorter word, or show every category.
+          {showBeta ? 'Try a shorter word, or show every category.' : 'No stable widget matches. Clear filters or show beta pieces.'}
         </EmptyState>
       )}
     </div>
@@ -300,10 +347,12 @@ function GalleryOverview({ entries }: { entries: readonly CatalogEntry[] }) {
 
 export function GalleryPage() {
   const { id } = useParams();
-  const { all, catalog, isFeatured } = useRegistry();
-  const visible = all.filter((e) => catalog.includes(e) || !e.placeable);
+  const { all, catalog, isFeatured, showBeta, setShowBeta } = useRegistry();
+  // Placeable items follow stable-first catalog; non-placeable parts stay listed when stable (or when beta is on).
+  const visible = all.filter((e) => catalog.includes(e) || (!e.placeable && (showBeta || e.status === 'stable')));
   if (!id) return <GalleryOverview entries={visible} />;
   const entry = visible.find((e) => e.id === id);
+  const hiddenBeta = !entry && !showBeta ? all.find((e) => e.id === id && e.status !== 'stable') : undefined;
   const categories = [...new Set(visible.map((e) => e.category))];
   return (
     <div className="pg-gallery">
@@ -311,6 +360,9 @@ export function GalleryPage() {
         <Link to="/widgets" className="pg-toy-chip pg-gallery-all" data-testid="gallery-all">
           ← All widgets
         </Link>
+        <div className="pg-toy-group">
+          <ShowBetaToggle showBeta={showBeta} onChange={setShowBeta} id="gallery-rail-show-beta" />
+        </div>
         {groupOrder(categories).map((c) => (
           <div key={c} className="pg-toy-group">
             <span className="pg-toy-group-label">{groupMeta(c).label}</span>
@@ -334,15 +386,23 @@ export function GalleryPage() {
       ) : (
         <div className="pg-page">
           <EmptyState
-            title="Widget not found"
+            title={hiddenBeta ? 'Beta widget hidden' : 'Widget not found'}
             testId="gallery-not-found"
             action={
-              <Link className="pg-btn pg-btn-sm" to="/widgets">
-                See all widgets
-              </Link>
+              hiddenBeta ? (
+                <button type="button" className="pg-btn pg-btn-sm" data-testid="gallery-enable-beta" onClick={() => setShowBeta(true)}>
+                  Show beta widgets
+                </button>
+              ) : (
+                <Link className="pg-btn pg-btn-sm" to="/widgets">
+                  See all widgets
+                </Link>
+              )
             }
           >
-            There is no widget called “{id}”. It may have been renamed.
+            {hiddenBeta
+              ? `“${hiddenBeta.title}” is beta. Turn on Show beta to open it.`
+              : `There is no widget called “${id}”. It may have been renamed.`}
           </EmptyState>
         </div>
       )}

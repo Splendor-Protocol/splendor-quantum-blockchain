@@ -30,7 +30,7 @@ import {
 } from './lab/ModuleSections';
 
 const NETWORK = ((import.meta.env.VITE_SQC_NETWORK as string | undefined)?.trim() ||
-  'mainnet') as NetworkId;
+  'testnet') as NetworkId;
 const CUSTOM_NETWORKS = labNetworks();
 
 const SECTIONS: Array<{ id: string; label: string }> = [

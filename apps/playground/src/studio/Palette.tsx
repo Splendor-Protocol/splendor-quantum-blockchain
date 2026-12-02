@@ -1,6 +1,8 @@
 import { memo, useEffect, useRef, useState, type DragEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { defaultProps, type CatalogEntry } from '@splendor/dapp-spec';
+import { ShowBetaToggle } from '../components/ShowBetaToggle';
+import { useRegistry } from '../registry';
 import { groupMeta, groupOrder } from '../registry/groups';
 import { PieceArt, TONE_COLORS } from './PieceArt';
 
@@ -117,6 +119,7 @@ export const Palette = memo(function Palette({
   /** Where a click adds a component ("inside the selected card", "after Hero text"); null: end of the page. */
   insertTarget?: string | null;
 }) {
+  const { showBeta, setShowBeta } = useRegistry();
   const [shelf, setShelf] = useState<string>('all');
   const [recent, setRecent] = useState<string[]>(() => readRecent());
   const [hover, setHover] = useState<Hover | null>(null);
@@ -230,6 +233,7 @@ export const Palette = memo(function Palette({
           </svg>
           <input placeholder="Search components" aria-label="Find a component" value={query} onChange={(e) => onQueryChange(e.target.value)} />
         </div>
+        <ShowBetaToggle showBeta={showBeta} onChange={setShowBeta} id="palette-show-beta" />
         <div className="pg-shelf-chips" role="group" aria-label="Filter by shelf">
           {['all', ...shelves].map((s) => {
             const meta = s === 'all' ? { label: 'All', tone: 'violet' } : groupMeta(s);
@@ -283,7 +287,15 @@ export const Palette = memo(function Palette({
           </section>
         );
       })}
-      {categories.length === 0 ? <p className="pg-muted">No components match “{query}”.</p> : null}
+      {categories.length === 0 ? (
+        <p className="pg-muted" data-testid="palette-empty">
+          {query
+            ? `No components match “${query}”.`
+            : showBeta
+              ? 'No components on this shelf.'
+              : 'Showing stable components only. Turn on Show beta for experimental pieces.'}
+        </p>
+      ) : null}
       {hover ? <PieceTooltip hover={hover} /> : null}
     </div>
   );
