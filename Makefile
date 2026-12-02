@@ -155,17 +155,14 @@ signer-pins:
 vet:
 	$(GO) vet ./...
 
-# Scans the REACHABLE dependency graph against the Go vulnerability database
-# (the same check CI runs on every push). Pinned: v1.8+ requires Go 1.26 and
-# would force a toolchain switch on the Go 1.25 toolchain in go.mod.
+# Scan the reachable dependency graph using the same pinned scanner as CI.
 vulncheck:
-	$(GO) run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+	$(GO) run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 
-# ── Install Go 1.25 (if not present) ─────────────────────────────────────
-# Must match the `go` directive in go.mod: circl v1.6.5 (ML-DSA-65) needs 1.25.
+# Install the toolchain declared in go.mod.
 install-go:
-	@echo "Installing Go 1.26.10..."
-	wget -q https://go.dev/dl/go1.26.10.linux-amd64.tar.gz -O /tmp/go.tar.gz
+	@echo "Installing Go 1.26.11..."
+	wget -q https://go.dev/dl/go1.26.11.linux-amd64.tar.gz -O /tmp/go.tar.gz
 	sudo rm -rf /usr/local/go
 	sudo tar -C /usr/local -xzf /tmp/go.tar.gz
 	rm /tmp/go.tar.gz

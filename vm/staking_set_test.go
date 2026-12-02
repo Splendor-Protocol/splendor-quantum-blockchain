@@ -52,6 +52,40 @@ func TestListActiveCorruptIndexIsError(t *testing.T) {
 	}
 }
 
+func TestStakingIndexUpdatesRejectMalformedIndex(t *testing.T) {
+	sdb := newTestState(t)
+	contract := DeployStaking(nil)
+	reg := NewStakingContract(sdb, contract)
+	const malformed = "not-json"
+	if err := sdb.SetStorageValue(contract, slotStakingIndex, []byte(malformed)); err != nil {
+		t.Fatal(err)
+	}
+	account := qcrypto.Address{1}
+	for _, update := range []func(qcrypto.Address) error{reg.addIndex, reg.removeIndex} {
+		if err := update(account); err == nil || !strings.Contains(err.Error(), "decode index") {
+			t.Fatalf("index update returned %v, want a decode error", err)
+		}
+	}
+	index, err := sdb.GetStorageValue(contract, slotStakingIndex)
+	if err != nil || string(index) != malformed {
+		t.Fatalf("malformed index was overwritten: %q, %v", index, err)
+	}
+}
+
+func TestStakingCountersReportStorageErrors(t *testing.T) {
+	sdb := newTestState(t)
+	reg := NewStakingContract(sdb, DeployStaking(nil))
+	readErr := errors.New("injected counter read")
+	sdb.FailNextStorageRead(readErr)
+	if _, err := reg.TotalStaked(); !errors.Is(err, readErr) {
+		t.Fatalf("TotalStaked returned %v, want storage error", err)
+	}
+	sdb.FailNextStorageRead(readErr)
+	if _, err := reg.ValidatorCount(); !errors.Is(err, readErr) {
+		t.Fatalf("ValidatorCount returned %v, want storage error", err)
+	}
+}
+
 func TestListActiveMissingRecordIsError(t *testing.T) {
 	sdb := newTestState(t)
 	reg := NewStakingContract(sdb, DeployStaking(nil))
@@ -83,12 +117,25 @@ func TestCommittedViewIgnoresPendingRegister(t *testing.T) {
 	if err != nil || len(pending) != 1 {
 		t.Fatalf("pending ListActive = %d err=%v, want 1", len(pending), err)
 	}
-	committed, err := reg.CommittedView().ListActive()
+	committedView := reg.CommittedView()
+	committed, err := committedView.ListActive()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(committed) != 0 {
 		t.Fatalf("committed view saw a pending registration: %+v", committed)
+	}
+	if count, err := committedView.ValidatorCount(); err != nil || count != 0 {
+		t.Fatalf("committed validator count = %d, %v, want zero", count, err)
+	}
+	if total, err := committedView.TotalStaked(); err != nil || total.Sign() != 0 {
+		t.Fatalf("committed amount staked = %v, %v, want zero", total, err)
+	}
+	if err := reg.Approve(v, qcrypto.Address{1}); err != nil {
+		t.Fatal(err)
+	}
+	if approved, err := committedView.IsApproved(qcrypto.Address{1}); err != nil || approved {
+		t.Fatalf("committed view saw a pending approval: %t, %v", approved, err)
 	}
 }
 
