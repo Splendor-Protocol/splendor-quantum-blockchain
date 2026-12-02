@@ -22,10 +22,12 @@ request to the configured devnet node. Only these operations are supported.
 | `GET` | `/tx/{hash}/receipt` |
 | `POST` | `/tx/submit` |
 
-The inner URL uses `https://` and the configured `--target-authority`. Queries
-are disabled in the pilot. Addresses use `SQ:` and 64 hex digits. Receipt
-lookups use the canonical hash from the node's submission response. The
-gateway preserves the signed JSON bytes, node HTTP status and response body.
+The inner URL uses `https://` and the configured `--target-authority`. The sole
+approved query is `?amounts=string` on receipt lookups, which preserves exact
+amounts and fees as decimal strings for JavaScript clients. Addresses use `SQ:`
+and 64 hex digits. Receipt lookups use the canonical hash from the node's
+submission response. The gateway preserves the signed JSON bytes, node HTTP
+status and response body.
 Clients must open the response envelope to read its status. An outer `200`
 indicates the encrypted response arrived. A missing or ambiguous submit
 response requires a receipt lookup when the client already knows the canonical
@@ -43,6 +45,9 @@ envelopes return inner `409`.
   relay and scope gateway ingress to the relay's network. The relay's client
   quota keys off the socket peer IP. If ingress terminates TLS or hides socket
   addresses, enforce individual quotas at that ingress and review its logs.
+- For a browser client, configure the relay's `--cors-origins` with the exact
+  app origins. The relay answers preflight locally and allows envelope POSTs
+  with `Content-Type`.
 - Run a devnet node with its transaction index available. The example gateway
   and node share a host through `127.0.0.1:8080`. A remote node requires a fixed
   HTTPS origin and a trusted certificate. Restrict the node RPC listener to

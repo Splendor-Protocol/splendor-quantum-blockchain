@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/splendor-protocol/splendor-quantum-blockchain/internal/sqpl"
@@ -31,6 +32,7 @@ func run(ctx context.Context, args []string) error {
 	clientCert := flags.String("client-cert", "", "relay mTLS client certificate")
 	clientKey := flags.String("client-key", "", "relay mTLS client key")
 	maxIPs := flags.Int("max-client-ips", 4096, "maximum client IPs tracked per quota window")
+	allowedOrigins := flags.String("cors-origins", "", "comma-separated browser origins allowed to call the relay")
 	limits := sqpl.LimitFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -47,7 +49,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	h, err := sqpl.NewRelay(sqpl.RelayConfig{GatewayURL: *gatewayURL, GatewayRoots: roots,
-		Certificate: credentials, MaxClientIPs: *maxIPs, Limits: *limits})
+		Certificate: credentials, MaxClientIPs: *maxIPs, Limits: *limits, AllowedOrigins: strings.Split(*allowedOrigins, ",")})
 	if err != nil {
 		return err
 	}

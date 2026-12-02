@@ -57,7 +57,7 @@ func readBounded(r io.Reader, length, limit int64) ([]byte, error) {
 
 func envelope(w http.ResponseWriter, r *http.Request, path string) bool {
 	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.EscapedPath() != path || r.URL.RawQuery != "" || r.URL.ForceQuery {
+	if !matchesEndpoint(r, path) {
 		w.WriteHeader(http.StatusNotFound)
 		return false
 	}
@@ -71,6 +71,10 @@ func envelope(w http.ResponseWriter, r *http.Request, path string) bool {
 		return false
 	}
 	return true
+}
+
+func matchesEndpoint(r *http.Request, path string) bool {
+	return r.URL.EscapedPath() == path && r.URL.RawQuery == "" && !r.URL.ForceQuery
 }
 
 func hasContentType(h http.Header, want string) bool {

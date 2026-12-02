@@ -115,6 +115,58 @@ func TestRelayClientQuotaUsesSocketPeer(t *testing.T) {
 	}
 }
 
+func TestRelayBrowserPreflight(t *testing.T) {
+	const origin = "https://wallet.devnet.example"
+	cert, _ := testCertificate(t, testRelayName, x509.ExtKeyUsageClientAuth)
+	config := RelayConfig{GatewayURL: "https://gateway.devnet.example" + GatewayPath, Certificate: cert,
+		MaxClientIPs: 1, Limits: DefaultLimits()}
+	for _, invalid := range []string{"*", "https://*.example", origin + "/path", origin + "?", origin + "#", "null"} {
+		config.AllowedOrigins = []string{invalid}
+		if _, err := NewRelay(config); err == nil {
+			t.Errorf("accepted invalid browser origin %q", invalid)
+		}
+	}
+	for _, tc := range []struct {
+		name, origin, path, method, headers string
+		configure                           bool
+		status                              int
+	}{
+		{"allowed", origin, RelayPath, "POST", "content-type", true, 204},
+		{"disabled", origin, RelayPath, "POST", "content-type", false, 405},
+		{"wrong_origin", "https://other.example", RelayPath, "POST", "content-type", true, 403},
+		{"wrong_path", origin, GatewayPath, "POST", "content-type", true, 404},
+		{"unsupported_method", origin, RelayPath, "GET", "content-type", true, 403},
+		{"extra_headers", origin, RelayPath, "POST", "authorization, content-type", true, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config
+			cfg.AllowedOrigins = nil
+			if tc.configure {
+				cfg.AllowedOrigins = []string{origin}
+			}
+			h, err := NewRelay(cfg)
+			h = must(t, h, err)
+			r := httptest.NewRequest(http.MethodOptions, tc.path, nil)
+			r.Header.Set("Origin", tc.origin)
+			r.Header.Set("Access-Control-Request-Method", tc.method)
+			r.Header.Set("Access-Control-Request-Headers", tc.headers)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tc.status || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Access-Control-Allow-Credentials") != "" {
+				t.Fatalf("preflight status = %d, headers = %v", w.Code, w.Header())
+			}
+			if tc.status == http.StatusNoContent {
+				if w.Header().Get("Access-Control-Allow-Origin") != origin || w.Header().Get("Access-Control-Allow-Methods") != "POST" ||
+					w.Header().Get("Access-Control-Allow-Headers") != "Content-Type" {
+					t.Fatalf("unexpected allowed preflight headers: %v", w.Header())
+				}
+			} else if w.Header().Get("Access-Control-Allow-Origin") != "" {
+				t.Fatalf("denied preflight granted origin: %v", w.Header())
+			}
+		})
+	}
+}
+
 func TestGatewayNodeErrors(t *testing.T) {
 	key := testKey(t, 4, time.Now().Add(time.Hour))
 	clientCert, _ := testCertificate(t, testRelayName, x509.ExtKeyUsageClientAuth)

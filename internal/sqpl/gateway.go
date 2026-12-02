@@ -138,7 +138,7 @@ func (h *gateway) process(outer *http.Request, opener *twoway.RequestOpener, wir
 		return innerError(http.StatusBadRequest, "invalid binary HTTP request")
 	}
 	defer func() { _ = req.Body.Close() }()
-	path, ok := rpcPath(req)
+	route, ok := rpcRoute(req)
 	if !ok {
 		return innerError(http.StatusForbidden, "route is outside the private RPC policy")
 	}
@@ -167,48 +167,56 @@ func (h *gateway) process(outer *http.Request, opener *twoway.RequestOpener, wir
 			return innerError(http.StatusServiceUnavailable, "private submission is unavailable")
 		}
 	}
-	return h.forward(req, path, content)
+	return h.forward(req, route, content)
 }
 
-func rpcPath(r *http.Request) (string, bool) {
+func rpcRoute(r *http.Request) (url.URL, bool) {
 	u := r.URL
-	if u.Host != "" || u.Scheme != "" || u.RawQuery != "" || u.ForceQuery || strings.HasPrefix(u.Path, "//") {
-		return "", false
+	if u.Host != "" || u.Scheme != "" || strings.HasPrefix(u.Path, "//") {
+		return url.URL{}, false
 	}
 	if u.RawPath != "" && strings.ReplaceAll(u.RawPath, "%3a", "%3A") != strings.Replace(u.Path, ":", "%3A", 1) {
-		return "", false
+		return url.URL{}, false
 	}
+	hasQuery := u.RawQuery != "" || u.ForceQuery
 	switch r.Method {
 	case http.MethodGet:
-		for _, prefix := range []string{"/balance/", "/nonce/"} {
-			if value, found := strings.CutPrefix(u.Path, prefix); found {
-				addr, err := qcrypto.AddressFromString(value)
-				if err == nil {
-					return prefix + addr.String(), true
-				}
-				return "", false
-			}
-		}
 		if strings.HasPrefix(u.Path, "/tx/") && strings.HasSuffix(u.Path, "/receipt") {
+			const stringAmounts = "amounts=string"
+			if hasQuery && u.RawQuery != stringAmounts {
+				return url.URL{}, false
+			}
 			hash := strings.TrimSuffix(strings.TrimPrefix(u.Path, "/tx/"), "/receipt")
 			hash = strings.TrimPrefix(strings.ToLower(hash), "0x")
 			if len(hash) == 64 {
 				if _, err := hex.DecodeString(hash); err == nil {
-					return "/tx/" + hash + "/receipt", true
+					return url.URL{Path: "/tx/" + hash + "/receipt", RawQuery: u.RawQuery}, true
 				}
 			}
 		}
+		if hasQuery {
+			return url.URL{}, false
+		}
+		for _, prefix := range []string{"/balance/", "/nonce/"} {
+			if value, found := strings.CutPrefix(u.Path, prefix); found {
+				addr, err := qcrypto.AddressFromString(value)
+				if err == nil {
+					return url.URL{Path: prefix + addr.String()}, true
+				}
+				return url.URL{}, false
+			}
+		}
 	case http.MethodPost:
-		if u.Path == "/tx/submit" {
-			return u.Path, true
+		if !hasQuery && u.Path == "/tx/submit" {
+			return url.URL{Path: u.Path}, true
 		}
 	}
-	return "", false
+	return url.URL{}, false
 }
 
-func (h *gateway) forward(inner *http.Request, path string, content []byte) *http.Response {
+func (h *gateway) forward(inner *http.Request, route url.URL, content []byte) *http.Response {
 	target := h.origin
-	target.Path = path
+	target.Path, target.RawQuery = route.Path, route.RawQuery
 	req, err := upstreamRequest(inner.Context(), inner.Method, target, content)
 	if err != nil {
 		return innerError(http.StatusBadGateway, "node request failed")

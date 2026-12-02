@@ -139,7 +139,7 @@ func postEnvelope(t *testing.T, client *http.Client, dest string, wire []byte, h
 
 func assertStripped(t *testing.T, entries http.Header) {
 	t.Helper()
-	for _, key := range []string{"Forwarded", "X-Forwarded-For", "X-Real-IP", "Cookie", "Authorization", "Proxy-Authorization", "Traceparent", "X-Request-ID", "Baggage", "User-Agent", "Referer"} {
+	for _, key := range []string{"Forwarded", "X-Forwarded-For", "X-Real-IP", "Cookie", "Authorization", "Proxy-Authorization", "Traceparent", "X-Request-ID", "Baggage", "User-Agent", "Referer", "Origin"} {
 		if len(entries.Values(key)) != 0 {
 			t.Errorf("upstream received client header %s", key)
 		}
@@ -220,8 +220,9 @@ func TestRelayGatewayNodeRoundTrip(t *testing.T) {
 		r.Body = io.NopCloser(bytes.NewReader(b))
 		gatewayHandler.ServeHTTP(w, r)
 	}), serverCert, clientRoots)
+	const browserOrigin = "https://wallet.devnet.example"
 	relayHandler, err := NewRelay(RelayConfig{GatewayURL: gatewayHTTP.URL + GatewayPath, GatewayRoots: serverRoots,
-		Certificate: clientCert, MaxClientIPs: 16, Limits: DefaultLimits()})
+		Certificate: clientCert, MaxClientIPs: 16, Limits: DefaultLimits(), AllowedOrigins: []string{browserOrigin}})
 	relayHandler = must(t, relayHandler, err)
 	relayHTTP := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.RemoteAddr = testClientIP + ":51300"
@@ -232,12 +233,12 @@ func TestRelayGatewayNodeRoundTrip(t *testing.T) {
 		"Forwarded": {"for=" + testClientIP}, "X-Forwarded-For": {testClientIP}, "X-Real-Ip": {testClientIP},
 		"Cookie": {"session=synthetic"}, "Authorization": {"Bearer synthetic"}, "Proxy-Authorization": {"Basic synthetic"},
 		"Traceparent": {"synthetic-trace"}, "X-Request-Id": {"synthetic-request"}, "Baggage": {"synthetic-baggage"},
-		"User-Agent": {"synthetic-agent"}, "Referer": {"https://client.example"},
+		"User-Agent": {"synthetic-agent"}, "Referer": {"https://client.example"}, "Origin": {browserOrigin},
 	}
 	throughRelay := func(t *testing.T, wire []byte, sealer *twoway.RequestSealer) (int, []byte) {
 		t.Helper()
 		status, cipher, headers := postEnvelope(t, relayHTTP.Client(), relayHTTP.URL+RelayPath, wire, identityHeaders)
-		if status != http.StatusOK || headers.Get("Content-Type") != ResponseContentType {
+		if status != http.StatusOK || headers.Get("Content-Type") != ResponseContentType || headers.Get("Access-Control-Allow-Origin") != browserOrigin {
 			t.Fatalf("outer response = %d %v", status, headers)
 		}
 		select {
@@ -264,7 +265,7 @@ func TestRelayGatewayNodeRoundTrip(t *testing.T) {
 			t.Fatal("request missed the fixed node")
 		}
 	}
-	compareRead := func(t *testing.T, path, innerPath string) {
+	compareRead := func(t *testing.T, path, innerPath string) []byte {
 		t.Helper()
 		wire, sealer := sealRequest(t, key, http.MethodGet, "https://"+testAuthority+innerPath, nil, identityHeaders)
 		status, body := throughRelay(t, wire, sealer)
@@ -274,6 +275,7 @@ func TestRelayGatewayNodeRoundTrip(t *testing.T) {
 			t.Fatalf("private response = %d %s, direct = %d %s", status, body, direct.Code, direct.Body)
 		}
 		assertNode(t, path, nil)
+		return body
 	}
 	t.Run("balance", func(t *testing.T) {
 		compareRead(t, "/balance/"+from.String(), "/balance/"+url.QueryEscape(from.String()))
@@ -314,6 +316,15 @@ func TestRelayGatewayNodeRoundTrip(t *testing.T) {
 		}
 		path := "/tx/" + accepted.Hash + "/receipt"
 		compareRead(t, path, path)
+		path += "?amounts=string"
+		body = compareRead(t, path, path)
+		var precise struct{ Amount, Fee string }
+		if err := json.Unmarshal(body, &precise); err != nil {
+			t.Fatal(err)
+		}
+		if precise.Amount != tx.Amount.String() || precise.Fee != tx.Fee.String() {
+			t.Fatalf("receipt amount and fee = %+v", precise)
+		}
 	})
 }
 
@@ -333,12 +344,19 @@ func TestGatewayRejectsInvalidRequests(t *testing.T) {
 	h = must(t, h, err)
 	clientCert, _ := testCertificate(t, testRelayName, x509.ExtKeyUsageClientAuth)
 	addr := (qcrypto.Address{0x20}).String()
+	receipt := "https://" + testAuthority + "/tx/" + strings.Repeat("a", 64) + "/receipt"
 	for _, tc := range []struct {
 		name, method, target string
 		body                 []byte
 		status               int
 	}{
 		{"query", "GET", "https://" + testAuthority + "/balance/" + addr + "?trace=synthetic", nil, 403},
+		{"amounts_query_on_balance", "GET", "https://" + testAuthority + "/balance/" + addr + "?amounts=string", nil, 403},
+		{"amounts_query_on_submit", "POST", "https://" + testAuthority + "/tx/submit?amounts=string", []byte("{}"), 403},
+		{"unapproved_receipt_amounts", "GET", receipt + "?amounts=number", nil, 403},
+		{"extra_receipt_query", "GET", receipt + "?amounts=string&trace=synthetic", nil, 403},
+		{"duplicate_receipt_query", "GET", receipt + "?amounts=string&amounts=string", nil, 403},
+		{"empty_receipt_query", "GET", receipt + "?", nil, 403},
 		{"other_authority", "GET", "https://other.example/balance/" + addr, nil, 403},
 		{"other_scheme", "GET", "http://" + testAuthority + "/balance/" + addr, nil, 403},
 		{"unsupported_route", "GET", "https://" + testAuthority + "/peers", nil, 403},
