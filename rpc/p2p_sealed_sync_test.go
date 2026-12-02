@@ -3,8 +3,10 @@ package rpc
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -174,10 +176,20 @@ func TestSealedRequestsBeyondInFlightCapAreShedBeforeDecryption(t *testing.T) {
 			return nil
 		},
 	})
-	srv := httptest.NewServer(router)
+	output := captureRPCLogs(t)
+	const sourceIP = "203.0.113.99"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.RemoteAddr = sourceIP + ":41230"
+		router.ServeHTTP(w, r)
+	}))
 	defer srv.Close()
+	releaseHandler := sync.OnceFunc(func() { close(release) })
+	defer releaseHandler()
 
 	cache := network.NewIdentityCache()
+	if err := cache.Pin(srv.URL, pub.Bytes()); err != nil {
+		t.Fatal(err)
+	}
 	first := make(chan error, 1)
 	go func() {
 		first <- cache.SendSealed(srv.URL, "write-secret", network.KindBlock, []byte(`{}`))
@@ -200,7 +212,7 @@ func TestSealedRequestsBeyondInFlightCapAreShedBeforeDecryption(t *testing.T) {
 		t.Fatalf("handler ran %d times; the shed request must not be decrypted or handled", n)
 	}
 
-	close(release)
+	releaseHandler()
 	if err := <-first; err != nil {
 		t.Fatalf("the request that held the slot should have succeeded: %v", err)
 	}
@@ -208,6 +220,7 @@ func TestSealedRequestsBeyondInFlightCapAreShedBeforeDecryption(t *testing.T) {
 	if err := cache.SendSealed(srv.URL, "write-secret", network.KindBlock, []byte(`{}`)); err != nil {
 		t.Fatalf("a request after the slot was released was refused: %v", err)
 	}
+	assertRPCPrivacyLogs(t, output, []rpcPrivacyEvent{{Message: "p2p: sealed request shed, too many in flight"}}, sourceIP)
 }
 
 // Writes must still be rejected on the same endpoint when the token is wrong,

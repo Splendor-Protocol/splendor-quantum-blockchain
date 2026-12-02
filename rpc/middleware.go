@@ -250,6 +250,8 @@ func (g *ExecGuard) Wrap(h http.HandlerFunc) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !g.limiter.Allow(g.limiter.clientKey(r)) {
+			log.Debug().Str("route", rpcLogRoute(r)).Int("status", http.StatusTooManyRequests).
+				Msg("RPC execution rejected")
 			w.Header().Set("Retry-After", "1")
 			writeError(w, http.StatusTooManyRequests, "rate limit exceeded")
 			return
@@ -262,6 +264,8 @@ func (g *ExecGuard) Wrap(h http.HandlerFunc) http.Handler {
 			default:
 				// Shed rather than queue: a queued request still holds a
 				// connection and a goroutine, which is most of the cost.
+				log.Debug().Str("route", rpcLogRoute(r)).Int("status", http.StatusServiceUnavailable).
+					Msg("RPC execution rejected")
 				w.Header().Set("Retry-After", "1")
 				writeError(w, http.StatusServiceUnavailable, "node busy: too many concurrent simulations")
 				return
@@ -338,8 +342,7 @@ func (a *WriteAuth) Middleware(next http.Handler) http.Handler {
 		}
 		if !a.Check(r) {
 			log.Warn().
-				Str("path", r.URL.Path).
-				Str("remote", r.RemoteAddr).
+				Str("route", rpcLogRoute(r)).
 				Msg("rejected unauthenticated write-plane request")
 			writeError(w, http.StatusUnauthorized, "missing or invalid X-Node-Auth token")
 			return
