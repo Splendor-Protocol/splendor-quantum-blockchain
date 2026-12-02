@@ -1469,6 +1469,7 @@ func runNode(cmd *cobra.Command, args []string) error {
 	httpServer := &http.Server{
 		Addr:        flagRPCAddr,
 		Handler:     nodeMetrics.Middleware(coreRPC.CORS().Middleware(router)),
+		ErrorLog:    rpc.ListenerErrorLogger(),
 		ReadTimeout: 10 * time.Second,
 		// Ordinary RPC writes must finish in 60s. /ws slides this deadline
 		// on every event and heartbeat via ResponseController.

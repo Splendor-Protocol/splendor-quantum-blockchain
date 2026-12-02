@@ -16,11 +16,14 @@ and use `unmatched` when routing fails. Execution-guard and write-auth
 rejections also use route templates. The limiter still identifies clients
 according to the node's trusted-proxy configuration.
 
+HTTP listener errors use fixed diagnostics, including for failed TLS
+handshakes and handler panics. Transaction admission and eviction events
+omit sender addresses, nonces, and fees.
+
 Before enabling private RPC, verify the deployed CDN, tunnel, reverse proxy,
 and log collectors. Infrastructure access and error logs can record request
 paths, query strings, and client IPs. The Nginx example in `DEPLOY.md` inherits
-the host access-log settings. The Go listener can also report a peer address
-when a TLS handshake fails.
+the host access-log settings.
 
 ## Units and status codes
 

@@ -98,10 +98,19 @@ func TestRPCLogsUseRouteTemplates(t *testing.T) {
 	}
 
 	core := New(Config{}, sdb, nil, nil, nil, nil)
+	txIndex, err := state.NewTxIndexStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := txIndex.Close(); err != nil {
+			t.Errorf("close transaction index: %v", err)
+		}
+	})
 	outer := mux.NewRouter()
 	guard := NewExecGuard(0.001, 1, 1, 0, true)
 	RegisterStateRoutes(outer, sdb, nil, guard)
-	RegisterExplorerRoutes(outer, nil, sdb, nil, nil, NewWriteAuth("write-token"), guard, nil)
+	RegisterExplorerRoutes(outer, txIndex, sdb, nil, nil, NewWriteAuth("write-token"), guard, nil)
 	outer.PathPrefix("/").Handler(core)
 
 	const remoteIP = "203.0.113.23"
@@ -171,6 +180,13 @@ func TestRPCLogsUseRouteTemplates(t *testing.T) {
 			Route: "/peers/announce", Message: "rejected unauthenticated write-plane request",
 		}}, sensitive...)
 	})
+
+	t.Run("explorer_receipt_error", func(t *testing.T) {
+		receiptHash := strings.Repeat("ab", 32)
+		output := captureRPCLogs(t)
+		request(t, http.MethodGet, "/tx/"+receiptHash+"/receipt", forwardedIP, http.StatusNotFound)
+		assertRPCPrivacyLogs(t, output, nil, append(sensitive, receiptHash)...)
+	})
 }
 
 func TestRPCLogRouteWithoutTemplate(t *testing.T) {
@@ -212,6 +228,52 @@ func TestRPCLogMethod(t *testing.T) {
 		if got := rpcLogMethod(method); got != "other" {
 			t.Errorf("method label for %q = %q, want other", method, got)
 		}
+	}
+}
+
+func TestRPCSubmitLogsOmitTransactionDetails(t *testing.T) {
+	server, stateDB := relayServer(t, nil)
+	tx := fundedTransfer(t, stateDB, 0)
+	body, err := json.Marshal(tx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const peerIP = "203.0.113.150"
+	const forwardedIP = "198.51.100.150"
+	const query = "synthetic-private-submit-query"
+	req := httptest.NewRequest(http.MethodPost, "/tx/submit?value="+query, bytes.NewReader(body))
+	req.RemoteAddr = peerIP + ":41230"
+	req.Header.Set("X-Forwarded-For", forwardedIP)
+	rec := httptest.NewRecorder()
+	output := captureRPCLogs(t)
+	server.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("submit returned %d: %s", rec.Code, rec.Body)
+	}
+	assertRPCPrivacyLogs(t, output, []rpcPrivacyEvent{
+		{Method: http.MethodPost, Route: "/tx/submit", Message: "RPC request"},
+		{Message: "tx added to mempool"},
+	}, tx.From.String(), tx.To.String(), peerIP, forwardedIP, query, `"nonce"`, `"fee"`)
+}
+
+func TestRPCListenerErrorsOmitRequestDetails(t *testing.T) {
+	server := New(Config{}, nil, nil, nil, nil, nil)
+	const peerIP = "203.0.113.151"
+	const path = "/tx/synthetic-private-receipt"
+	const query = "synthetic-private-listener-query"
+	for _, tc := range []struct {
+		name, diagnostic, event string
+	}{
+		{"handshake", "http: TLS handshake error from ", "RPC TLS handshake failed"},
+		{"panic", "http: panic serving ", "RPC handler panicked"},
+		{"http2_panic", "http2: panic serving ", "RPC handler panicked"},
+		{"other", "http: listener error: ", "RPC listener reported an error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			output := captureRPCLogs(t)
+			server.httpServer.ErrorLog.Printf("%s%s: %s?value=%s", tc.diagnostic, peerIP, path, query)
+			assertRPCPrivacyLogs(t, output, []rpcPrivacyEvent{{Message: tc.event}}, peerIP, path, query)
+		})
 	}
 }
 
