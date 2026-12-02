@@ -535,10 +535,8 @@ func PreflightModuleCall(data []byte, schedule forks.Schedule, height uint64) (M
 	if gate != "" && height != 0 && !schedule.Active(gate, height) {
 		return mc, fmt.Errorf("%s: %q: %w: %s is not scheduled at height %d", mc.Module, mc.Action, ErrForkInactive, gate, height)
 	}
-	if RequiresEnrollmentProof(mc) {
-		if _, err := parseEnrollmentCall(mc, data); err != nil {
-			return mc, err
-		}
+	if _, err := parseAuthPolicyCall(mc, data, schedule, height); err != nil {
+		return mc, err
 	}
 	return mc, nil
 }

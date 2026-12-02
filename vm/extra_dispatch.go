@@ -64,15 +64,24 @@ func dispatchValidators(stateDB *state.StateDB, ctx ModuleContext, action string
 		if err := requireFork(ctx, forks.ValidatorsAdmissionV1); err != nil {
 			return err
 		}
-		var p struct {
-			Address string `json:"address"`
-		}
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return err
-		}
-		addr, err := qcrypto.AddressFromString(p.Address)
-		if err != nil {
-			return fmt.Errorf("validators %s: address: %w", action, err)
+		var addr qcrypto.Address
+		if ctx.Forks.Active(forks.AuthPolicyAdmissionV1, ctx.Height) {
+			if ctx.authPolicy == nil {
+				return hard(fmt.Errorf("auth policy: validator action was not authenticated"))
+			}
+			addr = ctx.authPolicy.target
+		} else {
+			var p struct {
+				Address string `json:"address"`
+			}
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return err
+			}
+			var err error
+			addr, err = qcrypto.AddressFromString(p.Address)
+			if err != nil {
+				return fmt.Errorf("validators %s: address: %w", action, err)
+			}
 		}
 		if action == "approve" {
 			return reg.Approve(ctx.Caller, addr)

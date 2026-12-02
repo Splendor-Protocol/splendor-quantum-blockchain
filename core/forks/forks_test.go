@@ -282,6 +282,33 @@ func TestAuthPolicyEnrollmentFork(t *testing.T) {
 	}
 }
 
+func TestAuthPolicyActivationDependencies(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		module, validators, enroll, at uint64
+		valid                          bool
+	}{
+		{"legacy", 0, 0, 0, 0, true},
+		{"enrollment without admission", 1, 0, 2, 0, true},
+		{"separate valid heights", 1, 2, 3, 4, true},
+		{"enrollment missing module revert", 0, 0, 2, 0, false},
+		{"enforcement missing enrollment", 1, 2, 0, 4, false},
+		{"enforcement missing validator admission", 1, 0, 2, 4, false},
+		{"enforcement simultaneous with enrollment", 1, 2, 4, 4, false},
+		{"enforcement simultaneous with validator admission", 1, 4, 2, 4, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := Schedule{
+				ModuleRevertV1: tc.module, ValidatorsV1: tc.validators, ValidatorsAdmissionV1: tc.validators,
+				AuthPolicyEnrollV1: tc.enroll, AuthPolicyAdmissionV1: tc.at,
+			}
+			if err := s.Validate(); (err == nil) != tc.valid {
+				t.Fatalf("valid=%v, got %v", tc.valid, err)
+			}
+		})
+	}
+}
+
 func TestLiveGenesisDoesNotScheduleGenesisHashV1(t *testing.T) {
 	for _, path := range []string{"../../genesis-production.json", "../../genesis-local.json"} {
 		raw, err := os.ReadFile(path)
