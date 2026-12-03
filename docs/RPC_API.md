@@ -9,6 +9,22 @@ metrics are a separate listener, `--metrics-addr` (default
 `127.0.0.1:9100`), serving `/metrics` and `/health`. They leak node
 internals; keep them private.
 
+## Request logging
+
+Node application request logs use route templates such as `/balance/{address}`
+and use `unmatched` when routing fails. Execution-guard and write-auth
+rejections also use route templates. The limiter still identifies clients
+according to the node's trusted-proxy configuration.
+
+HTTP listener errors use fixed diagnostics, including for failed TLS
+handshakes and handler panics. Transaction admission and eviction events
+omit sender addresses, nonces, and fees.
+
+Before enabling private RPC, verify the deployed CDN, tunnel, reverse proxy,
+and log collectors. Infrastructure access and error logs can record request
+paths, query strings, and client IPs. The Nginx example in `DEPLOY.md` inherits
+the host access-log settings.
+
 ## Units and status codes
 
 Amounts, fees, and bonds are integers in the **smallest SPLD unit**.

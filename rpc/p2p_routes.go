@@ -151,7 +151,7 @@ func RegisterP2PRoutes(r *mux.Router, cfg P2PConfig) {
 
 		src := sealedClientKey(r, cfg.TrustProxy)
 		if srcSlots != nil && !srcSlots.acquire(src) {
-			log.Debug().Str("remote", r.RemoteAddr).Msg("p2p: sealed request shed, per-source cap")
+			log.Debug().Msg("p2p: sealed request shed, per-source cap")
 			w.Header().Set("Retry-After", "1")
 			writeError(w, http.StatusServiceUnavailable, "node busy: too many sealed requests from this source")
 			return
@@ -167,7 +167,7 @@ func RegisterP2PRoutes(r *mux.Router, cfg P2PConfig) {
 			case slots <- struct{}{}:
 				defer func() { <-slots }()
 			default:
-				log.Debug().Str("remote", r.RemoteAddr).Msg("p2p: sealed request shed, too many in flight")
+				log.Debug().Msg("p2p: sealed request shed, too many in flight")
 				w.Header().Set("Retry-After", "1")
 				writeError(w, http.StatusServiceUnavailable, "node busy: too many sealed requests in flight")
 				return
@@ -190,7 +190,7 @@ func RegisterP2PRoutes(r *mux.Router, cfg P2PConfig) {
 		if err != nil {
 			// Do not echo the reason: a caller who cannot decrypt should not
 			// learn which key or window it missed.
-			log.Debug().Err(err).Str("remote", r.RemoteAddr).Msg("p2p: envelope failed to open")
+			log.Debug().Err(err).Msg("p2p: envelope failed to open")
 			writeError(w, http.StatusBadRequest, "envelope could not be opened")
 			return
 		}
@@ -240,7 +240,7 @@ func RegisterP2PRoutes(r *mux.Router, cfg P2PConfig) {
 				return
 			}
 			if subtle.ConstantTimeCompare([]byte(req.Token), []byte(cfg.Token)) != 1 {
-				log.Warn().Str("remote", r.RemoteAddr).Str("kind", req.Kind).
+				log.Warn().Str("kind", req.Kind).
 					Msg("p2p: sealed request carried an invalid write-plane token")
 				writeError(w, http.StatusUnauthorized, "invalid write-plane token")
 				return
@@ -402,7 +402,7 @@ func serveSealedRead(w http.ResponseWriter, r *http.Request, cfg P2PConfig, req 
 
 	replyEnv, err := network.SealToKEM(req.ReplyKEM, payload)
 	if err != nil {
-		log.Debug().Err(err).Str("remote", r.RemoteAddr).Msg("p2p: could not seal read reply")
+		log.Debug().Err(err).Msg("p2p: could not seal read reply")
 		writeError(w, http.StatusBadRequest, "reply key rejected")
 		return
 	}
