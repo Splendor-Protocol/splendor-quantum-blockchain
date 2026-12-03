@@ -1,0 +1,26 @@
+[Unit]
+Description=SQPL private RPC devnet relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=sqpl-relay
+Group=sqpl-relay
+LoadCredential=server.crt:/etc/sqpl-relay/server.crt
+LoadCredential=server.key:/etc/sqpl-relay/server.key
+LoadCredential=client.crt:/etc/sqpl-relay/client.crt
+LoadCredential=client.key:/etc/sqpl-relay/client.key
+LoadCredential=gateway-ca.pem:/etc/sqpl-relay/gateway-ca.pem
+ExecStart=/usr/local/bin/sqpl-relay --listen :7443 \
+    --tls-cert %d/server.crt --tls-key %d/server.key \
+    --client-cert %d/client.crt --client-key %d/client.key \
+    --gateway-ca %d/gateway-ca.pem --gateway https://gateway.devnet.example:8443/sqpl/gateway \
+    --timeout 15s --requests 60 --window 1m --concurrency 32
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
