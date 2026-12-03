@@ -277,11 +277,7 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 	// Make room only now that the transaction is known to be valid, so a bad
 	// signature can never cost an honest sender their slot.
 	if victim != nil {
-		log.Debug().
-			Str("evicted", victim.tx.From.String()).
-			Str("evicted_fee", victim.tx.Fee.String()).
-			Str("incoming_fee", tx.Fee.String()).
-			Msg("mempool full: evicted cheapest transaction")
+		log.Debug().Msg("mempool full: evicted cheapest transaction")
 		m.removeLocked(victim.hash)
 	}
 
@@ -304,11 +300,7 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 		return m.byAddr[tx.From][i].tx.Nonce < m.byAddr[tx.From][j].tx.Nonce
 	})
 
-	log.Debug().
-		Str("from", tx.From.String()).
-		Uint64("nonce", tx.Nonce).
-		Str("fee", tx.Fee.String()).
-		Msg("tx added to mempool")
+	log.Debug().Msg("tx added to mempool")
 
 	return nil
 }

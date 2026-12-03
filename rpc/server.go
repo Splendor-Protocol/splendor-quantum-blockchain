@@ -227,6 +227,7 @@ func New(
 	s.httpServer = &http.Server{
 		Addr:         cfg.ListenAddr,
 		Handler:      s.router,
+		ErrorLog:     ListenerErrorLogger(),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 15 * time.Second,
 		IdleTimeout:  60 * time.Second,
@@ -258,6 +259,11 @@ func (s *Server) Router() *mux.Router {
 func (s *Server) buildRouter() *mux.Router {
 	r := mux.NewRouter()
 	r.Use(loggingMiddleware)
+	// Gorilla only runs router middleware when a route matches.
+	r.NotFoundHandler = loggingMiddleware(http.NotFoundHandler())
+	r.MethodNotAllowedHandler = loggingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
 	r.Use(s.cors.Middleware)
 
 	// ── Read plane: safe to expose publicly ──────────────────────────────
@@ -805,10 +811,28 @@ func parseAddress(s string) (qcrypto.Address, error) {
 func loggingMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		log.Debug().
-			Str("method", r.Method).
-			Str("path", r.URL.Path).
-			Str("remote", r.RemoteAddr).
+			Str("method", rpcLogMethod(r.Method)).
+			Str("route", rpcLogRoute(r)).
 			Msg("RPC request")
 		next.ServeHTTP(w, r)
 	})
+}
+
+func rpcLogRoute(r *http.Request) string {
+	if route := mux.CurrentRoute(r); route != nil {
+		if template, err := route.GetPathTemplate(); err == nil && template != "" {
+			return template
+		}
+	}
+	return "unmatched"
+}
+
+func rpcLogMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodConnect, http.MethodOptions, http.MethodTrace:
+		return method
+	default:
+		return "other"
+	}
 }

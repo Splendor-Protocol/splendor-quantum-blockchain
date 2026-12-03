@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -45,10 +46,21 @@ func TestSealedPerSourceCapShedsSameIP(t *testing.T) {
 			return nil
 		},
 	})
-	srv := httptest.NewServer(router)
+	output := captureRPCLogs(t)
+	const sourceIP = "203.0.113.98"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.RemoteAddr = sourceIP + ":41230"
+		router.ServeHTTP(w, r)
+	}))
 	defer srv.Close()
+	releaseHandler := sync.OnceFunc(func() { close(release) })
+	defer releaseHandler()
 
 	cache := network.NewIdentityCache()
+	pub, _ := identity.SigningKeys()
+	if err := cache.Pin(srv.URL, pub.Bytes()); err != nil {
+		t.Fatal(err)
+	}
 	first := make(chan error, 1)
 	go func() {
 		first <- cache.SendSealed(srv.URL, "write-secret", network.KindBlock, []byte(`{}`))
@@ -68,8 +80,9 @@ func TestSealedPerSourceCapShedsSameIP(t *testing.T) {
 	}
 
 	// A different RemoteAddr must not be blamed on the per-source cap.
+	const otherIP = "203.0.113.99"
 	other := httptest.NewRequest(http.MethodPost, network.PathSealed, bytes.NewReader([]byte("nope")))
-	other.RemoteAddr = "203.0.113.99:9"
+	other.RemoteAddr = otherIP + ":9"
 	other.ContentLength = 4
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, other)
@@ -77,10 +90,11 @@ func TestSealedPerSourceCapShedsSameIP(t *testing.T) {
 		t.Fatalf("other source was shed on per-source cap: %s", rec.Body.String())
 	}
 
-	close(release)
+	releaseHandler()
 	if err := <-first; err != nil {
 		t.Fatalf("held request failed: %v", err)
 	}
+	assertRPCPrivacyLogs(t, output, []rpcPrivacyEvent{{Message: "p2p: sealed request shed, per-source cap"}}, sourceIP, otherIP)
 }
 
 func TestSealedOversizeContentLengthRejectedBeforeSlot(t *testing.T) {
