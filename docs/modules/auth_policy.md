@@ -2,7 +2,9 @@
 
 `mldsa65-slh128s-v1` pairs an account's registered ML-DSA-65 key with
 an SLH-DSA-SHA2-128s key. `auth_policy_enroll_v1` enables `auth_policy.enroll`.
-The enrolled record belongs to the existing SQ address and starts at version and epoch `1`.
+`auth_policy_admission_v1` requires both keys for `validators.approve` and
+`validators.revoke`. The caller must still be an active validator. The enrolled
+record belongs to the existing SQ address and starts at version and epoch `1`.
 Each account can enroll once. Rotation and recovery require a separate policy.
 
 ## Signing bytes
@@ -57,6 +59,25 @@ with standard padded Base64 for the 32-byte SLH public key and 7,856-byte proof.
 }
 ```
 
+Approval calldata uses `params.proof`. For revocation use `revoke` and sign the
+digest for that action. Use unsigned JSON integers for the epoch and expiry.
+
+```json
+{
+  "module": "validators",
+  "action": "approve",
+  "params": {
+    "address": "SQ:404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+    "proof": {
+      "epoch": 1,
+      "expiry_height": 42,
+      "sig_mldsa": "<base64 3309-byte signature>",
+      "sig_slh": "<base64 7856-byte signature>"
+    }
+  }
+}
+```
+
 Set `data` in the outer transaction to Base64 of the module calldata. Encode
 both addresses as 32-byte JSON arrays, use the reserved router for `to`, and
 use the same nonce and chain ID as the proof. Include the primary `public_key`
@@ -100,11 +121,22 @@ curl --fail-with-body -H 'Content-Type: application/json' \
   --data-binary @enrollment.json "$NODE/tx/submit"
 ```
 
-The key generator creates a private raw SLH key file for the devnet CLI and
-refuses to overwrite an existing file. `--include-public-key` embeds the
-primary key when needed with a nonzero nonce. An HTTP `202` response supplies
-the transaction hash for `GET /tx/{hash}/receipt`. The approval and revocation
-vectors document the signing format for the upcoming enforcement fork.
+Wait for enrollment to commit. Set `NONCE` to the next nonce and set
+`EXPIRY_HEIGHT` to the last height at which the approval may execute.
+
+```sh
+sqc-modcall sign-auth-policy \
+  --wallet "$WALLET" --pass-file "$PASS_FILE" --slh-key-file pilot.slh \
+  --chain-id "$CHAIN_ID" --genesis-hash "$BLOCK_ZERO_HASH" \
+  --nonce "$NONCE" --fee "$FEE" --action approve \
+  --target "$JOINER" --epoch 1 --expiry-height "$EXPIRY_HEIGHT" > approval.json
+```
+
+Use `--action revoke` to build the corresponding revocation. The key generator
+creates a private raw SLH key file for the devnet CLI and refuses to overwrite
+an existing file. `--include-public-key` embeds the primary key when needed
+with a nonzero nonce. An HTTP `202` response gives the transaction hash for
+polling `GET /tx/{hash}/receipt`.
 
 ## Activation on an existing chain
 
@@ -112,12 +144,16 @@ vectors document the signing format for the upcoming enforcement fork.
    Replay historical blocks and compare the resulting state roots. Confirm the
    block-0 hash and chain ID match across the rehearsal nodes.
 2. When operators agree on the devnet heights, extend the existing schedule
-   with enrollment above the head. `module_revert_v1` must be active by enrollment.
+   with enrollment above the head and enforcement at a later height.
+   `module_revert_v1` must be active by enrollment, and
+   `validators_admission_v1` must be active before enforcement.
 3. Adopt the matching extended document using `--allow-fork-extension` and
    update its `--genesis-doc-hash` pin where configured. Verify the scheduled
    heights in `/status` across all nodes. Use the same block-0 hash and chain ID
    in proofs throughout the activation. See [fork scheduling](../../DEPLOY.md#fork-schedule).
-4. At enrollment, confirm validators can enroll and their records survive restart.
+4. Between the two heights, confirm validators can enroll and their records
+   survive restart. At enforcement verify that legacy approval is rejected and
+   signed approval and revocation update the membership approval correctly.
 
 Keep production heights unset pending review, rehearsal evidence and sign-off.
 Other validator actions, consensus signatures, payments and native modules use

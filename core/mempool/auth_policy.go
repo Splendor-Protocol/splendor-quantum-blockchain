@@ -35,10 +35,18 @@ func (m *Mempool) authPolicyAdmission(tx *types.Transaction) (*authPolicyAdmissi
 	// routing change. Preflight below rejects the trailing data when this
 	// is a protected call.
 	decoder := json.NewDecoder(bytes.NewReader(tx.Data))
-	if err := decoder.Decode(&call); err != nil || !vm.RequiresEnrollmentProof(call) {
+	if err := decoder.Decode(&call); err != nil {
 		return nil, nil
 	}
 	ctx := vm.ModuleContext{Caller: tx.From, Nonce: tx.Nonce, Height: nextHeight, Forks: schedule, ChainID: tx.ChainID}
+	if !vm.RequiresAuthPolicy(call, schedule, nextHeight) {
+		if vm.IsValidatorAdmissionAction(call) {
+			// Recheck the head even when the candidate was initially evaluated
+			// under legacy rules. A block may commit during outer verification.
+			return &authPolicyAdmission{call: call, context: ctx, state: head}, nil
+		}
+		return nil, nil
+	}
 	call, err := vm.PreflightModuleCall(tx.Data, schedule, nextHeight)
 	if err != nil {
 		return nil, err

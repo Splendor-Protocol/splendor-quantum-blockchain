@@ -209,7 +209,8 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 	// accepted. One cheap state read, before the expensive verify. Best-effort
 	// like the balance check below: a state read error defers to the executor.
 	var committed uint64
-	if policy != nil {
+	protected := policy != nil && policy.account != nil
+	if protected {
 		committed = policy.account.Nonce
 	} else {
 		committed, err = m.state.GetNonce(tx.From)
@@ -269,7 +270,7 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 
 	// Verify signature
 	var pubKey []byte
-	if policy != nil {
+	if protected {
 		pubKey = policy.account.PublicKey
 		if !policy.account.HasPublicKey() {
 			err = types.ErrNoPublicKey
@@ -300,7 +301,7 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 	if err := tx.VerifySignature(pubKey); err != nil {
 		return types.ErrInvalidSignature
 	}
-	if policy != nil {
+	if protected {
 		policy.context.PrimaryKey = pubKey
 		if err := vm.ValidateCommittedAuthPolicyCall(m.state, policy.context, policy.call, tx.Data); err != nil {
 			return err
@@ -309,7 +310,7 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 
 	// Check sender has enough balance (best-effort — definitive check is in executor)
 	var balance *big.Int
-	if policy != nil {
+	if protected {
 		balance = policy.account.Balance
 	} else {
 		balance, err = m.state.GetBalance(tx.From)
@@ -320,7 +321,8 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 			return types.ErrInsufficientBalance
 		}
 	}
-	if policy != nil && m.state.CommittedView() != policy.state {
+	if policy != nil && (m.state.CommittedView() != policy.state ||
+		vm.RequiresAuthPolicy(policy.call, m.chain.Forks(), policy.context.Height) != protected) {
 		return fmt.Errorf("chain state changed during auth policy validation")
 	}
 

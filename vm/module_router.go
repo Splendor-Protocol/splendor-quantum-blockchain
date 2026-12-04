@@ -95,7 +95,7 @@ func DispatchModuleCall(stateDB *state.StateDB, ctx ModuleContext, data []byte, 
 	if err := json.Unmarshal(data, &mc); err != nil {
 		return hard(fmt.Errorf("module call: invalid JSON envelope: %w", err))
 	}
-	if RequiresEnrollmentProof(mc) && !ctx.authPolicy.matches(stateDB, ctx, data) {
+	if RequiresAuthPolicy(mc, ctx.Forks, ctx.Height) && !ctx.authPolicy.matches(stateDB, ctx, data) {
 		var err error
 		ctx, err = authorizePolicyCall(stateDB, ctx, mc, data, false)
 		if err != nil {
