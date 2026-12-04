@@ -385,7 +385,7 @@ func (s *Server) admitTx(w http.ResponseWriter, tx *types.Transaction) {
 		return
 	}
 	if tx.Type == types.TxCall && tx.To == vm.ModuleRouterAddress {
-		head, _ := s.executor.LatestHeight()
+		head, _ := s.stateDB.AppliedHeight()
 		if _, err := preflightModuleCall(tx.Data, s.executor.Forks(), head+1); err != nil {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("rejected: %v", err))
 			return

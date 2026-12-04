@@ -1,0 +1,14 @@
+{
+  "chain_id": "splendor-devnet-vector",
+  "genesis_hash": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "caller": "SQ:202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "target": "SQ:404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+  "nonce": "7",
+  "epoch": "1",
+  "expiry_height": "42",
+  "vectors": {
+    "enroll": { "bytes": 2120, "digest": "fe38e40ddd1e100eae4d985e163bcb5ab5236bdc5cfa4099cfccc224b2272eb4" },
+    "approve": { "bytes": 196, "digest": "231f493a7e9cbcd75183c55bafc3b0220878548b69d47b84442b25746385fc25" },
+    "revoke": { "bytes": 195, "digest": "abd7060b5c7334e0648f5969cc5f9ce854e43dd190478dd2b43d99483972763f" }
+  }
+}

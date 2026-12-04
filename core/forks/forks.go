@@ -139,6 +139,11 @@ const (
 	// Schedule it (by fork extension, above the head) only once every node
 	// runs a binary that knows it. Unscheduled on live genesis.
 	GenesisHashV1 = "genesis_hash_v1"
+	// AuthPolicyEnrollV1 activates the native secondary-key enrollment action.
+	AuthPolicyEnrollV1 = "auth_policy_enroll_v1"
+	// AuthPolicyAdmissionV1 requires dual signatures on validator approve
+	// and revoke, after enrollment and validator admission are in force.
+	AuthPolicyAdmissionV1 = "auth_policy_admission_v1"
 )
 
 // Known lists every upgrade name this build understands.
@@ -151,6 +156,7 @@ var Known = []string{
 	MultiValidator, ModuleRevertV1, QRC20V2, QRC1155V1, ExchangeV1, VMRevertV1, BridgeV1,
 	VerifyV1, ValidatorsV1, LendingV1, OracleV1, MultisigV1, GovernanceV1, QRC721V1, QRC4626V1, MinFeeV1,
 	ModulesV2, ValidatorsAdmissionV1, BFTRoundsV1, VMGasV1, VerifyIdentityV1, VMCallV1, GenesisHashV1,
+	AuthPolicyEnrollV1, AuthPolicyAdmissionV1,
 }
 
 // Schedule maps an upgrade name to the height at which it takes effect.
@@ -206,7 +212,7 @@ func (s Schedule) Validate() error {
 	for _, name := range []string{
 		BridgeV1, ExchangeV1, QRC1155V1, QRC20V2,
 		VerifyV1, ValidatorsV1, LendingV1, OracleV1, MultisigV1, GovernanceV1, QRC721V1, QRC4626V1,
-		ModulesV2, ValidatorsAdmissionV1, VerifyIdentityV1,
+		ModulesV2, ValidatorsAdmissionV1, VerifyIdentityV1, AuthPolicyEnrollV1,
 	} {
 		at, ok := s.At(name)
 		if !ok {
@@ -248,6 +254,15 @@ func (s Schedule) Validate() error {
 			return fmt.Errorf("genesis schedules %s at height %d but %s only at height %d: "+
 				"the dependency must be in force no later than the upgrade that needs it",
 				ValidatorsAdmissionV1, at, ValidatorsV1, vAt)
+		}
+	}
+	if at, ok := s.At(AuthPolicyAdmissionV1); ok {
+		for _, dependency := range []string{AuthPolicyEnrollV1, ValidatorsAdmissionV1} {
+			dependencyHeight, scheduled := s.At(dependency)
+			if !scheduled || dependencyHeight >= at {
+				return fmt.Errorf("genesis schedules %s at height %d but requires %s at an earlier height",
+					AuthPolicyAdmissionV1, at, dependency)
+			}
 		}
 	}
 	return nil

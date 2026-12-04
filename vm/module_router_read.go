@@ -110,6 +110,9 @@ var KnownModuleActions = map[string]ModuleActions{
 		},
 		Reads: map[string]bool{"owner_of": true, "balance_of": true, "token_info": true},
 	},
+	"auth_policy": {
+		Writes: map[string]string{"enroll": forks.AuthPolicyEnrollV1},
+	},
 }
 
 // qrc20ReadParams is the parameter shape for qrc20 read actions. Reads need
@@ -531,6 +534,9 @@ func PreflightModuleCall(data []byte, schedule forks.Schedule, height uint64) (M
 	}
 	if gate != "" && height != 0 && !schedule.Active(gate, height) {
 		return mc, fmt.Errorf("%s: %q: %w: %s is not scheduled at height %d", mc.Module, mc.Action, ErrForkInactive, gate, height)
+	}
+	if _, err := parseAuthPolicyCall(mc, data, schedule, height); err != nil {
+		return mc, err
 	}
 	return mc, nil
 }

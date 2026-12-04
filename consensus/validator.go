@@ -201,7 +201,7 @@ func (v *Validator) produceBlock() error {
 	txs := v.pool.Pending(batchSize)
 
 	// Produce and sign block
-	b, err := v.executor.ProduceBlock(
+	b, skipped, err := v.executor.ProduceBlockReport(
 		txs,
 		v.cfg.Address,
 		v.cfg.PublicKey,
@@ -213,10 +213,12 @@ func (v *Validator) produceBlock() error {
 		return fmt.Errorf("ProduceBlock failed at height %d: %w", height, err)
 	}
 
-	// Remove included transactions from mempool, then drop any now-stale entries
-	// (skipped/failed txs below the sender's committed nonce) so they release their
-	// per-address slots instead of jamming MaxPerAddr.
+	// Like the BFT path, drop candidates that failed at their turn. A proof
+	// may have expired while queued, or an activation may require a proof
+	// the candidate lacks. Either way its nonce is still available for a
+	// replacement. Keep candidates skipped only because of a nonce gap.
 	v.pool.RemoveBlock(b)
+	v.pool.Drop(unappliable(skipped))
 	v.pool.PruneStale()
 
 	// Notify subscribers (P2P, RPC)

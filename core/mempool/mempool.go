@@ -15,6 +15,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/forks"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/vm"
@@ -40,7 +41,7 @@ const (
 	// it, 50k mempool slots each holding ~512 KiB of Data is ~24 GiB of payload —
 	// an OOM vector and multi-GiB candidate blocks. 128 KiB is generous for real
 	// calldata and contract code.
-	MaxTxDataBytes = 128 * 1024
+	MaxTxDataBytes = types.MaxTxDataBytes
 
 	// MaxTxBytes caps the total serialized size of one transaction (body +
 	// signature + public key). A tx whose Data is small can still be heavy if it
@@ -85,10 +86,18 @@ type Mempool struct {
 	curSize   int
 	state     *state.StateDB
 	baseFee   int64
+	chain     AuthPolicyChain
 
 	// nonceOf overrides the committed-nonce read Pending makes per sender.
 	// Nil outside tests, where it stands in for a state read that fails.
 	nonceOf func(qcrypto.Address) (uint64, error)
+}
+
+// AuthPolicyChain supplies the node's authenticated chain identity and policy
+// schedule. Its implementation can update the schedule as the chain boots.
+type AuthPolicyChain interface {
+	Forks() forks.Schedule
+	GenesisHash() ([32]byte, bool)
 }
 
 type txEntry struct {
@@ -110,6 +119,13 @@ func New(maxSize int, stateDB *state.StateDB) *Mempool {
 		state:     stateDB,
 		baseFee:   MinFee,
 	}
+}
+
+// SetAuthPolicyChain installs the chain context for module transaction admission.
+func (m *Mempool) SetAuthPolicyChain(chain AuthPolicyChain) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.chain = chain
 }
 
 // SetBaseFee sets the uncongested floor (legacy MinFee or MinFeeV1Amount).
@@ -181,13 +197,25 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 		return fmt.Errorf("module call must carry amount 0, got %s: native modules take no call value", tx.Amount.String())
 	}
 
+	policy, err := m.authPolicyAdmission(tx)
+	if err != nil {
+		return err
+	}
+
 	// A nonce below the committed nonce can never execute: the executor demands
 	// tx.Nonce == account.Nonce and an account nonce only advances. Admitting it
 	// would spend a signature verification and a pool slot (until PruneStale)
 	// on a tx the producer will only ever skip, while /tx/submit reports it
 	// accepted. One cheap state read, before the expensive verify. Best-effort
 	// like the balance check below: a state read error defers to the executor.
-	if committed, err := m.state.GetNonce(tx.From); err == nil && tx.Nonce < committed {
+	var committed uint64
+	protected := policy != nil && policy.account != nil
+	if protected {
+		committed = policy.account.Nonce
+	} else {
+		committed, err = m.state.GetNonce(tx.From)
+	}
+	if err == nil && tx.Nonce < committed {
 		return fmt.Errorf("%w: committed nonce for %s is %d, got %d",
 			ErrNonceTooLow, tx.From.String(), committed, tx.Nonce)
 	}
@@ -241,7 +269,15 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 	}
 
 	// Verify signature
-	pubKey, err := m.state.GetPublicKey(tx.From)
+	var pubKey []byte
+	if protected {
+		pubKey = policy.account.PublicKey
+		if !policy.account.HasPublicKey() {
+			err = types.ErrNoPublicKey
+		}
+	} else {
+		pubKey, err = m.state.GetPublicKey(tx.From)
+	}
 	if err != nil && err != types.ErrNoPublicKey {
 		return fmt.Errorf("state error: %w", err)
 	}
@@ -259,19 +295,35 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 			return fmt.Errorf("embedded public key does not match from address")
 		}
 		pubKey = tx.PublicKey
+		err = nil
 	}
 
 	if err := tx.VerifySignature(pubKey); err != nil {
 		return types.ErrInvalidSignature
 	}
+	if protected {
+		policy.context.PrimaryKey = pubKey
+		if err := vm.ValidateCommittedAuthPolicyCall(m.state, policy.context, policy.call, tx.Data); err != nil {
+			return err
+		}
+	}
 
 	// Check sender has enough balance (best-effort — definitive check is in executor)
-	balance, err := m.state.GetBalance(tx.From)
+	var balance *big.Int
+	if protected {
+		balance = policy.account.Balance
+	} else {
+		balance, err = m.state.GetBalance(tx.From)
+	}
 	if err == nil {
 		total := new(big.Int).Add(tx.Amount, tx.Fee)
 		if balance.Cmp(total) < 0 {
 			return types.ErrInsufficientBalance
 		}
+	}
+	if policy != nil && (m.state.CommittedView() != policy.state ||
+		vm.RequiresAuthPolicy(policy.call, m.chain.Forks(), policy.context.Height) != protected) {
+		return fmt.Errorf("chain state changed during auth policy validation")
 	}
 
 	// Make room only now that the transaction is known to be valid, so a bad

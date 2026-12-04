@@ -50,8 +50,24 @@ func main() {
 	js.Global().Set("sqSignIncrementNonce", js.FuncOf(sqSignIncrementNonce))
 	js.Global().Set("sqSignBridgeClaim", js.FuncOf(sqSignBridgeClaim))
 	js.Global().Set("sqGetModuleRouterAddress", js.FuncOf(sqGetModuleRouterAddress))
+	js.Global().Set("sqAuthPolicyDigest", js.FuncOf(sqAuthPolicyDigest))
 
 	select {}
+}
+
+func sqAuthPolicyDigest(_ js.Value, args []js.Value) interface{} {
+	if len(args) != 1 || args[0].Type() != js.TypeString {
+		return errVal("auth policy digest requires a JSON object")
+	}
+	var params signer.AuthPolicyDigestParams
+	if err := json.Unmarshal([]byte(args[0].String()), &params); err != nil {
+		return errVal("invalid auth policy digest params")
+	}
+	digest, err := signer.AuthPolicyDigest(params)
+	if err != nil {
+		return errVal(err.Error())
+	}
+	return digest
 }
 
 func errVal(msg string) interface{} {

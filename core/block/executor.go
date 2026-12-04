@@ -1279,11 +1279,6 @@ func runModuleCall(stateDB *state.StateDB, ctx vm.ModuleContext, data []byte, re
 
 func (e *Executor) execCall(tx *types.Transaction, fromAcc *types.Account, receipt *types.Receipt, blockHeight uint64, blockTime int64, producer qcrypto.Address) error {
 	if tx.To == vm.ModuleRouterAddress {
-		if err := fromAcc.SubBalance(tx.Fee); err != nil {
-			return err
-		}
-		fromAcc.IncrNonce()
-		e.state.SetAccount(fromAcc)
 		// The block height and header time travel with the call so modules
 		// judge deadlines against the block, never the wall clock: the
 		// producer stamped blockTime once and every follower reads the same
@@ -1291,14 +1286,27 @@ func (e *Executor) execCall(tx *types.Transaction, fromAcc *types.Account, recei
 		// One read per call; SetForks cannot land while this block holds
 		// e.mu, so every tx in the block is judged under the same map.
 		schedule := e.schedule()
+		genesisHash, _ := e.GenesisHash()
 		mctx := vm.ModuleContext{
-			Caller:   tx.From,
-			Nonce:    tx.Nonce,
-			Height:   blockHeight,
-			Time:     blockTime,
-			Forks:    schedule,
-			Producer: producer,
+			Caller:      tx.From,
+			Nonce:       tx.Nonce,
+			Height:      blockHeight,
+			Time:        blockTime,
+			Forks:       schedule,
+			Producer:    producer,
+			ChainID:     tx.ChainID,
+			GenesisHash: genesisHash,
+			PrimaryKey:  fromAcc.PublicKey,
 		}
+		mctx, err := vm.AuthorizeModuleCall(e.state, mctx, tx.Data, tx.Amount)
+		if err != nil {
+			return err
+		}
+		if err := fromAcc.SubBalance(tx.Fee); err != nil {
+			return err
+		}
+		fromAcc.IncrNonce()
+		e.state.SetAccount(fromAcc)
 
 		// modules_v2: the call records gas that counts against the block
 		// budget. Set before dispatch so success and SOFT failure both carry
@@ -1321,7 +1329,7 @@ func (e *Executor) execCall(tx *types.Transaction, fromAcc *types.Account, recei
 		// A snapshot-layer error here makes the tx unappliable; the per-tx
 		// checkpoint around this call then decides whether the block survives.
 		inner := e.state.Snapshot()
-		err := runModuleCall(e.state, mctx, tx.Data, receipt)
+		err = runModuleCall(e.state, mctx, tx.Data, receipt)
 		if err == nil {
 			return e.state.CommitSnapshot(inner)
 		}
