@@ -249,7 +249,7 @@ func makeEstimateHandler(stateDB *state.StateDB, executor *block.Executor, pool 
 				)
 				if executor != nil {
 					schedule = executor.Forks()
-					head, _ := executor.LatestHeight()
+					head, _ := stateDB.AppliedHeight()
 					next = head + 1
 				}
 				if _, verr := vm.PreflightModuleCall(calldata, schedule, next); verr != nil {

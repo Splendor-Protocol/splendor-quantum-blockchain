@@ -31,6 +31,9 @@ const DefaultChainID = "splendor-quantum-1"
 // /status so "min_fee": 1000 is not read as 0.001 SPLD.
 const Decimals = 18
 
+// MaxTxDataBytes bounds transaction calldata, bytecode and memos at admission.
+const MaxTxDataBytes = 128 * 1024
+
 // ChainID is the chain this node belongs to. It is signed into every
 // transaction body (see TransactionBody) and stamped into every block header,
 // so it is what separates one network's transactions from another's: a

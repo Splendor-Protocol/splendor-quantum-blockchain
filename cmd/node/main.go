@@ -544,6 +544,7 @@ func runNode(cmd *cobra.Command, args []string) error {
 		}
 	}
 	executor.WithForks(forkSchedule)
+	pool.SetAuthPolicyChain(executor)
 	for _, name := range forkSchedule.Names() {
 		at, _ := forkSchedule.At(name)
 		log.Info().Str("upgrade", name).Uint64("at_height", at).Msg("Scheduled consensus rule change")

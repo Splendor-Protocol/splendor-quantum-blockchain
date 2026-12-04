@@ -37,7 +37,26 @@ export type WasmSignerApi = {
   sqSignBridgeClaim: (sessionId: string, paramsJson: string) => string | { error: string };
   sqGetModuleRouterAddress: () => string | { error: string };
   sqSetChainID: (chainId: string) => { ok: boolean } | { error: string };
+  sqAuthPolicyDigest?: (paramsJson: string) => string | { error: string };
 };
+
+type AuthPolicyDigestCommon = {
+  chain_id: string;
+  genesis_hash: string;
+  caller: string;
+  nonce: string;
+};
+
+export type AuthPolicyDigestParams = AuthPolicyDigestCommon & (
+  | { action: 'enroll'; mldsa_pubkey: string; slh_pubkey: string }
+  | { action: 'approve' | 'revoke'; target: string; epoch: string; expiry_height: string }
+);
+
+/** Encode and hash a policy proof using the canonical Go implementation. */
+export function authPolicyDigest(wasm: Pick<WasmSignerApi, 'sqAuthPolicyDigest'>, params: AuthPolicyDigestParams): string {
+  if (!wasm.sqAuthPolicyDigest) throw BridgeError.wasm('this signer does not support authorization policy digests');
+  return unwrap(wasm.sqAuthPolicyDigest(JSON.stringify(params)));
+}
 
 export function unwrap<T>(v: T | { error: string }): T {
   if (v && typeof v === 'object' && 'error' in (v as object)) {
@@ -64,7 +83,7 @@ export type LoadWasmOpts = {
 };
 
 /**
- * Every global the signer registers — the single source of truth for what a
+ * Required signer globals — the single source of truth for what a
  * loaded binary must provide. The binder below checked exactly one of these,
  * sqCreateSession, and wrapped the other twenty-two blind, so a binary built
  * before an export existed loaded happily and threw "not a function" at the
@@ -97,10 +116,9 @@ export const WASM_EXPORTS = [
   'sqSetChainID',
 ] as const satisfies readonly (keyof WasmSignerApi)[];
 
-// Adding a method to WasmSignerApi without listing it above fails to compile,
-// so the list cannot fall behind the interface the way the binary fell behind
-// the source.
-type UnlistedExport = Exclude<keyof WasmSignerApi, (typeof WASM_EXPORTS)[number]>;
+// Keep required methods in sync with the binder. Policy digests are opt-in so
+// existing signer binaries can still load for the operations they support.
+type UnlistedExport = Exclude<keyof WasmSignerApi, (typeof WASM_EXPORTS)[number] | 'sqAuthPolicyDigest'>;
 const _everyExportIsListed: UnlistedExport extends never ? true : never = true;
 void _everyExportIsListed;
 
@@ -141,6 +159,7 @@ export function bindWasmApi(g: Record<string, unknown>): WasmSignerApi {
     sqSignBridgeClaim: (id, j) => x.sqSignBridgeClaim(id, j),
     sqGetModuleRouterAddress: () => x.sqGetModuleRouterAddress(),
     sqSetChainID: (c) => x.sqSetChainID(c),
+    sqAuthPolicyDigest: typeof x.sqAuthPolicyDigest === 'function' ? x.sqAuthPolicyDigest : undefined,
   };
 }
 

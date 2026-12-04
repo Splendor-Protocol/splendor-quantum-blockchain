@@ -2,7 +2,7 @@
 //
 // DispatchModuleCall is the only write path for native modules. The live
 // catalog is KnownModuleActions in module_router_read.go: qrc20, qrc1155,
-// bridge, verify, validators, qrc721. DEX, exchange, lending, oracle,
+// bridge, verify, validators, qrc721 and auth_policy. DEX, exchange, lending, oracle,
 // multisig, governance, and QRC-4626 are not in this switch. This router
 // wires the catalog to the existing TxCall (0x02) path via a single reserved
 // address, with no new tx type and no VM change.
@@ -38,7 +38,7 @@ func deriveModuleRouterAddress() qcrypto.Address {
 
 // ModuleCall is the JSON envelope in a module TxCall's Data field.
 type ModuleCall struct {
-	Module string          `json:"module"` // "qrc20" | "qrc1155" | "bridge" | "verify" | "validators" | "qrc721"
+	Module string          `json:"module"`
 	Action string          `json:"action"` // e.g. "deploy", "mint", "transfer"
 	Params json.RawMessage `json:"params"`
 }
@@ -68,6 +68,13 @@ type ModuleContext struct {
 	// (the block header's ValidatorAddr), so every node judging the block
 	// sees the same value. Zero for a simulation, which has no block.
 	Producer qcrypto.Address
+	// ChainID and GenesisHash come from the node's authenticated chain state.
+	// PrimaryKey is the key accepted by the outer transaction verifier.
+	ChainID     string
+	GenesisHash [32]byte
+	PrimaryKey  []byte
+
+	authPolicy *verifiedAuthPolicy
 }
 
 // DispatchModuleCall decodes and executes a native-module call against stateDB.
@@ -88,6 +95,13 @@ func DispatchModuleCall(stateDB *state.StateDB, ctx ModuleContext, data []byte, 
 	if err := json.Unmarshal(data, &mc); err != nil {
 		return hard(fmt.Errorf("module call: invalid JSON envelope: %w", err))
 	}
+	if RequiresAuthPolicy(mc, ctx.Forks, ctx.Height) && !ctx.authPolicy.matches(stateDB, ctx, data) {
+		var err error
+		ctx, err = authorizePolicyCall(stateDB, ctx, mc, data, false)
+		if err != nil {
+			return err
+		}
+	}
 	switch mc.Module {
 	case "qrc20":
 		return dispatchQRC20(stateDB, ctx, mc.Action, mc.Params, receipt)
@@ -101,6 +115,8 @@ func DispatchModuleCall(stateDB *state.StateDB, ctx ModuleContext, data []byte, 
 		return dispatchValidators(stateDB, ctx, mc.Action, mc.Params, receipt)
 	case "qrc721":
 		return dispatchQRC721(stateDB, ctx, mc.Action, mc.Params, receipt)
+	case "auth_policy":
+		return dispatchAuthPolicy(stateDB, ctx, mc.Action)
 	default:
 		return hard(fmt.Errorf("module call: unknown module %q", mc.Module))
 	}

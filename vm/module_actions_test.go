@@ -125,8 +125,10 @@ func TestKnownModuleActionsCoverEveryDispatchCase(t *testing.T) {
 	_, extraRead := dispatchCases(t, "extra_dispatch.go")
 	_, verifyWrite := dispatchCases(t, "verify.go")
 	_, verifyRead := dispatchCases(t, "verify.go")
+	_, authPolicyWrite := dispatchCases(t, "auth_policy.go")
 	mergeActionCases(writeCases, extraWrite)
 	mergeActionCases(writeCases, verifyWrite)
+	mergeActionCases(writeCases, authPolicyWrite)
 	mergeActionCases(readCases, extraRead)
 	mergeActionCases(readCases, verifyRead)
 	for k, v := range writeCases {
@@ -139,7 +141,13 @@ func TestKnownModuleActionsCoverEveryDispatchCase(t *testing.T) {
 	if got, want := sortedKeys(writeModules), sortedKeys(KnownModuleActions); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("DispatchModuleCall routes modules %v, KnownModuleActions lists %v", got, want)
 	}
-	if got, want := sortedKeys(readModules), sortedKeys(KnownModuleActions); strings.Join(got, ",") != strings.Join(want, ",") {
+	moduleReads := make(map[string]struct{})
+	for name, actions := range KnownModuleActions {
+		if len(actions.Reads) > 0 {
+			moduleReads[name] = struct{}{}
+		}
+	}
+	if got, want := sortedKeys(readModules), sortedKeys(moduleReads); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("DispatchModuleReadCall routes modules %v, KnownModuleActions lists %v", got, want)
 	}
 
@@ -159,15 +167,12 @@ func TestKnownModuleActionsCoverEveryDispatchCase(t *testing.T) {
 				t.Errorf("%s: %q is listed as both a write and a read", module, a)
 			}
 		}
-		if len(gotW) == 0 || len(gotR) == 0 {
-			t.Errorf("%s: could not find its dispatch switches (write=%v read=%v)", module, writeModules[module], readModules[module])
-		}
 	}
 }
 
 // The executor tells a HARD failure (unappliable, block rejected) from a SOFT
-// one (failed receipt) by the wrapper alone, so the four static classes must
-// carry it and nothing an action returns may.
+// one (failed receipt) by the wrapper alone. Static failures are hard;
+// ordinary runtime failures are soft.
 func TestHardModuleErrorClassification(t *testing.T) {
 	sdb := newTestState(t)
 	caller := addr(0x33)
