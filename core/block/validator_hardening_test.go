@@ -97,8 +97,16 @@ func TestValidatorsHardeningBootstrapBoundary(t *testing.T) {
 		t.Fatalf("unanchored follower accepted activation block: %v", err)
 	}
 	follower.WithGenesisValidatorKey(genesis.Bytes)
-	if err := follower.ExecuteBlock(after); err != nil {
-		t.Fatalf("genesis voter rejected: %v", err)
+	injected := errors.New("interrupted genesis-only apply")
+	follower.state.FailNextCommit(injected)
+	if err := follower.ExecuteBlock(after); !errors.Is(err, injected) {
+		t.Fatalf("genesis-only apply did not reach the state write: %v", err)
+	}
+	// A hash-pinned follower can restart before a peer supplies the genesis
+	// key again. Its durable certificate record covers the stored block.
+	follower.WithGenesisValidatorKey(nil)
+	if err := follower.RecoverPartialApply(); err != nil {
+		t.Fatalf("recovery with durable QC and no live genesis key: %v", err)
 	}
 	if got := follower.HeadConsensus(); !got.QCValid || got.QuorumRequired != 1 {
 		t.Fatalf("activation block status = %+v", got)
@@ -204,6 +212,33 @@ func TestValidatorsHardeningReportsParentQuorumAcrossMembershipChanges(t *testin
 	}
 	if hc := ex.HeadConsensus(); hc.QCValid || hc.Reason != "head state has not committed" {
 		t.Fatalf("interrupted commit reported as final: %+v", hc)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*types.Block)
+	}{
+		{"missing certificate", func(b *types.Block) { b.Votes, b.Header.QCRoot = nil, nil }},
+		{"changed producer signature", func(b *types.Block) {
+			b.ValidatorSignature = append([]byte(nil), b.ValidatorSignature...)
+			b.ValidatorSignature[0] ^= 1
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := *exited
+			tc.edit(&bad)
+			if err := ex.storeBlock(&bad); err != nil {
+				t.Fatal(err)
+			}
+			if err := ex.RecoverPartialApply(); err == nil || !strings.Contains(err.Error(), "does not match the verified certificate") {
+				t.Fatalf("recovery accepted changed block: %v", err)
+			}
+			if applied := sdb.CommittedView(); applied.Height != 1 || applied.Root != joined.Header.StateRoot || ex.CanProgress() {
+				t.Fatalf("bad recovery advanced state or allowed voting: %+v", applied)
+			}
+		})
+	}
+	if err := ex.storeBlock(exited); err != nil {
+		t.Fatal(err)
 	}
 	if err := ex.RecoverPartialApply(); err != nil {
 		t.Fatal(err)

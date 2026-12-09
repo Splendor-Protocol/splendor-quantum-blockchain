@@ -455,14 +455,23 @@ func TestFailedCommitDoesNotWedgeTheHeight(t *testing.T) {
 	if eng.hasVoted {
 		t.Fatal("a failed commit left a vote commitment: nothing was committed, so the vote should be cleared")
 	}
+	if eng.proposal == nil || len(eng.proposal.Votes) != 0 || len(eng.proposal.Header.QCRoot) != 0 {
+		t.Fatal("failed commit attached its certificate to the tracked proposal")
+	}
 
 	// Retry the SAME block. A different hash at this height is a second certificate.
 	fail = false
-	committed := false
-	eng.onCommit = func(*types.Block) error { committed = true; return nil }
+	var committed *types.Block
+	eng.onCommit = func(block *types.Block) error { committed = block; return nil }
 	eng.handleProposal(pendingProposalOf(first))
-	if !committed {
+	if committed == nil {
 		t.Fatal("the retry of the same block was refused after an earlier commit failed")
+	}
+	if committed == first.Block || len(committed.Votes) != 2 || len(committed.Header.QCRoot) == 0 {
+		t.Fatal("commit did not produce a separate certified block")
+	}
+	if len(first.Block.Votes) != 0 || len(first.Block.Header.QCRoot) != 0 {
+		t.Fatal("successful commit modified its input proposal")
 	}
 }
 

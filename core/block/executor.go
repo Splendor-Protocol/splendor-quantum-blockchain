@@ -701,15 +701,8 @@ func (e *Executor) BlockFullyApplied(b *types.Block) bool {
 	if err != nil || head == nil || head.Hash != b.Hash {
 		return false
 	}
-	applied, ok := e.state.AppliedHeight()
-	if !ok || applied != b.Header.Height {
-		return false
-	}
-	root, err := e.state.StateRoot()
-	if err != nil || root != b.Header.StateRoot {
-		return false
-	}
-	return true
+	state := e.state.CommittedView()
+	return state.HeightKnown && state.Height == b.Header.Height && state.Root == b.Header.StateRoot
 }
 
 func (e *Executor) storesAligned() bool {
@@ -717,18 +710,11 @@ func (e *Executor) storesAligned() bool {
 	if err != nil {
 		return false
 	}
-	applied, known := e.state.AppliedHeight()
+	state := e.state.CommittedView()
 	if head == nil {
-		return !known || applied == 0
+		return !state.HeightKnown || state.Height == 0
 	}
-	if !known || applied != head.Header.Height {
-		return false
-	}
-	root, err := e.state.StateRoot()
-	if err != nil {
-		return false
-	}
-	return root == head.Header.StateRoot
+	return state.HeightKnown && state.Height == head.Header.Height && state.Root == head.Header.StateRoot
 }
 
 // StoresAligned reports whether the stored head and the committed state agree:
@@ -742,13 +728,7 @@ func (e *Executor) StoresAligned() bool {
 // RecoverPartialApply replays stored blocks onto stale state (ReconcileState)
 // and clears the apply halt only when head height/root and applied state match.
 func (e *Executor) RecoverPartialApply() error {
-	if err := e.ReconcileState(); err != nil {
-		return err
-	}
-	if e.storesAligned() {
-		e.applyHalt.Store(false)
-	}
-	return nil
+	return e.ReconcileState()
 }
 
 // ExecuteBlock applies all transactions in a block to the state.
@@ -783,7 +763,8 @@ func (e *Executor) ExecuteBlock(b *types.Block) error {
 	var verifiedQC *verifiedHeadQC
 	if e.schedule().Active(forks.ValidatorsHardeningV1, b.Header.Height) {
 		verifiedQC = &verifiedHeadQC{
-			BlockHash: b.Hash, Root: b.Header.QCRoot, QuorumRequired: applied.quorumRequired,
+			BlockHash: b.Hash, Root: b.Header.QCRoot,
+			ProducerSignatureHash: qcrypto.Hash32(b.ValidatorSignature), QuorumRequired: applied.quorumRequired,
 		}
 	}
 	if err := e.storeBlockAndReceipts(b, applied.receipts, verifiedQC); err != nil {
@@ -966,10 +947,11 @@ func (e *Executor) ReconcileState() error {
 		return nil
 	}
 
-	chainH, err := e.LatestHeight()
+	head, err := e.readChainHead()
 	if err != nil {
 		return fmt.Errorf("reconcile: read chain head: %w", err)
 	}
+	chainH := head.Height
 	stateH, known := e.state.AppliedHeight()
 	if !known {
 		// No height marker. An empty chain is fine. A stored head with no
@@ -990,10 +972,22 @@ func (e *Executor) ReconcileState() error {
 	} else if stateH > chainH {
 		return fmt.Errorf("reconcile: state height %d is ahead of chain head %d — corrupt state", stateH, chainH)
 	}
-	for h := stateH + 1; h <= chainH; h++ {
+	for h := stateH; h < chainH; {
+		h++
 		b, err := e.GetBlockByHeight(h)
 		if err != nil {
 			return fmt.Errorf("reconcile: load stored block %d: %w", h, err)
+		}
+		if b.Header.Height != h {
+			return fmt.Errorf("reconcile: block index at height %d points to height %d", h, b.Header.Height)
+		}
+		if h == chainH && fmt.Sprintf("%x", b.Hash[:]) != head.Hash {
+			return fmt.Errorf("reconcile: block index at height %d does not match the stored head", h)
+		}
+		if e.ForkActive(forks.ValidatorsHardeningV1, h) {
+			if err := e.verifyReplayCertificate(b, h == chainH); err != nil {
+				return fmt.Errorf("reconcile: stored block %d certificate: %w", h, err)
+			}
 		}
 		if err := e.reapplyBlock(b); err != nil {
 			return fmt.Errorf("reconcile: replay block %d: %w", h, err)
@@ -1004,6 +998,34 @@ func (e *Executor) ReconcileState() error {
 		e.applyHalt.Store(false)
 	}
 	return nil
+}
+
+// verifyReplayCertificate checks the durable proof for a hardened head.
+// The record was written atomically when the certificate was verified against
+// the parent. It also supports boot recovery before a hash-pinned node that
+// does not store block 0 has relearned the genesis validator key.
+func (e *Executor) verifyReplayCertificate(b *types.Block, atHead bool) error {
+	if h := b.Header.Height; h > 1 {
+		parent, err := e.GetBlockByHeight(h - 1)
+		if err != nil {
+			return fmt.Errorf("read replay parent: %w", err)
+		}
+		state := e.state.CommittedView()
+		if parent.Header.Height != h-1 || parent.Hash != b.Header.PrevHash || !state.HeightKnown || state.Height != h-1 ||
+			state.Root != parent.Header.StateRoot {
+			return errors.New("stored block does not extend the committed replay parent")
+		}
+	}
+	if !atHead {
+		_, err := e.verifyProducerAndQC(b, true)
+		return err
+	}
+	if err := b.Validate(); err != nil {
+		return err
+	}
+	data, err := e.chainDB.Get([]byte(keyVerifiedHeadQC), nil)
+	_, err = matchVerifiedHeadQC(b, data, err)
+	return err
 }
 
 // reapplyBlock re-executes an already-stored block's transactions against the
@@ -1888,9 +1910,10 @@ func (e *Executor) assembleBlock(
 // verifiedHeadQC binds the quorum verified against parent state to the exact
 // certificate stored at the head. It is local metadata outside the state root.
 type verifiedHeadQC struct {
-	BlockHash      [32]byte `json:"block_hash"`
-	Root           []byte   `json:"root"`
-	QuorumRequired int      `json:"quorum_required"`
+	BlockHash             [32]byte `json:"block_hash"`
+	Root                  []byte   `json:"root"`
+	ProducerSignatureHash [32]byte `json:"producer_signature_hash"`
+	QuorumRequired        int      `json:"quorum_required"`
 }
 
 func (e *Executor) storeBlock(b *types.Block) error {
@@ -2471,29 +2494,35 @@ func hardenedHeadConsensus(head *types.Block, hc HeadConsensus, committed state.
 		hc.Reason = "qc_root does not match the votes"
 		return hc
 	}
-	if errors.Is(err, leveldb.ErrNotFound) {
-		hc.Reason = "head certificate was not verified against parent state"
-		return hc
-	}
+	quorum, err := matchVerifiedHeadQC(head, data, err)
 	if err != nil {
-		hc.Reason = "verified head certificate unreadable: " + err.Error()
-		return hc
-	}
-	var verified verifiedHeadQC
-	if err := json.Unmarshal(data, &verified); err != nil {
-		hc.Reason = "verified head certificate unreadable: " + err.Error()
-		return hc
-	}
-	if verified.BlockHash != head.Hash || !bytes.Equal(verified.Root, head.Header.QCRoot) ||
-		verified.QuorumRequired < 1 || verified.QuorumRequired > len(head.Votes) {
-		hc.Reason = "stored head certificate does not match the verified certificate"
+		hc.Reason = err.Error()
 		return hc
 	}
 	parentHeight := hc.Height - 1
 	hc.QCValidatorSetHeight = &parentHeight
-	hc.QuorumRequired = verified.QuorumRequired
+	hc.QuorumRequired = quorum
 	hc.QCValid = true
 	return hc
+}
+
+func matchVerifiedHeadQC(b *types.Block, data []byte, readErr error) (int, error) {
+	if errors.Is(readErr, leveldb.ErrNotFound) {
+		return 0, errors.New("head certificate was not verified against parent state")
+	}
+	if readErr != nil {
+		return 0, fmt.Errorf("verified head certificate unreadable: %w", readErr)
+	}
+	var verified verifiedHeadQC
+	if err := json.Unmarshal(data, &verified); err != nil {
+		return 0, fmt.Errorf("verified head certificate unreadable: %w", err)
+	}
+	if verified.BlockHash != b.Hash || !bytes.Equal(verified.Root, b.Header.QCRoot) ||
+		verified.ProducerSignatureHash != qcrypto.Hash32(b.ValidatorSignature) ||
+		verified.QuorumRequired < 1 || verified.QuorumRequired > len(b.Votes) {
+		return 0, errors.New("stored head certificate does not match the verified certificate")
+	}
+	return verified.QuorumRequired, nil
 }
 
 func (e *Executor) GetBlock(hashHex string) (*types.Block, error) {

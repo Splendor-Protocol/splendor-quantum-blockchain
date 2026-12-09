@@ -1348,12 +1348,16 @@ func (e *BFTEngine) commitBlock(b *types.Block) {
 	if e.precommits != nil {
 		vs = e.precommits
 	}
+	if vs == nil {
+		log.Error().Uint64("height", b.Header.Height).Msg("CRITICAL: no vote set for commit")
+		return
+	}
 	raw := vs.Votes()
 	if len(raw) < vs.requiredWeight {
 		log.Error().
 			Uint64("height", b.Header.Height).
 			Int("votes", len(raw)).
-			Int("required", e.voteSet.requiredWeight).
+			Int("required", vs.requiredWeight).
 			Msg("CRITICAL: insufficient votes for commit")
 		return
 	}
@@ -1392,22 +1396,17 @@ func (e *BFTEngine) commitBlock(b *types.Block) {
 		})
 	}
 
-	// Attach QC to block
-	b.Votes = qcv
+	// A locked proposal may still be reused if apply fails. Keep its body
+	// independent of the certificate assembled for this commit attempt.
+	finalized := *b
+	finalized.Votes = qcv
 	root := types.ComputeQCRoot(qcv)
-	b.Header.QCRoot = root[:]
+	finalized.Header.QCRoot = root[:]
 
-	log.Info().
-		Uint64("height", b.Header.Height).
-		Int("votes", len(qcv)).
-		Hex("qc_root", root[:8]).
-		Msg("block committed with valid QC")
-
-	// Attempt to apply block
 	if e.onCommit != nil {
-		if err := e.onCommit(b); err != nil {
-			// A failed apply means the block was not stored. It does NOT mean
-			// this node did not vote.
+		if err := e.onCommit(&finalized); err != nil {
+			// An apply failure may leave a stored block without committed
+			// state. This node's votes are still part of the current view.
 			//
 			// This used to clear the whole view — proposal, vote sets, the
 			// POL, the vote commitment and the round-change QC — on the
@@ -1454,9 +1453,14 @@ func (e *BFTEngine) commitBlock(b *types.Block) {
 		}
 	}
 
-	// Success - emit committed block
+	log.Info().
+		Uint64("height", b.Header.Height).
+		Int("votes", len(qcv)).
+		Hex("qc_root", root[:8]).
+		Msg("block committed with valid QC")
+
 	select {
-	case e.commitCh <- b:
+	case e.commitCh <- &finalized:
 	default:
 		log.Warn().Msg("commit channel full")
 	}
