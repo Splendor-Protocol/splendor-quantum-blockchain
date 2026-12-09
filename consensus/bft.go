@@ -384,8 +384,10 @@ type BFTConfig struct {
 	// DefaultRoundTimeout when zero. RoundTimeout is how long a view is given
 	// before this node rotates the leader away; a set spread across regions
 	// needs it raised (see the constants).
-	VoteTimeout       time.Duration
-	RoundTimeout      time.Duration
+	VoteTimeout  time.Duration
+	RoundTimeout time.Duration
+	// OnCommit applies the certified block. A successful callback may
+	// replace it with the stored copy of the same voted block.
 	OnCommit          func(*types.Block) error
 	OnViewChange      func(height uint64, round uint32)
 	Broadcast         VoteBroadcaster
@@ -1455,9 +1457,9 @@ func (e *BFTEngine) commitBlock(b *types.Block) {
 
 	log.Info().
 		Uint64("height", b.Header.Height).
-		Int("votes", len(qcv)).
-		Hex("qc_root", root[:8]).
-		Msg("block committed with valid QC")
+		Int("votes", len(finalized.Votes)).
+		Hex("qc_root", finalized.Header.QCRoot[:min(8, len(finalized.Header.QCRoot))]).
+		Msg("block committed")
 
 	select {
 	case e.commitCh <- &finalized:

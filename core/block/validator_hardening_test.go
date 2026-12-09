@@ -304,6 +304,9 @@ func TestValidatorsHardeningReportsParentQuorumAcrossMembershipChanges(t *testin
 	if hc := ex.HeadConsensus(); hc.QCValid || !strings.Contains(hc.Reason, "does not match the verified certificate") {
 		t.Fatalf("changed certificate accepted from disk: %+v", hc)
 	}
+	if ex.BlockFullyApplied(exited) {
+		t.Fatal("corrupt stored certificate could be acknowledged as an applied duplicate")
+	}
 }
 
 func TestStoredHeadWithoutHashIsUnreadable(t *testing.T) {

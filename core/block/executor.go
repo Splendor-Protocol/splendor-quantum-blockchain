@@ -694,15 +694,33 @@ func (e *Executor) ApplyHalted() bool {
 // root matches the header. Head-hash alone is not enough — storeBlock writes
 // that hash before CommitWithHeight.
 func (e *Executor) BlockFullyApplied(b *types.Block) bool {
+	return e.FullyAppliedHead(b) != nil
+}
+
+// FullyAppliedHead returns the stored copy of b when it is the applied head.
+// Certificates are outside the voted hash, so a competing apply can store a
+// different certificate for the same block. Callers publish the stored copy.
+func (e *Executor) FullyAppliedHead(b *types.Block) *types.Block {
 	if b == nil {
-		return false
+		return nil
 	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	head, err := e.LatestBlock()
-	if err != nil || head == nil || head.Hash != b.Hash {
-		return false
+	if err != nil || head == nil || head.Hash != b.Hash ||
+		head.Header.Height != b.Header.Height || head.Header.StateRoot != b.Header.StateRoot {
+		return nil
 	}
 	state := e.state.CommittedView()
-	return state.HeightKnown && state.Height == b.Header.Height && state.Root == b.Header.StateRoot
+	if !state.HeightKnown || state.Height != head.Header.Height || state.Root != head.Header.StateRoot {
+		return nil
+	}
+	if e.ForkActive(forks.ValidatorsHardeningV1, head.Header.Height) {
+		if err := e.verifyStoredHeadCertificate(head); err != nil {
+			return nil
+		}
+	}
+	return head
 }
 
 func (e *Executor) storesAligned() bool {
@@ -1020,6 +1038,10 @@ func (e *Executor) verifyReplayCertificate(b *types.Block, atHead bool) error {
 		_, err := e.verifyProducerAndQC(b, true)
 		return err
 	}
+	return e.verifyStoredHeadCertificate(b)
+}
+
+func (e *Executor) verifyStoredHeadCertificate(b *types.Block) error {
 	if err := b.Validate(); err != nil {
 		return err
 	}

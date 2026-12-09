@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/forks"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 	genesiscfg "github.com/splendor-protocol/splendor-quantum-blockchain/genesis"
 )
@@ -281,5 +283,50 @@ func TestApplyVoteOnlyDisablesPropose(t *testing.T) {
 	}
 	if applyVoteOnly(nil, true) == nil || applyVoteOnly(nil, true)() {
 		t.Fatal("vote-only on must replace nil Ready with a refusing gate")
+	}
+}
+
+func TestApplyCommittedBlockReusesStoredCertificate(t *testing.T) {
+	_, ex := newBootstrapNode(t)
+	pub, key, err := qcrypto.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex.SetForks(forks.Schedule{
+		forks.ModuleRevertV1: 1, forks.ModulesV2: 1, forks.ValidatorsV1: 1,
+		forks.MultiValidator: 1, forks.ValidatorsAdmissionV1: 1, forks.ValidatorsHardeningV1: 1,
+	})
+	ex.WithGenesisValidatorKey(pub.Bytes)
+	addr := qcrypto.DeriveAddress(pub)
+	stored, err := ex.BuildProposal(nil, addr, pub.Bytes(), key, [32]byte{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vote := types.QCVote{
+		AlgID: qcrypto.AlgMLDSA65, Height: 1, BlockHash: stored.Hash, ValidatorAddr: addr,
+	}
+	digest, err := vote.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vote.Signature, err = qcrypto.Sign(key, digest[:], qcrypto.CtxVote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored.Votes = []types.QCVote{vote}
+	root := types.ComputeQCRoot(stored.Votes)
+	stored.Header.QCRoot = root[:]
+	if err := ex.ExecuteBlock(stored); err != nil {
+		t.Fatal(err)
+	}
+
+	candidate := *stored
+	candidate.Header.QCRoot, candidate.Votes = nil, nil
+	if err := applyCommittedBlock(ex, &candidate); err != nil {
+		t.Fatalf("already applied block was not acknowledged: %v", err)
+	}
+	if candidate.Hash != stored.Hash || !bytes.Equal(candidate.Header.QCRoot, root[:]) ||
+		len(candidate.Votes) != 1 || !bytes.Equal(candidate.Votes[0].Signature, vote.Signature) {
+		t.Fatal("callback did not return the certificate that was stored")
 	}
 }
