@@ -632,7 +632,7 @@ func (e *BFTEngine) ensureSoloRoundChangeQCLocked() {
 func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
-	if rc == nil {
+	if rc == nil || !e.roundChangeAllowed(rc.Height) {
 		return
 	}
 	pk := e.findValidatorPubKey(rc.ValidatorAddr)

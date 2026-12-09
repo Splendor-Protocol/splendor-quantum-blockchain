@@ -1015,7 +1015,10 @@ func runNode(cmd *cobra.Command, args []string) error {
 			// block this node could never commit.
 			ValidateProposal: executor.ValidateProposal,
 			RoundsV1: func(h uint64) bool {
-				return executor.Forks().Active(forks.BFTRoundsV1, h)
+				return executor.ForkActive(forks.BFTRoundsV1, h)
+			},
+			ValidatorHardeningV1: func(h uint64) bool {
+				return executor.ForkActive(forks.ValidatorsHardeningV1, h)
 			},
 			Broadcast: func(vote *consensus.Vote) {
 				data, err := json.Marshal(vote)

@@ -661,11 +661,12 @@ func (e *Executor) validateSnapshotHead(b *types.Block) error {
 	if err := e.verifyChainIdentity(b); err != nil {
 		return fmt.Errorf("state snapshot head block: %w", err)
 	}
-	if e.schedule().Active(forks.ValidatorsHardeningV1, b.Header.Height) {
+	schedule := e.schedule()
+	if schedule.Active(forks.ValidatorsHardeningV1, b.Header.Height) {
 		if len(b.Header.QCRoot) == 0 {
 			return fmt.Errorf("state snapshot head block %d requires a quorum certificate", b.Header.Height)
 		}
-		if err := validateQCRounds(b.Votes); err != nil {
+		if err := validateQCVotes(b, schedule); err != nil {
 			return fmt.Errorf("state snapshot head block: %w", err)
 		}
 	}

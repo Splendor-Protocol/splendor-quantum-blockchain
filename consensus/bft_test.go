@@ -173,3 +173,24 @@ func TestQuorumCommits(t *testing.T) {
 		t.Fatal("did not commit")
 	}
 }
+
+func TestLeaderRotationUsesTheFullUnsignedHeight(t *testing.T) {
+	set, keys := testSet(t, 3)
+	eng, err := NewBFTEngine(BFTConfig{LocalAddr: set[0].Address, LocalPubKey: set[0].PublicKey, LocalPrivKey: keys[0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.UpdateValidatorSet(set)
+	for _, tc := range []struct {
+		height uint64
+		round  uint32
+		want   int
+	}{
+		{1 << 63, 0, 2},
+		{^uint64(0), 1, 1},
+	} {
+		if got, ok := eng.LeaderAddress(tc.height, tc.round); !ok || got != set[tc.want].Address {
+			t.Fatalf("leader at %d/%d = %s, ok=%t, want validator %d", tc.height, tc.round, got, ok, tc.want)
+		}
+	}
+}

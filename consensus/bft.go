@@ -347,6 +347,7 @@ type BFTEngine struct {
 	broadcastP       ProposalBroadcaster
 	broadcastRC      func(*RoundChange)
 	roundsActive     func(uint64) bool
+	hardeningActive  func(uint64) bool
 	rcCh             chan *RoundChange
 	precommits       *VoteSet
 	hasPOL           bool
@@ -410,6 +411,8 @@ type BFTConfig struct {
 	// RoundsV1 reports whether two-phase BFT is active at height. nil keeps
 	// the pre-fork single-vote path.
 	RoundsV1 func(height uint64) bool
+	// ValidatorHardeningV1 enforces the vote types of the consensus mode at height.
+	ValidatorHardeningV1 func(height uint64) bool
 	// BroadcastRoundChange sends an authenticated round-change. nil (tests)
 	// still records the local message so a solo validator can form a QC.
 	BroadcastRoundChange func(*RoundChange)
@@ -454,6 +457,7 @@ func NewBFTEngine(cfg BFTConfig) (*BFTEngine, error) {
 		broadcastP:       cfg.BroadcastProposal,
 		broadcastRC:      cfg.BroadcastRoundChange,
 		roundsActive:     cfg.RoundsV1,
+		hardeningActive:  cfg.ValidatorHardeningV1,
 		voteCh:           make(chan *Vote, 1000),
 		commitCh:         make(chan *types.Block, 16),
 		proposeCh:        make(chan *pendingProposal, 16),
@@ -537,7 +541,8 @@ func (e *BFTEngine) LeaderAddress(height uint64, round uint32) (qcrypto.Address,
 	if len(active) == 0 {
 		return qcrypto.Address{}, false
 	}
-	idx := int(height+uint64(round)) % len(active)
+	n := uint64(len(active))
+	idx := (height%n + uint64(round)%n) % n
 	return active[idx].Address, true
 }
 
@@ -580,11 +585,28 @@ func (e *BFTEngine) admitVote(vote *Vote) error {
 	if vote == nil {
 		return fmt.Errorf("nil vote")
 	}
+	if !e.voteKindAllowed(vote) {
+		return fmt.Errorf("vote kind %q is invalid at height %d", vote.Kind, vote.Height)
+	}
 	pubKey := e.findValidatorPubKey(vote.ValidatorAddr)
 	if pubKey == nil {
 		return fmt.Errorf("vote from unknown validator %s", vote.ValidatorAddr)
 	}
 	return vote.Verify(pubKey)
+}
+
+func (e *BFTEngine) voteKindAllowed(vote *Vote) bool {
+	if e.hardeningActive == nil || !e.hardeningActive(vote.Height) {
+		return true
+	}
+	if e.roundsV1(vote.Height) {
+		return vote.Kind == types.VoteKindPrevote || vote.Kind == types.VoteKindPrecommit
+	}
+	return vote.Kind == ""
+}
+
+func (e *BFTEngine) roundChangeAllowed(height uint64) bool {
+	return e.hardeningActive == nil || !e.hardeningActive(height) || e.roundsV1(height)
 }
 
 // voteQueueLen is the number of admitted votes waiting on voteCh.
@@ -603,7 +625,7 @@ func (e *BFTEngine) ProposeBlock(b *types.Block) {
 
 // SubmitRoundChange queues an authenticated round-change from a peer.
 func (e *BFTEngine) SubmitRoundChange(rc *RoundChange) {
-	if rc == nil {
+	if rc == nil || !e.roundChangeAllowed(rc.Height) {
 		return
 	}
 	pubKey := e.findValidatorPubKey(rc.ValidatorAddr)
@@ -909,6 +931,9 @@ func (e *BFTEngine) proposalRound(p *pendingProposal) (uint32, error) {
 		return e.currentRound, nil
 	}
 	v := p.vote
+	if !e.voteKindAllowed(v) {
+		return 0, fmt.Errorf("proposal vote kind %q is invalid at height %d", v.Kind, v.Height)
+	}
 	if v.ValidatorAddr != b.Header.ValidatorAddr {
 		return 0, fmt.Errorf("proposal carries a vote from %s but was sealed by %s",
 			v.ValidatorAddr, b.Header.ValidatorAddr)
@@ -1184,6 +1209,11 @@ func (e *BFTEngine) drainPendingVotes() {
 	held := e.pendingVotes[key]
 	var rest []*Vote
 	for _, v := range held {
+		// Early votes were authenticated against the set at arrival. A
+		// membership change in the parent may have removed that voter.
+		if !e.voteKindAllowed(v) || e.findValidatorPubKey(v.ValidatorAddr) == nil {
+			continue
+		}
 		added := false
 		if e.precommits != nil && v.Kind == types.VoteKindPrecommit {
 			if _, err := e.precommits.AddVote(v); err != nil {
@@ -1237,7 +1267,7 @@ func (e *BFTEngine) handleVote(vote *Vote) {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
 
-	if vote == nil {
+	if vote == nil || !e.voteKindAllowed(vote) {
 		return
 	}
 	if vote.Kind != "" || e.roundsV1(vote.Height) {

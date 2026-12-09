@@ -80,6 +80,8 @@ at the same or an earlier height.
   trusted genesis validator key if it lacks block 0. At two or more active
   members, certificates use the committed parent registry.
   Every committed block needs a certificate, with all votes from one round.
+  A certificate uses untagged votes in single-vote mode and precommits once
+  `bft_rounds_v1` is active.
   `/status.head_qc_validator_set_height` identifies the parent used for
   verification. A node that joins from a snapshot can report that its
   checkpoint has a certificate, while parent-state verification is available

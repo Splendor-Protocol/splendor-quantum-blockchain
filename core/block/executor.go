@@ -646,6 +646,11 @@ func cloneSchedule(s forks.Schedule) forks.Schedule {
 	return out
 }
 
+// ForkActive reads one activation rule without copying the fork schedule.
+func (e *Executor) ForkActive(name string, height uint64) bool {
+	return e.schedule().Active(name, height)
+}
+
 // Forks returns a copy of the installed schedule (nil when none is).
 //
 // A copy, so a caller reading it for /status or an admission check can never
@@ -2173,10 +2178,8 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) (int, err
 	if len(b.Header.QCRoot) == 0 || len(b.Votes) == 0 {
 		return 0, fmt.Errorf("multi_validator requires a quorum certificate at height %d", b.Header.Height)
 	}
-	if hardened {
-		if err := validateQCRounds(b.Votes); err != nil {
-			return 0, err
-		}
+	if err := validateQCVotes(b, sched); err != nil {
+		return 0, err
 	}
 	// From here a certificate is present and is judged in full whatever the
 	// set size. A malformed certificate on a one-validator chain used to pass
@@ -2193,26 +2196,10 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) (int, err
 	if len(b.Votes) < need {
 		return 0, fmt.Errorf("qc has %d votes, need %d", len(b.Votes), need)
 	}
-	seen := make(map[qcrypto.Address]struct{})
 	for _, v := range b.Votes {
 		pk, ok := byAddr[v.ValidatorAddr]
 		if !ok || len(pk) == 0 {
 			return 0, fmt.Errorf("vote from unknown validator %s", v.ValidatorAddr)
-		}
-		if _, dup := seen[v.ValidatorAddr]; dup {
-			return 0, fmt.Errorf("duplicate vote from %s", v.ValidatorAddr)
-		}
-		seen[v.ValidatorAddr] = struct{}{}
-		// Validate() has already bound every vote to this block's hash. The
-		// height inside the signed body must agree with it too, so a
-		// certificate cannot be assembled from votes their signers cast about
-		// a different height.
-		if v.Height != b.Header.Height {
-			return 0, fmt.Errorf("vote from %s is for height %d, block is %d",
-				v.ValidatorAddr, v.Height, b.Header.Height)
-		}
-		if sched.Active(forks.BFTRoundsV1, b.Header.Height) && v.Kind != types.VoteKindPrecommit {
-			return 0, fmt.Errorf("bft_rounds_v1: vote from %s is %q, want precommit", v.ValidatorAddr, v.Kind)
 		}
 		if err := v.Verify(pk); err != nil {
 			return 0, err
@@ -2221,12 +2208,36 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) (int, err
 	return need, nil
 }
 
-// validateQCRounds checks a present certificate. A quorum belongs to one
-// round even when validators locked on the same block in multiple rounds.
-func validateQCRounds(votes []types.QCVote) error {
-	for i := 1; i < len(votes); i++ {
-		if votes[i].Round != votes[0].Round {
-			return fmt.Errorf("quorum certificate mixes rounds %d and %d", votes[0].Round, votes[i].Round)
+// validateQCVotes checks a present certificate after Block.Validate bound the
+// votes to the block hash. These checks do not require the parent registry,
+// so snapshot import can apply them before adopting a checkpoint.
+func validateQCVotes(b *types.Block, schedule forks.Schedule) error {
+	height := b.Header.Height
+	hardened := schedule.Active(forks.ValidatorsHardeningV1, height)
+	twoPhase := schedule.Active(forks.BFTRoundsV1, height)
+	seen := make(map[qcrypto.Address]struct{}, len(b.Votes))
+	for _, vote := range b.Votes {
+		if _, duplicate := seen[vote.ValidatorAddr]; duplicate {
+			return fmt.Errorf("duplicate vote from %s", vote.ValidatorAddr)
+		}
+		seen[vote.ValidatorAddr] = struct{}{}
+		if vote.Height != height {
+			return fmt.Errorf("vote from %s is for height %d, block is %d", vote.ValidatorAddr, vote.Height, height)
+		}
+		if twoPhase && vote.Kind != types.VoteKindPrecommit {
+			return fmt.Errorf("%s: vote from %s is %q, want precommit", forks.BFTRoundsV1, vote.ValidatorAddr, vote.Kind)
+		}
+		if hardened {
+			if !twoPhase && vote.Kind != "" {
+				return fmt.Errorf("%s: vote from %s is %q, want an untagged single vote",
+					forks.ValidatorsHardeningV1, vote.ValidatorAddr, vote.Kind)
+			}
+			if vote.Round != b.Votes[0].Round {
+				return fmt.Errorf("quorum certificate mixes rounds %d and %d", b.Votes[0].Round, vote.Round)
+			}
+			if vote.AlgID != qcrypto.AlgMLDSA65 || len(vote.Signature) != qcrypto.SignatureSize {
+				return fmt.Errorf("vote from %s has an invalid signature format", vote.ValidatorAddr)
+			}
 		}
 	}
 	return nil

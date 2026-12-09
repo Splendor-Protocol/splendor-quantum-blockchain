@@ -232,6 +232,28 @@ func TestValidatorsHardeningReportsParentQuorumAcrossMembershipChanges(t *testin
 	}); err == nil || !strings.Contains(err.Error(), "requires a quorum certificate") {
 		t.Fatalf("certificateless snapshot import: %v", err)
 	}
+	for _, tc := range []struct {
+		name string
+		edit func(*types.QCVote)
+		want string
+	}{
+		{"duplicate signer", func(v *types.QCVote) { *v = genesisVote }, "duplicate vote"},
+		{"different height", func(v *types.QCVote) { v.Height++ }, "is for height"},
+		{"wrong phase", func(v *types.QCVote) { v.Kind = types.VoteKindPrevote }, "want an untagged single vote"},
+		{"bad signature format", func(v *types.QCVote) { v.Signature = nil }, "invalid signature format"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := *snapshot.Block
+			other := joinerVote
+			tc.edit(&other)
+			attach(&bad, genesisVote, other)
+			if err := follower.ImportStateSnapshot(&types.StateSnapshot{
+				Height: snapshot.Height, Leaves: snapshot.Leaves, Block: &bad,
+			}); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("malformed certificate on checkpoint: %v, want %q", err, tc.want)
+			}
+		})
+	}
 	if err := follower.ImportStateSnapshot(snapshot); err != nil {
 		t.Fatal(err)
 	}
@@ -261,5 +283,34 @@ func TestStoredHeadWithoutHashIsUnreadable(t *testing.T) {
 	}
 	if hc := ex.HeadConsensus(); hc.QCValid || !strings.Contains(hc.Reason, "head metadata unreadable") {
 		t.Fatalf("unexpected head status with missing block hash: %+v", hc)
+	}
+}
+
+func TestValidatorsHardeningCertificateVoteKinds(t *testing.T) {
+	schedule := forks.Schedule{forks.ValidatorsHardeningV1: 2, forks.BFTRoundsV1: 3}
+	for _, tc := range []struct {
+		height uint64
+		kind   string
+		want   bool
+	}{
+		{1, types.VoteKindPrevote, true},
+		{2, "", true},
+		{2, types.VoteKindPrevote, false},
+		{2, types.VoteKindPrecommit, false},
+		{3, types.VoteKindPrecommit, true},
+		{3, types.VoteKindPrevote, false},
+		{3, "", false},
+	} {
+		b := &types.Block{
+			Header: types.BlockHeader{Height: tc.height},
+			Votes: []types.QCVote{{
+				AlgID: qcrypto.AlgMLDSA65, Height: tc.height, Kind: tc.kind,
+				Signature: make([]byte, qcrypto.SignatureSize),
+			}},
+		}
+		if err := validateQCVotes(b, schedule); (err == nil) != tc.want {
+			t.Errorf("certificate at height %d with vote kind %q: err=%v, want accepted=%t",
+				tc.height, tc.kind, err, tc.want)
+		}
 	}
 }
