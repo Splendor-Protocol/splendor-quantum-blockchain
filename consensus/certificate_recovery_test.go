@@ -39,6 +39,72 @@ func TestRestartRestoresTheJournaledLockRound(t *testing.T) {
 	}
 }
 
+func TestRestartRecoversTheProposalSavedBeforePrecommit(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		olderPrecommit bool
+	}{
+		{"no prior precommit", false},
+		{"older precommit", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set, keys := testSet(t, 1)
+			path := filepath.Join(t.TempDir(), "vote-journal.json")
+			j, err := OpenVoteJournal(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const height, round = 4, 2
+			if tc.olderPrecommit {
+				old := proposalAt(t, set, keys, height, 0, 1).Block
+				if err := j.RecordWithPOL(height, 0, old.Hash, 0); err != nil {
+					t.Fatal(err)
+				}
+				if err := j.SaveProposal(old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			body := proposalAt(t, set, keys, height, round, 2).Block
+			vote := &Vote{Height: height, Round: round, BlockHash: body.Hash,
+				ValidatorAddr: set[0].Address, Kind: types.VoteKindPrevote}
+			if err := vote.Sign(keys[0]); err != nil {
+				t.Fatal(err)
+			}
+			if err := j.savePOL(height, round, body.Hash, []*Vote{vote}, body); err != nil {
+				t.Fatal(err)
+			}
+
+			j, err = OpenVoteJournal(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var committed *types.Block
+			engine := twoPhaseFor(t, set, keys, 0, BFTConfig{
+				VoteJournal: j, OnCommit: func(b *types.Block) error { committed = b; return nil },
+			})
+			engine.SetHeight(height)
+			if engine.Round() != round+1 {
+				t.Fatalf("resumed round = %d, want %d", engine.Round(), round+1)
+			}
+			locked := engine.LockedProposal()
+			if locked == nil || locked.Hash != body.Hash {
+				t.Fatal("restart could not recover the proposal with the saved prevote quorum")
+			}
+			rc, err := engine.signRoundChange(height, round+1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rc.LockedRound != round || rc.LockedHash != body.Hash || len(rc.POLVotes) != 1 {
+				t.Fatal("restarted validator did not advertise its highest certified lock")
+			}
+			engine.handleProposal(&pendingProposal{block: locked, local: true})
+			if committed == nil || committed.Hash != body.Hash {
+				t.Fatal("solo validator could not finish the locked block after restarting")
+			}
+		})
+	}
+}
+
 // A prevote quorum (POL) is a certificate that must survive a crash: a
 // restarted validator has to re-attach it to its round-change, or a new leader
 // cannot verify the locked value and unlock peers locked to something else.

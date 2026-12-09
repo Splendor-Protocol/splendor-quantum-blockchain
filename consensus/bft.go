@@ -1560,6 +1560,10 @@ func (e *BFTEngine) SetHeight(h uint64) {
 				Msg("crash recovery: restored vote commitment from journal")
 		}
 	}
+	e.restorePOLOnceLocked(h)
+	if e.hasPOL && e.polHeight == h && e.polRound >= e.currentRound {
+		e.currentRound = e.polRound + 1
+	}
 	e.voteSet = nil
 	e.proposal = nil
 	e.prunePendingVotes(h)
@@ -1575,6 +1579,7 @@ func (e *BFTEngine) SetHeight(h uint64) {
 func (e *BFTEngine) LockedProposal() *types.Block {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
+	hash, _, locked := e.lockAt(e.currentHeight)
 	if e.lockedProposal == nil {
 		return nil
 	}
@@ -1588,10 +1593,7 @@ func (e *BFTEngine) LockedProposal() *types.Block {
 		}
 		return nil
 	}
-	if e.hasVoted && e.lockedProposal.Header.Height == e.votedHeight && e.lockedProposal.Hash == e.votedHash {
-		return e.lockedProposal
-	}
-	if e.hasPOL && e.lockedProposal.Header.Height == e.polHeight && e.lockedProposal.Hash == e.polHash {
+	if locked && e.lockedProposal.Header.Height == e.currentHeight && e.lockedProposal.Hash == hash {
 		return e.lockedProposal
 	}
 	return nil
@@ -1612,18 +1614,8 @@ func (e *BFTEngine) AdoptedProposal() *types.Block {
 func (e *BFTEngine) VoteLockedAt(h uint64) bool {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
-	if e.hasVoted && e.votedHeight == h {
-		return true
-	}
-	if e.hasPOL && e.polHeight == h {
-		return true
-	}
-	if e.journal != nil {
-		if jh, _, _, ok := e.journal.Last(); ok && jh == h {
-			return true
-		}
-	}
-	return false
+	_, _, locked := e.lockAt(h)
+	return locked
 }
 
 // Height returns the height the engine is working on.

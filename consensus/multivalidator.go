@@ -113,8 +113,8 @@ func (m *MultiValidator) ready() bool {
 
 func (m *MultiValidator) Run(ctx context.Context) error {
 	head, _ := m.executor.LatestHeight()
-	m.engine.SetHeight(head + 1)
 	m.RefreshSet()
+	m.engine.SetHeight(head + 1)
 
 	// Both callbacks are installed BEFORE the engine loop starts. They used to
 	// be assigned after `go m.engine.Run(ctx)`, which is a data race with the

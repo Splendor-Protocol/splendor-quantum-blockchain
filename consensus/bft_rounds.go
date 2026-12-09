@@ -404,7 +404,7 @@ func (e *BFTEngine) onPrevoteQuorum(b *types.Block, round uint32) {
 	// instead of losing the lock — and the ability to unlock peers — with the
 	// in-memory copy. Gated on the fork: the single-vote path has no POL.
 	if e.roundsV1(b.Header.Height) && e.journal != nil {
-		if err := e.journal.SavePOL(b.Header.Height, round, b.Hash, e.polVotes); err != nil {
+		if err := e.journal.savePOL(b.Header.Height, round, b.Hash, e.polVotes, b); err != nil {
 			log.Warn().Err(err).Uint64("height", b.Header.Height).
 				Msg("BFT: failed to persist the POL certificate")
 		}
@@ -542,7 +542,7 @@ func (e *BFTEngine) signRoundChange(height uint64, round uint32) (*RoundChange, 
 		// Carry the certificate (POL) that justifies the lock, so the next
 		// leader can re-propose the highest locked value with its quorum even
 		// if it never witnessed that quorum itself.
-		if e.hasPOL && e.polHeight == height && e.polHash == hash {
+		if e.hasPOL && e.polHeight == height && e.polRound == lr && e.polHash == hash {
 			rc.POLVotes = e.polVotes
 		}
 	}
@@ -712,14 +712,11 @@ func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 // before it is trusted, so one that no longer matches the set is dropped rather
 // than used to unlock peers. Caller holds stateMu.
 func (e *BFTEngine) restorePOLOnceLocked(height uint64) {
-	if e.polRestoredHeight == height {
+	if !e.roundsV1(height) || e.hasPOL || e.journal == nil || e.polRestoredHeight == height || e.activeCount() == 0 {
 		return
 	}
 	e.polRestoredHeight = height
-	if !e.roundsV1(height) || e.hasPOL || e.journal == nil {
-		return
-	}
-	h, r, hash, votes, ok := e.journal.LoadPOL()
+	h, r, hash, votes, body, ok := e.journal.loadPOLWithProposal()
 	if !ok || h != height {
 		return
 	}
@@ -733,22 +730,28 @@ func (e *BFTEngine) restorePOLOnceLocked(height uint64) {
 	e.polRound = r
 	e.polHash = hash
 	e.polVotes = votes
+	if body != nil && body.Header.Height == h && body.Hash == hash && body.Validate() == nil {
+		if key := e.findValidatorPubKey(body.Header.ValidatorAddr); key != nil && body.VerifySignature(key) == nil {
+			if !e.hasVoted || e.votedHeight != h || e.votedRound <= r {
+				e.lockedProposal = body
+			}
+		}
+	}
 }
 
 func (e *BFTEngine) lockAt(height uint64) (hash [32]byte, round uint32, ok bool) {
 	e.restorePOLOnceLocked(height)
 	if e.hasVoted && e.votedHeight == height {
-		return e.votedHash, e.votedRound, true
-	}
-	if e.hasPOL && e.polHeight == height {
-		return e.polHash, e.polRound, true
-	}
-	if e.journal != nil {
+		hash, round, ok = e.votedHash, e.votedRound, true
+	} else if e.journal != nil {
 		if jh, jr, jhash, jok := e.journal.Last(); jok && jh == height {
-			return jhash, jr, true
+			hash, round, ok = jhash, jr, true
 		}
 	}
-	return [32]byte{}, 0, false
+	if e.hasPOL && e.polHeight == height && (!ok || e.polRound > round) {
+		return e.polHash, e.polRound, true
+	}
+	return hash, round, ok
 }
 
 // CanPropose reports whether a two-phase leader may issue a proposal now.
