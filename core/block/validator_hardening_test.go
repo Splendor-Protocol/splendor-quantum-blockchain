@@ -74,6 +74,18 @@ func TestValidatorsHardeningBootstrapBoundary(t *testing.T) {
 	if _, err := producer.ProduceBlock(nil, genesisAddr, genesis.Bytes(), genesisKey, before.Hash, 2); !errors.Is(err, ErrQuorumRequired) {
 		t.Fatalf("single-path production at activation: %v", err)
 	}
+	for _, tc := range []struct {
+		height uint64
+		parent [32]byte
+	}{
+		{2, [32]byte{}},
+		{3, before.Hash},
+	} {
+		if _, _, err := producer.BuildProposalReport(nil, genesisAddr, genesis.Bytes(), genesisKey, tc.parent, tc.height); err == nil ||
+			!strings.Contains(err.Error(), "proposal parent") {
+			t.Fatalf("built a hardened proposal at height %d with stale parent: %v", tc.height, err)
+		}
+	}
 	after, err := producer.BuildProposal(nil, genesisAddr, genesis.Bytes(), genesisKey, before.Hash, 2)
 	if err != nil {
 		t.Fatal(err)
@@ -111,6 +123,47 @@ func TestValidatorsHardeningBootstrapBoundary(t *testing.T) {
 	if got := follower.HeadConsensus(); !got.QCValid || got.QuorumRequired != 1 {
 		t.Fatalf("activation block status = %+v", got)
 	}
+}
+
+func TestHardenedGenesisVoterUsesTheCommittedAddress(t *testing.T) {
+	ex, sdb := newTestExecutor(t)
+	t.Cleanup(func() { _ = sdb.Close() })
+	t.Cleanup(func() { _ = ex.Close() })
+	genesis, genesisKey, err := qcrypto.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := qcrypto.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ex.SetForks(forks.Schedule{forks.ValidatorsHardeningV1: 1})
+	g := mintGenesis(t, sdb, genesis, genesisKey)
+	if err := ex.ExecuteBlock(g); err != nil {
+		t.Fatal(err)
+	}
+	want := qcrypto.DeriveAddress(genesis)
+	check := func() {
+		t.Helper()
+		voters, fallback, err := ex.NextVotingValidators()
+		if err != nil || !fallback || len(voters) != 1 || voters[0].Address != want {
+			t.Fatalf("bootstrap voters = %v, fallback = %t, err = %v, want %s", voters, fallback, err, want)
+		}
+	}
+	check()
+
+	// The carried key is separate from the sealed header and may be unusable
+	// in imported or locally damaged historical data.
+	g.ValidatorPubKey = other.Bytes()
+	if err := ex.storeBlock(g); err != nil {
+		t.Fatal(err)
+	}
+	ex.WithGenesisValidatorKey(other.Bytes)
+	if voters, fallback, err := ex.NextVotingValidators(); err == nil || !fallback || len(voters) != 0 {
+		t.Fatalf("unbound bootstrap voters = %v, fallback = %t, err = %v", voters, fallback, err)
+	}
+	ex.WithGenesisValidatorKey(genesis.Bytes)
+	check()
 }
 
 func TestValidatorsHardeningReportsParentQuorumAcrossMembershipChanges(t *testing.T) {

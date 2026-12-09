@@ -193,6 +193,9 @@ func (m *MultiValidator) propose() error {
 		height = latest.Header.Height + 1
 	}
 	m.engine.SetHeight(height)
+	if m.engine.Height() != height {
+		return nil // a commit advanced the engine since the head was read
+	}
 
 	// If we already vote-locked this height, rebroadcast that exact block
 	// (same hash, possibly a higher round). Minting a fresh BuildProposal

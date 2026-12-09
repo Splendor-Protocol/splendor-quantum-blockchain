@@ -98,17 +98,17 @@ func (e *BFTEngine) handleProposalTwoPhase(p *pendingProposal) bool {
 		}
 	}
 
-	e.currentHeight = b.Header.Height
-	e.currentRound = round
+	if b.Header.Height != e.currentHeight {
+		e.currentHeight = b.Header.Height
+		e.currentRound = round
+		e.clearRoundChangeLocked()
+	} else if round != e.currentRound {
+		e.enterTwoPhaseRoundLocked(round)
+	}
 	e.proposal = b
 	e.voteSet = newVoteSet(b.Header.Height, round, b.Hash, nValidators, types.VoteKindPrevote)
 	e.precommits = newVoteSet(b.Header.Height, round, b.Hash, nValidators, types.VoteKindPrecommit)
-
-	if p.vote != nil && p.vote.Kind == types.VoteKindPrevote {
-		if _, addErr := e.voteSet.AddVote(p.vote); addErr != nil {
-			log.Debug().Err(addErr).Msg("BFT: proposer's prevote not counted")
-		}
-	}
+	e.countProposalPrevoteLocked(p)
 
 	var ownPrevote *Vote
 	if e.isMember() {
@@ -131,11 +131,40 @@ func (e *BFTEngine) handleProposalTwoPhase(p *pendingProposal) bool {
 	}
 
 	e.drainPendingVotes()
+	e.advanceProposalQuorumsLocked(b, round)
+	return true
+}
 
-	if e.voteSet.HasQuorum() {
+// The signed envelope does not cover the optional vote. Authenticate it as
+// a vote from the envelope leader before counting it, including on re-proposals
+// where the leader and the original block producer are different validators.
+func (e *BFTEngine) countProposalPrevoteLocked(p *pendingProposal) {
+	vote := p.vote
+	if vote == nil || vote.Kind != types.VoteKindPrevote || p.envelope == nil ||
+		vote.ValidatorAddr != p.envelope.LeaderAddr {
+		return
+	}
+	if err := e.admitVote(vote); err != nil {
+		log.Debug().Err(err).Msg("BFT: proposer's prevote could not be authenticated")
+		return
+	}
+	if _, err := e.voteSet.AddVote(vote); err != nil {
+		log.Debug().Err(err).Msg("BFT: proposer's prevote not counted")
+	}
+}
+
+// A certificate can arrive before the proposal. Process either phase as
+// soon as the buffered votes have a value to attach to.
+func (e *BFTEngine) advanceProposalQuorumsLocked(b *types.Block, round uint32) {
+	if e.precommits != nil && e.precommits.HasQuorum() {
+		e.recordQuorum(b)
+		e.commitBlock(b)
+		return
+	}
+	hasCurrentPOL := e.hasPOL && e.polHeight == b.Header.Height && e.polRound == round && e.polHash == b.Hash
+	if e.voteSet != nil && e.voteSet.HasQuorum() && !hasCurrentPOL {
 		e.onPrevoteQuorum(b, round)
 	}
-	return true
 }
 
 // answerDuplicateProposalLocked handles a repeat of the proposal this node has
@@ -156,6 +185,7 @@ func (e *BFTEngine) answerDuplicateProposalLocked(p *pendingProposal) bool {
 	// the field again after it would dereference nil.
 	held := e.proposal
 	round := e.currentRound
+	e.countProposalPrevoteLocked(p)
 	prevote := e.voteSet.VoteFrom(e.localAddr)
 	precommit := e.precommits.VoteFrom(e.localAddr)
 	if p.local && e.broadcastP != nil {
@@ -171,12 +201,7 @@ func (e *BFTEngine) answerDuplicateProposalLocked(p *pendingProposal) bool {
 	}
 	// A vote that overtook this copy on the wire still belongs to the set.
 	e.drainPendingVotes()
-	if e.precommits != nil && e.precommits.HasQuorum() {
-		e.recordQuorum(held)
-		e.commitBlock(held)
-	} else if e.voteSet != nil && e.voteSet.HasQuorum() && !e.hasPOL {
-		e.onPrevoteQuorum(held, round)
-	}
+	e.advanceProposalQuorumsLocked(held, round)
 	log.Debug().Uint64("height", held.Header.Height).Uint32("round", round).
 		Hex("hash", held.Hash[:8]).
 		Msg("BFT: duplicate proposal at the current view; re-sent this node's votes")
@@ -352,7 +377,7 @@ func (e *BFTEngine) castPrecommit(b *types.Block, round uint32, polRound uint32)
 		return nil, err
 	}
 	e.signedHeight, e.signedRound, e.hasSigned = b.Header.Height, round, true
-	e.votedHash, e.votedHeight, e.hasVoted = b.Hash, b.Header.Height, true
+	e.votedHash, e.votedHeight, e.votedRound, e.hasVoted = b.Hash, b.Header.Height, round, true
 	e.lockedProposal = b
 	if e.journal != nil {
 		if err := e.journal.SaveProposal(b); err != nil {
@@ -480,7 +505,7 @@ func (e *BFTEngine) handleVoteTwoPhase(vote *Vote) {
 }
 
 func (e *BFTEngine) viewChangeTwoPhaseLocked() bool {
-	e.currentRound++
+	e.enterTwoPhaseRoundLocked(e.currentRound + 1)
 	e.voteSet = nil
 	e.precommits = nil
 	e.proposal = nil
@@ -529,11 +554,26 @@ func (e *BFTEngine) signRoundChange(height uint64, round uint32) (*RoundChange, 
 
 func (e *BFTEngine) clearRoundChangeLocked() {
 	e.rcByRound = make(map[uint32]map[qcrypto.Address]*RoundChange)
+	e.resetRoundChangeSelectionLocked()
+}
+
+func (e *BFTEngine) resetRoundChangeSelectionLocked() {
 	e.rcQCRound = -1
 	e.rcValueHash = [32]byte{}
 	e.rcValueRound = 0
 	e.rcValueVotes = nil
 	e.rcValueSet = false
+}
+
+func (e *BFTEngine) enterTwoPhaseRoundLocked(round uint32) {
+	e.currentRound = round
+	for older := range e.rcByRound {
+		if older < round {
+			delete(e.rcByRound, older)
+		}
+	}
+	e.resetRoundChangeSelectionLocked()
+	e.updateRoundChangeQuorumLocked()
 }
 
 func (e *BFTEngine) addRoundChangeLocked(rc *RoundChange) {
@@ -546,9 +586,16 @@ func (e *BFTEngine) addRoundChangeLocked(rc *RoundChange) {
 		e.rcByRound[rc.Round] = m
 	}
 	m[rc.ValidatorAddr] = rc
+	if rc.Round == e.currentRound {
+		e.updateRoundChangeQuorumLocked()
+	}
+}
+
+func (e *BFTEngine) updateRoundChangeQuorumLocked() {
+	m := e.rcByRound[e.currentRound]
 	need := (e.activeCount()*2)/3 + 1
 	if len(m) >= need {
-		e.rcQCRound = int32(rc.Round)
+		e.rcQCRound = int32(e.currentRound)
 		e.selectJustifiedValueLocked(m)
 	}
 }
@@ -650,7 +697,7 @@ func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 		return
 	}
 	e.addRoundChangeLocked(rc)
-	if e.rcQCRound == int32(e.currentRound) && e.IsLeader(e.currentHeight, e.currentRound) {
+	if rc.Round == e.currentRound && e.rcQCRound == int32(e.currentRound) && e.IsLeader(e.currentHeight, e.currentRound) {
 		if cb := e.onViewChange; cb != nil {
 			h, r := e.currentHeight, e.currentRound
 			go cb(h, r)
@@ -691,7 +738,7 @@ func (e *BFTEngine) restorePOLOnceLocked(height uint64) {
 func (e *BFTEngine) lockAt(height uint64) (hash [32]byte, round uint32, ok bool) {
 	e.restorePOLOnceLocked(height)
 	if e.hasVoted && e.votedHeight == height {
-		return e.votedHash, e.signedRound, true
+		return e.votedHash, e.votedRound, true
 	}
 	if e.hasPOL && e.polHeight == height {
 		return e.polHash, e.polRound, true

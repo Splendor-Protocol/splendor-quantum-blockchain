@@ -189,9 +189,7 @@ func TestVoteCommitmentPreventsVotingForDifferentBlockAtSameHeight(t *testing.T)
 	eng := engineFor(t, set, keys, 0, BFTConfig{
 		Broadcast: func(v *Vote) { broadcast <- v },
 	})
-	eng.SetHeight(5)
-
-	// Build a proposal where set[1] is leader: (5+0)%3 = 2, so use height=4 round=0 where (4+0)%3=1
+	// Build a proposal where set[1] is leader: (4+0)%3 = 1.
 	msg := proposalAt(t, set, keys, 4, 0, 1)
 	if msg.Block.Header.ValidatorAddr != set[1].Address {
 		t.Skipf("leader schedule changed: expected set[1] at 4/0")

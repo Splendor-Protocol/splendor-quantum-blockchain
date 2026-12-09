@@ -1679,7 +1679,18 @@ func (e *Executor) assembleBlock(
 			return nil, nil, err
 		}
 	}
+	// Use one timestamp for execution and the signed header.
+	blockTime := time.Now().Unix()
+	header := types.BlockHeader{
+		Height: height, Timestamp: blockTime, ChainID: types.ChainID,
+		AlgID: qcrypto.AlgMLDSA65, PrevHash: prevHash, ValidatorAddr: validatorAddr,
+	}
 	if e.schedule().Active(forks.ValidatorsHardeningV1, height) {
+		// Sync may have committed a new head after the producer picked its
+		// parent. Refuse mismatched candidates before executing transactions.
+		if err := e.verifyBlockLinkage(&types.Block{Header: header}); err != nil {
+			return nil, nil, fmt.Errorf("proposal parent: %w", err)
+		}
 		active, err := e.committedActiveValidatorsLocked()
 		if err != nil {
 			return nil, nil, fmt.Errorf("validator set: %w", err)
@@ -1701,12 +1712,6 @@ func (e *Executor) assembleBlock(
 	if len(txs) > MaxTxPerBlock {
 		txs = txs[:MaxTxPerBlock]
 	}
-
-	// Stamp the block time ONCE and use it for BOTH execution and the header, so a
-	// contract reading OpTIMESTAMP sees the same value the producer committed to.
-	// (Previously execution used time.Now() at each executeTx, so a follower
-	// re-executing at a different wall-clock computed a divergent state root.)
-	blockTime := time.Now().Unix()
 
 	var (
 		totalFees = new(bigInt)
@@ -1871,18 +1876,10 @@ func (e *Executor) assembleBlock(
 		return nil, nil, fmt.Errorf("merkle root: %w", err)
 	}
 
-	header := types.BlockHeader{
-		Height:        height,
-		Timestamp:     blockTime,
-		ChainID:       types.ChainID,
-		AlgID:         qcrypto.AlgMLDSA65,
-		PrevHash:      prevHash,
-		TxMerkleRoot:  txMerkleRoot,
-		StateRoot:     stateRoot,
-		ValidatorAddr: validatorAddr,
-		TxCount:       uint32(len(executed)),
-		GenesisHash:   genesisHash,
-	}
+	header.TxMerkleRoot = txMerkleRoot
+	header.StateRoot = stateRoot
+	header.TxCount = uint32(len(executed))
+	header.GenesisHash = genesisHash
 
 	b = &types.Block{Header: header, Transactions: executed}
 
@@ -2102,15 +2099,42 @@ func (e *Executor) genesisProducerKey() []byte {
 }
 
 func (e *Executor) genesisVoter() (vm.ValidatorRecord, error) {
-	key := e.genesisProducerKey()
-	if len(key) == 0 {
-		return vm.ValidatorRecord{}, fmt.Errorf("%s: trusted genesis validator key is required below two registered validators", forks.ValidatorsHardeningV1)
+	genesis, err := e.GetBlockByHeight(0)
+	if err != nil && !errors.Is(err, types.ErrBlockNotFound) {
+		return vm.ValidatorRecord{}, fmt.Errorf("read genesis for validator selection: %w", err)
 	}
+	if genesis != nil {
+		hash, err := genesis.ComputeVotedHash()
+		if err != nil {
+			return vm.ValidatorRecord{}, fmt.Errorf("hash genesis for validator selection: %w", err)
+		}
+		if pin, known := e.GenesisHash(); genesis.Header.Height != 0 || hash != genesis.Hash || (known && pin != hash) {
+			return vm.ValidatorRecord{}, errors.New("stored genesis header does not match the chain's genesis identity")
+		}
+		if voter, ok := genesisVoterFromKey(genesis.ValidatorPubKey, genesis); ok {
+			return voter, nil
+		}
+	}
+	if e.genesisValidatorKey != nil {
+		if voter, ok := genesisVoterFromKey(e.genesisValidatorKey(), genesis); ok {
+			return voter, nil
+		}
+	}
+	return vm.ValidatorRecord{}, fmt.Errorf("%s: trusted genesis validator key is required below two registered validators", forks.ValidatorsHardeningV1)
+}
+
+// The genesis address is part of the hashed header. The carried public key
+// sits outside it, so it is usable only if it derives to the committed address.
+func genesisVoterFromKey(key []byte, genesis *types.Block) (vm.ValidatorRecord, bool) {
 	pub, err := qcrypto.PublicKeyFromBytes(key)
 	if err != nil {
-		return vm.ValidatorRecord{}, fmt.Errorf("genesis validator key unreadable: %w", err)
+		return vm.ValidatorRecord{}, false
 	}
-	return vm.ValidatorRecord{Address: qcrypto.DeriveAddress(pub), PublicKey: key}, nil
+	addr := qcrypto.DeriveAddress(pub)
+	if genesis != nil && addr != genesis.Header.ValidatorAddr {
+		return vm.ValidatorRecord{}, false
+	}
+	return vm.ValidatorRecord{Address: addr, PublicKey: key}, true
 }
 
 func (e *Executor) validatorKeysAtHeight(active []vm.ValidatorRecord, height uint64) (map[qcrypto.Address][]byte, error) {

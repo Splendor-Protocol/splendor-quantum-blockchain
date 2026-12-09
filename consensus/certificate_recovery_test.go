@@ -9,6 +9,36 @@ import (
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
 
+func TestRestartRestoresTheJournaledLockRound(t *testing.T) {
+	set, keys := testSet(t, 4)
+	path := filepath.Join(t.TempDir(), "vote-journal.json")
+	journal, err := OpenVoteJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const height, votedRound = 4, 3
+	hash := [32]byte{1}
+	if err := journal.RecordWithPOL(height, votedRound, hash, votedRound); err != nil {
+		t.Fatal(err)
+	}
+	journal, err = OpenVoteJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine := twoPhaseFor(t, set, keys, 0, BFTConfig{VoteJournal: journal})
+	engine.SetHeight(height)
+	if gotHash, gotRound, ok := engine.lockAt(height); !ok || gotHash != hash || gotRound != votedRound {
+		t.Fatalf("restarted lock = %x at round %d, present=%t, want %x at round %d", gotHash, gotRound, ok, hash, votedRound)
+	}
+	rc, err := engine.signRoundChange(height, votedRound+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rc.LockedRound != votedRound || rc.LockedHash != hash {
+		t.Fatalf("round change advertised %x at round %d, want %x at round %d", rc.LockedHash, rc.LockedRound, hash, votedRound)
+	}
+}
+
 // A prevote quorum (POL) is a certificate that must survive a crash: a
 // restarted validator has to re-attach it to its round-change, or a new leader
 // cannot verify the locked value and unlock peers locked to something else.

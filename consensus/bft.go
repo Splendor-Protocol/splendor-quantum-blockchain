@@ -287,15 +287,16 @@ type BFTEngine struct {
 	// timeout, which with two validators is the whole quorum.
 	pendingVotes map[string][]*Vote
 
-	// Vote commitment: immutable per height
-	// Once we vote for a block at height H, we are committed to that hash
-	// for ALL rounds at height H. This prevents two-QC forks.
+	// Vote commitment restored from the journal and updated when signing.
+	// A single-phase vote locks the height. A two-phase precommit records the
+	// round that a later prevote quorum must exceed to change the locked value.
 	votedHash   [32]byte
 	votedHeight uint64
+	votedRound  uint32
 	hasVoted    bool
 
-	// Quorum tracking: separate from voting for safety
-	// Allows verification that quorum matches our vote before commit
+	// Quorum tracking records the certificate observed for commit separately
+	// from this node's own vote.
 	quorumHash   [32]byte
 	quorumHeight uint64
 	hasQuorum    bool
@@ -687,7 +688,7 @@ func (e *BFTEngine) castVote(b *types.Block, round uint32) (*Vote, error) {
 		return nil, err
 	}
 	e.signedHeight, e.signedRound, e.hasSigned = b.Header.Height, round, true
-	e.votedHash, e.votedHeight, e.hasVoted = b.Hash, b.Header.Height, true
+	e.votedHash, e.votedHeight, e.votedRound, e.hasVoted = b.Hash, b.Header.Height, round, true
 	e.lockedProposal = b
 	if e.journal != nil {
 		if err := e.journal.SaveProposal(b); err != nil {
@@ -1148,17 +1149,19 @@ func (e *BFTEngine) handleProposal(p *pendingProposal) bool {
 }
 
 // recordQuorum marks that this block achieved 2/3+1 votes.
-// SECURITY: Verifies quorum matches our vote before allowing commit.
 func (e *BFTEngine) recordQuorum(b *types.Block) {
-	// SECURITY CHECK: Quorum must match our vote
-	if e.hasVoted && e.votedHeight == b.Header.Height && e.votedHash != b.Hash {
-		// This should be impossible if handleProposal works correctly
+	votes := e.voteSet
+	if e.precommits != nil && e.precommits.HasQuorum() {
+		// Two-phase finality comes from the observed precommit quorum. This
+		// node may catch up after missing the later round's prevote quorum.
+		votes = e.precommits
+	} else if e.hasVoted && e.votedHeight == b.Header.Height && e.votedHash != b.Hash {
+		// Single-phase voting stays bound to its initial value for the height.
 		log.Error().
 			Uint64("height", b.Header.Height).
 			Hex("voted", e.votedHash[:8]).
 			Hex("quorum", b.Hash[:8]).
 			Msg("CRITICAL: quorum for different block than we voted for")
-		// Do NOT set quorum - this is a safety violation
 		return
 	}
 
@@ -1168,7 +1171,7 @@ func (e *BFTEngine) recordQuorum(b *types.Block) {
 
 	log.Info().
 		Uint64("height", b.Header.Height).
-		Int("votes", e.voteSet.VoteCount()).
+		Int("votes", votes.VoteCount()).
 		Hex("block", b.Hash[:8]).
 		Msg("quorum achieved")
 }
@@ -1196,7 +1199,7 @@ func (e *BFTEngine) bufferVote(v *Vote) {
 	}
 	key := pendingVoteKey(v.Height, v.Round)
 	for _, have := range e.pendingVotes[key] {
-		if have.ValidatorAddr == v.ValidatorAddr {
+		if have.ValidatorAddr == v.ValidatorAddr && have.Kind == v.Kind {
 			return
 		}
 	}
@@ -1517,10 +1520,12 @@ func (e *BFTEngine) activeCount() int {
 // Re-setting the SAME height leaves the round alone: MultiValidator.propose
 // calls this before every proposal, including the one that follows a view
 // change, and clearing the round there would undo the view change.
+// A stale head read can arrive after a concurrent commit, so lower heights
+// are ignored as well.
 func (e *BFTEngine) SetHeight(h uint64) {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
-	if e.currentHeight == h {
+	if h <= e.currentHeight {
 		return
 	}
 	e.currentHeight = h
@@ -1542,7 +1547,7 @@ func (e *BFTEngine) SetHeight(h uint64) {
 	if e.journal != nil {
 		if jh, jr, jhash, ok := e.journal.Last(); ok && jh == h {
 			e.currentRound = jr + 1
-			e.votedHash, e.votedHeight, e.hasVoted = jhash, jh, true
+			e.votedHash, e.votedHeight, e.votedRound, e.hasVoted = jhash, jh, jr, true
 			if prop, ok := e.journal.LoadProposal(); ok {
 				e.lockedProposal = prop
 			}

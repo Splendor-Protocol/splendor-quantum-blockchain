@@ -285,6 +285,12 @@ func TestAdvancingHeightResetsTheRound(t *testing.T) {
 	if eng.Round() != r {
 		t.Fatalf("round = %d after re-setting the same height, want %d", eng.Round(), r)
 	}
+	// A concurrent commit can make the caller's head read stale before it
+	// tries to set the height. Keep both the newer height and its round.
+	eng.SetHeight(5)
+	if eng.Height() != 6 || eng.Round() != r {
+		t.Fatalf("view = %d/%d after a stale head update, want 6/%d", eng.Height(), eng.Round(), r)
+	}
 }
 
 // A proposal for a height the node has already left must not drag it back.
