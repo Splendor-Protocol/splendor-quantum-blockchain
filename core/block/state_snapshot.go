@@ -13,6 +13,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/forks"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
@@ -650,6 +651,27 @@ func randomSessionID() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
+func (e *Executor) validateSnapshotHead(b *types.Block) error {
+	if err := b.Validate(); err != nil {
+		return fmt.Errorf("state snapshot head block: %w", err)
+	}
+	if b.Header.ChainID != types.ChainID {
+		return fmt.Errorf("state snapshot is for chain %q, this node is on %q", b.Header.ChainID, types.ChainID)
+	}
+	if err := e.verifyChainIdentity(b); err != nil {
+		return fmt.Errorf("state snapshot head block: %w", err)
+	}
+	if e.schedule().Active(forks.ValidatorsHardeningV1, b.Header.Height) {
+		if len(b.Header.QCRoot) == 0 {
+			return fmt.Errorf("state snapshot head block %d requires a quorum certificate", b.Header.Height)
+		}
+		if err := validateQCRounds(b.Votes); err != nil {
+			return fmt.Errorf("state snapshot head block: %w", err)
+		}
+	}
+	return nil
+}
+
 // ImportStateSnapshot adopts a peer's state at its head block on a node with
 // no blocks and no state.
 //
@@ -681,16 +703,8 @@ func (e *Executor) ImportStateSnapshot(snap *types.StateSnapshot) error {
 	if len(snap.Leaves) == 0 {
 		return errors.New("state snapshot carries no leaves")
 	}
-	if err := b.Validate(); err != nil {
-		return fmt.Errorf("state snapshot head block: %w", err)
-	}
-	if b.Header.ChainID != types.ChainID {
-		return fmt.Errorf("state snapshot is for chain %q, this node is on %q", b.Header.ChainID, types.ChainID)
-	}
-	// State sync skips the linkage that ties a replayed chain to block 0; once
-	// headers are bound, the head itself names its genesis and is held to it.
-	if err := e.verifyChainIdentity(b); err != nil {
-		return fmt.Errorf("state snapshot head block: %w", err)
+	if err := e.validateSnapshotHead(b); err != nil {
+		return err
 	}
 	if got := state.SnapshotRoot(snap.Leaves); got != b.Header.StateRoot {
 		return fmt.Errorf("%w: leaves hash to %x, head block %d commits to %x",
@@ -1068,14 +1082,8 @@ func (e *Executor) ImportSnapshotDownload(dir string) error {
 	if b.Header.Height != d.Height() {
 		return fmt.Errorf("state snapshot says height %d but its block is at %d", d.Height(), b.Header.Height)
 	}
-	if err := b.Validate(); err != nil {
-		return fmt.Errorf("state snapshot head block: %w", err)
-	}
-	if b.Header.ChainID != types.ChainID {
-		return fmt.Errorf("state snapshot is for chain %q, this node is on %q", b.Header.ChainID, types.ChainID)
-	}
-	if err := e.verifyChainIdentity(b); err != nil {
-		return fmt.Errorf("state snapshot head block: %w", err)
+	if err := e.validateSnapshotHead(b); err != nil {
+		return err
 	}
 
 	e.mu.Lock()

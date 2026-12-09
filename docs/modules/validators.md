@@ -79,6 +79,11 @@ at the same or an earlier height.
   eligible producer and voter. A snapshot-joined node uses the configured
   trusted genesis validator key if it lacks block 0. At two or more active
   members, certificates use the committed parent registry.
+  Every committed block needs a certificate, with all votes from one round.
+  `/status.head_qc_validator_set_height` identifies the parent used for
+  verification. A node that joins from a snapshot can report that its
+  checkpoint has a certificate, while parent-state verification is available
+  after it applies the next block.
 - New exits deduct their bond from the staking total at `unregister`. The
   pool holds the bond until `finalize_exit`. Exits begun before activation
   deduct their bond from the total at finalization under the original rule.

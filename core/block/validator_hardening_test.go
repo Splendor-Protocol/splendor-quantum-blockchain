@@ -1,12 +1,17 @@
 package block
 
 import (
+	"encoding/hex"
+	"errors"
+	"math/big"
 	"strings"
 	"testing"
 
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/forks"
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
+	"github.com/splendor-protocol/splendor-quantum-blockchain/vm"
 )
 
 func TestValidatorsHardeningBootstrapBoundary(t *testing.T) {
@@ -66,9 +71,18 @@ func TestValidatorsHardeningBootstrapBoundary(t *testing.T) {
 		!strings.Contains(err.Error(), "not eligible") {
 		t.Fatalf("lone registrant built a proposal: %v", err)
 	}
+	if _, err := producer.ProduceBlock(nil, genesisAddr, genesis.Bytes(), genesisKey, before.Hash, 2); !errors.Is(err, ErrQuorumRequired) {
+		t.Fatalf("single-path production at activation: %v", err)
+	}
 	after, err := producer.BuildProposal(nil, genesisAddr, genesis.Bytes(), genesisKey, before.Hash, 2)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err := follower.ValidateProposal(after); err != nil {
+		t.Fatalf("unsigned certificate should not prevent voting on a proposal: %v", err)
+	}
+	if err := follower.ExecuteBlock(after); err == nil || !strings.Contains(err.Error(), "requires a quorum certificate") {
+		t.Fatalf("certificateless bootstrap block was accepted: %v", err)
 	}
 	setVote(after, registeredAddr, registeredKey)
 	if err := follower.ExecuteBlock(after); err == nil || !strings.Contains(err.Error(), "unknown validator") {
@@ -88,5 +102,164 @@ func TestValidatorsHardeningBootstrapBoundary(t *testing.T) {
 	}
 	if got := follower.HeadConsensus(); !got.QCValid || got.QuorumRequired != 1 {
 		t.Fatalf("activation block status = %+v", got)
+	}
+}
+
+func TestValidatorsHardeningReportsParentQuorumAcrossMembershipChanges(t *testing.T) {
+	genesis, genesisKey, err := qcrypto.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	joiner, joinerKey, err := qcrypto.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	genesisAddr, joinerAddr := qcrypto.DeriveAddress(genesis), qcrypto.DeriveAddress(joiner)
+	schedule := forks.Schedule{
+		forks.ModuleRevertV1: 1, forks.ModulesV2: 1, forks.ValidatorsV1: 1,
+		forks.MultiValidator: 1, forks.ValidatorsAdmissionV1: 1, forks.ValidatorsHardeningV1: 1,
+	}
+	sdb, err := state.NewStateDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sdb.Close() })
+	chainDir := t.TempDir()
+	open := func() *Executor {
+		t.Helper()
+		ex, err := NewExecutor(sdb, chainDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ex.SetForks(schedule)
+		ex.WithGenesisValidatorKey(genesis.Bytes)
+		return ex
+	}
+	ex := open()
+	t.Cleanup(func() { _ = ex.Close() })
+	registerValidator(t, sdb, genesis)
+	acc := types.NewAccount(joinerAddr)
+	acc.AddBalance(new(big.Int).Add(vm.ValidatorBond(), big.NewInt(1_000_000)))
+	sdb.SetAccount(acc)
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(rawSize, quorum int, parent uint64) {
+		t.Helper()
+		got := ex.HeadConsensus()
+		if !got.QCValid || got.ValidatorSetSize != rawSize || got.ValidatorSetHeight != parent+1 ||
+			got.QuorumRequired != quorum || got.QCValidatorSetHeight == nil || *got.QCValidatorSetHeight != parent {
+			t.Fatalf("head consensus = %+v, want current registry %d and parent %d quorum %d", got, rawSize, parent, quorum)
+		}
+	}
+	attach := func(b *types.Block, votes ...types.QCVote) {
+		b.Votes = votes
+		root := types.ComputeQCRoot(votes)
+		b.Header.QCRoot = root[:]
+	}
+
+	approve := signedModuleCall(t, genesisAddr, genesisKey, envelope(t, "validators", "approve",
+		map[string]string{"address": joinerAddr.String()}), 0)
+	register := signedModuleCall(t, joinerAddr, joinerKey, envelope(t, "validators", "register",
+		map[string]string{"pubkey": hex.EncodeToString(joiner.Bytes())}), 0)
+	joined, err := ex.BuildProposal([]*types.Transaction{approve, register}, genesisAddr, genesis.Bytes(), genesisKey, [32]byte{}, 1)
+	if err != nil || len(joined.Transactions) != 2 {
+		t.Fatalf("registration proposal: %v", err)
+	}
+	attach(joined, signVote(t, joined, genesisAddr, genesisKey))
+	if err := ex.ExecuteBlock(joined); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 1, 0)
+
+	unregister := signedModuleCall(t, joinerAddr, joinerKey, envelope(t, "validators", "unregister",
+		map[string]string{}), 1)
+	exited, err := ex.BuildProposal([]*types.Transaction{unregister}, genesisAddr, genesis.Bytes(), genesisKey, joined.Hash, 2)
+	if err != nil || len(exited.Transactions) != 1 {
+		t.Fatalf("exit proposal: %v", err)
+	}
+	genesisVote := signVote(t, exited, genesisAddr, genesisKey)
+	joinerVote := signVote(t, exited, joinerAddr, joinerKey)
+	otherRound := joinerVote
+	otherRound.Round++
+	digest, err := otherRound.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRound.Signature, err = qcrypto.Sign(joinerKey, digest[:], qcrypto.CtxVote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attach(exited, genesisVote, otherRound)
+	if err := ex.ExecuteBlock(exited); err == nil || !strings.Contains(err.Error(), "mixes rounds") {
+		t.Fatalf("certificate with votes from different rounds: %v", err)
+	}
+	attach(exited, genesisVote, joinerVote)
+
+	injected := errors.New("interrupted state commit")
+	sdb.FailNextCommit(injected)
+	if err := ex.ExecuteBlock(exited); !errors.Is(err, injected) {
+		t.Fatalf("interrupted apply: %v", err)
+	}
+	if hc := ex.HeadConsensus(); hc.QCValid || hc.Reason != "head state has not committed" {
+		t.Fatalf("interrupted commit reported as final: %+v", hc)
+	}
+	if err := ex.RecoverPartialApply(); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 2, 1)
+
+	if err := ex.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ex = open()
+	check(1, 2, 1)
+
+	snapshot, err := ex.ExportStateSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	follower, followerState := newTestExecutor(t)
+	t.Cleanup(func() { _ = followerState.Close() })
+	t.Cleanup(func() { _ = follower.Close() })
+	follower.SetForks(schedule)
+
+	qcLess := *snapshot.Block
+	qcLess.Votes, qcLess.Header.QCRoot = nil, nil
+	if err := follower.ImportStateSnapshot(&types.StateSnapshot{
+		Height: snapshot.Height, Leaves: snapshot.Leaves, Block: &qcLess,
+	}); err == nil || !strings.Contains(err.Error(), "requires a quorum certificate") {
+		t.Fatalf("certificateless snapshot import: %v", err)
+	}
+	if err := follower.ImportStateSnapshot(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if hc := follower.HeadConsensus(); !hc.QCPresent || hc.QCValid || hc.QCValidatorSetHeight != nil {
+		t.Fatalf("snapshot import claimed parent-state QC verification: %+v", hc)
+	}
+
+	changed := *exited
+	attach(&changed, genesisVote, otherRound)
+	if err := ex.storeBlock(&changed); err != nil {
+		t.Fatal(err)
+	}
+	if hc := ex.HeadConsensus(); hc.QCValid || !strings.Contains(hc.Reason, "does not match the verified certificate") {
+		t.Fatalf("changed certificate accepted from disk: %+v", hc)
+	}
+}
+
+func TestStoredHeadWithoutHashIsUnreadable(t *testing.T) {
+	ex, sdb := newTestExecutor(t)
+	t.Cleanup(func() { _ = sdb.Close() })
+	t.Cleanup(func() { _ = ex.Close() })
+	if err := ex.chainDB.Put([]byte(keyLatest), []byte(`{"height":42}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ex.LatestBlock(); err == nil || !strings.Contains(err.Error(), "no block hash") {
+		t.Fatalf("missing head hash was treated as an empty chain: %v", err)
+	}
+	if hc := ex.HeadConsensus(); hc.QCValid || !strings.Contains(hc.Reason, "head metadata unreadable") {
+		t.Fatalf("unexpected head status with missing block hash: %+v", hc)
 	}
 }

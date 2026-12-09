@@ -28,6 +28,7 @@ const (
 	prefixHeight        = "height:"
 	prefixChainReceipts = "rcpts:"
 	keyLatest           = "latest"
+	keyVerifiedHeadQC   = "verified-head-qc"
 
 	// MaxBlockGas caps the total VM gas a block may consume (mirrors
 	// config.MaxBlockGas). Without enforcement, 10k txs * MaxGasPerCall (10M) =
@@ -172,10 +173,9 @@ type Executor struct {
 // previous persist left the chain head ahead of committed state.
 var ErrApplyHalted = errors.New("executor: apply halted until state is reconciled with the stored head")
 
-// ErrQuorumRequired is returned by ProduceBlock when multi_validator is active
-// at the height being produced and the registry lists two or more active
-// validators. From that height on every block needs a quorum certificate, which
-// the single-path producer never attaches: each block it sealed would be
+// ErrQuorumRequired is returned by ProduceBlock when the height requires a
+// quorum certificate under multi_validator or validators_hardening_v1. The
+// single-path producer never attaches a certificate, so a block it sealed would be
 // canonical here and unappliable everywhere else. Refusing is the mainnet-5786
 // failure made visible instead of a fork.
 //
@@ -765,7 +765,7 @@ func (e *Executor) ExecuteBlock(b *types.Block) error {
 		Int("txs", len(b.Transactions)).
 		Msg("executing block")
 
-	receipts, stateRoot, err := e.applyBlockPending(b, true)
+	applied, err := e.applyBlockPending(b, true)
 	if err != nil {
 		return err
 	}
@@ -775,7 +775,13 @@ func (e *Executor) ExecuteBlock(b *types.Block) error {
 	// marker. A crash between the two leaves the head ahead of the state by one
 	// block, which boot reconciliation replays from the already-stored block. The
 	// reverse order (state ahead of a head with no stored block) is unrecoverable.
-	if err := e.storeBlockAndReceipts(b, receipts); err != nil {
+	var verifiedQC *verifiedHeadQC
+	if e.schedule().Active(forks.ValidatorsHardeningV1, b.Header.Height) {
+		verifiedQC = &verifiedHeadQC{
+			BlockHash: b.Hash, Root: b.Header.QCRoot, QuorumRequired: applied.quorumRequired,
+		}
+	}
+	if err := e.storeBlockAndReceipts(b, applied.receipts, verifiedQC); err != nil {
 		e.state.DiscardPending()
 		return fmt.Errorf("block store failed: %w", err)
 	}
@@ -786,16 +792,16 @@ func (e *Executor) ExecuteBlock(b *types.Block) error {
 	}
 
 	// The block is settled: its failed receipts are now a fact of the chain.
-	e.noteTxsFailed(countFailedReceipts(receipts))
+	e.noteTxsFailed(countFailedReceipts(applied.receipts))
 	e.adoptCommittedGenesis(b)
 
 	// Index block transactions and store receipts. Failures are not consensus
 	// fatal; IndexedHeight stays behind so ReconcileTxIndex can backfill.
-	e.recordTxIndex(b, receipts)
+	e.recordTxIndex(b, applied.receipts)
 
 	// Run post-block hooks (non-fatal)
 	if e.hooks != nil {
-		e.hooks.RunPostBlock(b, stateRoot)
+		e.hooks.RunPostBlock(b, applied.stateRoot)
 	}
 
 	return nil
@@ -822,11 +828,17 @@ func (e *Executor) ValidateProposal(b *types.Block) error {
 	if e.applyHalt.Load() {
 		return ErrApplyHalted
 	}
-	_, _, err := e.applyBlockPending(b, false)
+	_, err := e.applyBlockPending(b, false)
 	// Success leaves the block's writes in the pending layer; they must not
 	// survive into the next transition.
 	e.state.DiscardPending()
 	return err
+}
+
+type appliedBlock struct {
+	receipts       []*types.Receipt
+	stateRoot      [32]byte
+	quorumRequired int
 }
 
 // applyBlockPending runs every check and every state transition of a block
@@ -835,26 +847,25 @@ func (e *Executor) ValidateProposal(b *types.Block) error {
 // success it is left populated for the caller to commit or discard.
 // requireQC decides whether a quorum certificate is demanded of the block
 // (committed blocks) or not (proposals, which have none yet).
-func (e *Executor) applyBlockPending(b *types.Block, requireQC bool) ([]*types.Receipt, [32]byte, error) {
-	var zero [32]byte
-
+func (e *Executor) applyBlockPending(b *types.Block, requireQC bool) (appliedBlock, error) {
 	// Chain-continuity checks before any state mutation.
 	if err := e.verifyBlockLinkage(b); err != nil {
-		return nil, zero, fmt.Errorf("block linkage rejected: %w", err)
+		return appliedBlock{}, fmt.Errorf("block linkage rejected: %w", err)
 	}
 	// Here rather than in ExecuteBlock alone, so a validator refuses to vote
 	// for a block it would later refuse to commit.
 	if err := e.verifyChainIdentity(b); err != nil {
-		return nil, zero, fmt.Errorf("chain identity rejected: %w", err)
+		return appliedBlock{}, fmt.Errorf("chain identity rejected: %w", err)
 	}
-	if err := e.verifyProducerAndQC(b, requireQC); err != nil {
-		return nil, zero, fmt.Errorf("block certificate rejected: %w", err)
+	quorumRequired, err := e.verifyProducerAndQC(b, requireQC)
+	if err != nil {
+		return appliedBlock{}, fmt.Errorf("block certificate rejected: %w", err)
 	}
 
 	// Run pre-block hooks
 	if e.hooks != nil {
 		if err := e.hooks.RunPreBlock(b); err != nil {
-			return nil, zero, fmt.Errorf("pre-block hook rejected block: %w", err)
+			return appliedBlock{}, fmt.Errorf("pre-block hook rejected block: %w", err)
 		}
 	}
 
@@ -872,7 +883,7 @@ func (e *Executor) applyBlockPending(b *types.Block, requireQC bool) ([]*types.R
 			// sender undebited) yet still credited its fee to the validator,
 			// which minted the fee out of nothing on every invalid tx packed.
 			e.state.DiscardPending()
-			return nil, zero, fmt.Errorf("block contains an unappliable tx at index %d: %w", i, err)
+			return appliedBlock{}, fmt.Errorf("block contains an unappliable tx at index %d: %w", i, err)
 		}
 		receipts = append(receipts, receipt)
 
@@ -881,7 +892,7 @@ func (e *Executor) applyBlockPending(b *types.Block, requireQC bool) ([]*types.R
 		blockGas += receipt.GasUsed
 		if blockGas > MaxBlockGas {
 			e.state.DiscardPending()
-			return nil, zero, fmt.Errorf("block exceeds gas budget: %d > %d", blockGas, MaxBlockGas)
+			return appliedBlock{}, fmt.Errorf("block exceeds gas budget: %d > %d", blockGas, MaxBlockGas)
 		}
 
 		// Accumulate fees for validator credit (mirrors ProduceBlock). Only txs
@@ -904,7 +915,7 @@ func (e *Executor) applyBlockPending(b *types.Block, requireQC bool) ([]*types.R
 		va, err := e.state.GetAccount(b.Header.ValidatorAddr)
 		if err != nil {
 			e.state.DiscardPending()
-			return nil, zero, fmt.Errorf("fee credit: get validator account: %w", err)
+			return appliedBlock{}, fmt.Errorf("fee credit: get validator account: %w", err)
 		}
 		va.AddBalance(totalFees)
 		e.state.SetAccount(va)
@@ -912,21 +923,21 @@ func (e *Executor) applyBlockPending(b *types.Block, requireQC bool) ([]*types.R
 
 	if err := genesis.CheckNativeSupply(e.state); err != nil {
 		e.state.DiscardPending()
-		return nil, zero, err
+		return appliedBlock{}, err
 	}
 
 	// Verify the declared state root BEFORE persisting.
 	stateRoot, err := e.state.PendingStateRoot()
 	if err != nil {
 		e.state.DiscardPending()
-		return nil, zero, fmt.Errorf("state root computation failed: %w", err)
+		return appliedBlock{}, fmt.Errorf("state root computation failed: %w", err)
 	}
 	if stateRoot != b.Header.StateRoot {
 		e.state.DiscardPending()
-		return nil, zero, fmt.Errorf("state root mismatch: computed %x, header %x",
+		return appliedBlock{}, fmt.Errorf("state root mismatch: computed %x, header %x",
 			stateRoot[:8], b.Header.StateRoot[:8])
 	}
-	return receipts, stateRoot, nil
+	return appliedBlock{receipts: receipts, stateRoot: stateRoot, quorumRequired: quorumRequired}, nil
 }
 
 // ReconcileState catches committed state up to the chain head after a crash.
@@ -1846,7 +1857,7 @@ func (e *Executor) assembleBlock(
 		return b, skipped, nil
 	}
 
-	if err := e.storeBlockAndReceipts(b, receipts); err != nil {
+	if err := e.storeBlockAndReceipts(b, receipts, nil); err != nil {
 		return nil, nil, fmt.Errorf("store block: %w", err)
 	}
 	if _, err := e.state.CommitWithHeight(height); err != nil {
@@ -1869,11 +1880,19 @@ func (e *Executor) assembleBlock(
 
 // ── Chain DB helpers ──────────────────────────────────────────────────────────
 
-func (e *Executor) storeBlock(b *types.Block) error {
-	return e.storeBlockAndReceipts(b, nil)
+// verifiedHeadQC binds the quorum verified against parent state to the exact
+// certificate stored at the head. It is local metadata outside the state root.
+type verifiedHeadQC struct {
+	BlockHash      [32]byte `json:"block_hash"`
+	Root           []byte   `json:"root"`
+	QuorumRequired int      `json:"quorum_required"`
 }
 
-func (e *Executor) storeBlockAndReceipts(b *types.Block, receipts []*types.Receipt) error {
+func (e *Executor) storeBlock(b *types.Block) error {
+	return e.storeBlockAndReceipts(b, nil, nil)
+}
+
+func (e *Executor) storeBlockAndReceipts(b *types.Block, receipts []*types.Receipt, qc *verifiedHeadQC) error {
 	data, err := json.Marshal(b)
 	if err != nil {
 		return err
@@ -1903,6 +1922,13 @@ func (e *Executor) storeBlockAndReceipts(b *types.Block, receipts []*types.Recei
 			return fmt.Errorf("marshal chain head: %w", err)
 		}
 		batch.Put([]byte(keyLatest), latestData)
+		if qc != nil {
+			verified, err := json.Marshal(qc)
+			if err != nil {
+				return fmt.Errorf("marshal verified head certificate: %w", err)
+			}
+			batch.Put([]byte(keyVerifiedHeadQC), verified)
+		}
 	}
 	// Durable before the matching state commit (C3). Sync=false can lose the
 	// head across a machine failure while state survives — or the reverse.
@@ -1926,7 +1952,11 @@ func (e *Executor) latestHeightRaw() (uint64, bool) {
 // refuseSinglePathIfQuorumRequired is the producer half of the rule
 // verifyProducerAndQC enforces on followers. Caller holds e.mu.
 func (e *Executor) refuseSinglePathIfQuorumRequired(height uint64) error {
-	if !e.schedule().Active(forks.MultiValidator, height) {
+	schedule := e.schedule()
+	if schedule.Active(forks.ValidatorsHardeningV1, height) {
+		return fmt.Errorf("%w: %s requires BFT at height %d", ErrQuorumRequired, forks.ValidatorsHardeningV1, height)
+	}
+	if !schedule.Active(forks.MultiValidator, height) {
 		return nil
 	}
 	active, err := e.committedActiveValidatorsLocked()
@@ -2045,30 +2075,30 @@ func (e *Executor) validatorKeysAtHeight(active []vm.ValidatorRecord, height uin
 }
 
 // verifyProducerAndQC authorizes the block's producer and, once a quorum is
-// required of the chain, its certificate. requireQC is false for a proposal,
-// which is judged before any vote exists; everything else applies to both.
-func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) error {
+// required of the chain, its certificate. It returns the required vote count
+// for a verified certificate, or zero when no certificate was checked.
+func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) (int, error) {
 	if b.Header.Height == 0 {
-		return nil
+		return 0, nil
 	}
 	sched := e.schedule()
 	if !sched.Active(forks.MultiValidator, b.Header.Height) {
-		return nil
+		return 0, nil
 	}
 	if err := b.Validate(); err != nil {
-		return err
+		return 0, err
 	}
 	active, err := e.committedActiveValidatorsLocked()
 	if err != nil {
 		// Fail closed. An unreadable registry is not an empty registry: the
 		// latter has a defined meaning (the genesis validator runs the chain),
 		// the former means this node cannot tell who is allowed to produce.
-		return fmt.Errorf("validator set unreadable, refusing to judge block %d: %w", b.Header.Height, err)
+		return 0, fmt.Errorf("validator set unreadable, refusing to judge block %d: %w", b.Header.Height, err)
 	}
 	hardened := sched.Active(forks.ValidatorsHardeningV1, b.Header.Height)
 	byAddr, err := e.validatorKeysAtHeight(active, b.Header.Height)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	pub := byAddr[b.Header.ValidatorAddr]
 	// validators_admission_v1: below two members the genesis validator is the
@@ -2085,13 +2115,13 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) error {
 	}
 	if len(pub) == 0 {
 		if hardened {
-			return fmt.Errorf("%s: producer %s is not eligible at height %d",
+			return 0, fmt.Errorf("%s: producer %s is not eligible at height %d",
 				forks.ValidatorsHardeningV1, b.Header.ValidatorAddr, b.Header.Height)
 		}
 		// Once a quorum is required the leader is always drawn from the active
 		// set, so a producer outside it cannot have sealed a canonical block.
 		if len(active) >= 2 {
-			return fmt.Errorf("multi_validator: producer %s is not in the active validator set (%d members) at height %d",
+			return 0, fmt.Errorf("multi_validator: producer %s is not in the active validator set (%d members) at height %d",
 				b.Header.ValidatorAddr, len(active), b.Header.Height)
 		}
 		// Below two the registry is not yet the authority on who produces: a
@@ -2104,10 +2134,10 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) error {
 		if gk := e.genesisProducerKey(); len(gk) > 0 {
 			gpub, perr := qcrypto.PublicKeyFromBytes(gk)
 			if perr != nil {
-				return fmt.Errorf("genesis validator key unreadable: %w", perr)
+				return 0, fmt.Errorf("genesis validator key unreadable: %w", perr)
 			}
 			if qcrypto.DeriveAddress(gpub) != b.Header.ValidatorAddr {
-				return fmt.Errorf("producer %s is neither in the active validator set (%d members) nor the genesis validator %s at height %d",
+				return 0, fmt.Errorf("producer %s is neither in the active validator set (%d members) nor the genesis validator %s at height %d",
 					b.Header.ValidatorAddr, len(active), qcrypto.DeriveAddress(gpub), b.Header.Height)
 			}
 			pub = gk
@@ -2121,10 +2151,10 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) error {
 		}
 	}
 	if len(pub) == 0 {
-		return fmt.Errorf("producer %s is not in the active validator set", b.Header.ValidatorAddr)
+		return 0, fmt.Errorf("producer %s is not in the active validator set", b.Header.ValidatorAddr)
 	}
 	if err := b.VerifySignature(pub); err != nil {
-		return err
+		return 0, err
 	}
 	// Whoever may certify: the active set, plus — below two members — the
 	// producer just authorized above, since a sole BFT validator (or the
@@ -2135,20 +2165,25 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) error {
 
 	hasCert := len(b.Header.QCRoot) > 0 || len(b.Votes) > 0
 	if !requireQC && !hasCert {
-		return nil // a proposal: the certificate does not exist yet
+		return 0, nil // a proposal: the certificate does not exist yet
 	}
-	if len(active) < 2 && !hasCert {
-		return nil // history sealed on the single path before any quorum was demanded
+	if !hardened && len(active) < 2 && !hasCert {
+		return 0, nil // history sealed on the single path before any quorum was demanded
 	}
 	if len(b.Header.QCRoot) == 0 || len(b.Votes) == 0 {
-		return fmt.Errorf("multi_validator requires a quorum certificate at height %d", b.Header.Height)
+		return 0, fmt.Errorf("multi_validator requires a quorum certificate at height %d", b.Header.Height)
+	}
+	if hardened {
+		if err := validateQCRounds(b.Votes); err != nil {
+			return 0, err
+		}
 	}
 	// From here a certificate is present and is judged in full whatever the
 	// set size. A malformed certificate on a one-validator chain used to pass
 	// unread, so "qc_root present" meant nothing until a second validator
 	// registered.
 	if root := types.ComputeQCRoot(b.Votes); !bytes.Equal(root[:], b.Header.QCRoot) {
-		return fmt.Errorf("qc_root does not cover the votes at height %d", b.Header.Height)
+		return 0, fmt.Errorf("qc_root does not cover the votes at height %d", b.Header.Height)
 	}
 	n := len(active)
 	if n == 0 {
@@ -2156,16 +2191,16 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) error {
 	}
 	need := (n*2)/3 + 1
 	if len(b.Votes) < need {
-		return fmt.Errorf("qc has %d votes, need %d", len(b.Votes), need)
+		return 0, fmt.Errorf("qc has %d votes, need %d", len(b.Votes), need)
 	}
 	seen := make(map[qcrypto.Address]struct{})
 	for _, v := range b.Votes {
 		pk, ok := byAddr[v.ValidatorAddr]
 		if !ok || len(pk) == 0 {
-			return fmt.Errorf("vote from unknown validator %s", v.ValidatorAddr)
+			return 0, fmt.Errorf("vote from unknown validator %s", v.ValidatorAddr)
 		}
 		if _, dup := seen[v.ValidatorAddr]; dup {
-			return fmt.Errorf("duplicate vote from %s", v.ValidatorAddr)
+			return 0, fmt.Errorf("duplicate vote from %s", v.ValidatorAddr)
 		}
 		seen[v.ValidatorAddr] = struct{}{}
 		// Validate() has already bound every vote to this block's hash. The
@@ -2173,14 +2208,25 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) error {
 		// certificate cannot be assembled from votes their signers cast about
 		// a different height.
 		if v.Height != b.Header.Height {
-			return fmt.Errorf("vote from %s is for height %d, block is %d",
+			return 0, fmt.Errorf("vote from %s is for height %d, block is %d",
 				v.ValidatorAddr, v.Height, b.Header.Height)
 		}
 		if sched.Active(forks.BFTRoundsV1, b.Header.Height) && v.Kind != types.VoteKindPrecommit {
-			return fmt.Errorf("bft_rounds_v1: vote from %s is %q, want precommit", v.ValidatorAddr, v.Kind)
+			return 0, fmt.Errorf("bft_rounds_v1: vote from %s is %q, want precommit", v.ValidatorAddr, v.Kind)
 		}
 		if err := v.Verify(pk); err != nil {
-			return err
+			return 0, err
+		}
+	}
+	return need, nil
+}
+
+// validateQCRounds checks a present certificate. A quorum belongs to one
+// round even when validators locked on the same block in multiple rounds.
+func validateQCRounds(votes []types.QCVote) error {
+	for i := 1; i < len(votes); i++ {
+		if votes[i].Round != votes[0].Round {
+			return fmt.Errorf("quorum certificate mixes rounds %d and %d", votes[0].Round, votes[i].Round)
 		}
 	}
 	return nil
@@ -2282,36 +2328,65 @@ type HeadConsensus struct {
 	// Reason names the first check that failed when QCValid is false; empty
 	// when it is true.
 	Reason string `json:"reason,omitempty"`
-	// ValidatorSetSize is the number of Active registry entries in committed
-	// state, and ValidatorSetHeight the height that state is committed at
-	// (the head). This is the set judged against here; the executor judged
-	// the head against the PARENT state when it applied it, and the two
-	// differ exactly when the head itself registered or exited a validator.
+	// ValidatorSetSize and ValidatorSetHeight describe the live registry.
 	ValidatorSetSize   int    `json:"validator_set_size"`
 	ValidatorSetHeight uint64 `json:"validator_set_height"`
+	RegistryKnown      bool   `json:"-"`
+	// QCValidatorSetHeight names the parent state used to verify a hardened
+	// head certificate. It is unknown when this node imported a snapshot head.
+	QCValidatorSetHeight *uint64 `json:"qc_validator_set_height,omitempty"`
 }
 
-// HeadConsensus inspects the head block's certificate against the validator
-// set in committed state. It never fails the node: an unreadable head or
-// registry is reported in Reason with QCValid false.
+// HeadConsensus inspects the stored head certificate. Hardened blocks use the
+// quorum checked at application time, before the head could change membership.
 func (e *Executor) HeadConsensus() HeadConsensus {
-	head, err := e.LatestBlock()
-	if err != nil || head == nil {
-		return HeadConsensus{Reason: "no head block"}
+	// Capture the small chain metadata and committed registry together. Decode
+	// the block and hash its certificate after releasing the execution lock.
+	e.mu.Lock()
+	tip, tipErr := e.readChainHead()
+	active, registryErr := e.committedActiveValidatorsLocked()
+	committed := e.state.CommittedView()
+	schedule := e.schedule()
+	hardened := schedule.Active(forks.ValidatorsHardeningV1, tip.Height)
+	var verifiedQC []byte
+	var verifiedErr error
+	if hardened {
+		verifiedQC, verifiedErr = e.chainDB.Get([]byte(keyVerifiedHeadQC), nil)
 	}
+	e.mu.Unlock()
+
 	hc := HeadConsensus{
-		Height:               head.Header.Height,
-		MultiValidatorActive: e.schedule().Active(forks.MultiValidator, head.Header.Height),
-		QCPresent:            len(head.Header.QCRoot) > 0 && len(head.Votes) > 0,
-		QCVotes:              len(head.Votes),
-		ValidatorSetHeight:   head.Header.Height,
+		Height:               tip.Height,
+		MultiValidatorActive: schedule.Active(forks.MultiValidator, tip.Height),
+		ValidatorSetSize:     len(active),
+		ValidatorSetHeight:   tip.Height,
+		RegistryKnown:        registryErr == nil,
 	}
-	active, err := e.CommittedActiveValidators()
-	if err != nil {
-		hc.Reason = "validator set unreadable: " + err.Error()
+	if hardened {
+		hc.ValidatorSetHeight = committed.Height
+	}
+	if tipErr != nil {
+		hc.Reason = "head metadata unreadable: " + tipErr.Error()
 		return hc
 	}
-	hc.ValidatorSetSize = len(active)
+	if tip.Hash == "" {
+		hc.Reason = "no head block"
+		return hc
+	}
+	head, err := e.GetBlock(tip.Hash)
+	if err != nil || head == nil || head.Header.Height != tip.Height {
+		hc.Reason = "head block unreadable"
+		return hc
+	}
+	hc.QCPresent = len(head.Header.QCRoot) > 0 && len(head.Votes) > 0
+	hc.QCVotes = len(head.Votes)
+	if registryErr != nil {
+		hc.Reason = "validator set unreadable: " + registryErr.Error()
+		return hc
+	}
+	if hardened {
+		return hardenedHeadConsensus(head, hc, committed, verifiedQC, verifiedErr)
+	}
 	n := len(active)
 	if n == 0 {
 		n = 1
@@ -2326,13 +2401,11 @@ func (e *Executor) HeadConsensus() HeadConsensus {
 		hc.Reason = "qc_root does not match the votes"
 		return hc
 	}
-	byAddr, err := e.validatorKeysAtHeight(active, head.Header.Height)
-	if err != nil {
-		hc.Reason = err.Error()
-		return hc
+	byAddr := make(map[qcrypto.Address][]byte, len(active))
+	for _, rec := range active {
+		byAddr[rec.Address] = rec.PublicKey
 	}
-	if _, ok := byAddr[head.Header.ValidatorAddr]; !ok && len(active) < 2 &&
-		!e.schedule().Active(forks.ValidatorsHardeningV1, head.Header.Height) {
+	if _, ok := byAddr[head.Header.ValidatorAddr]; !ok && len(active) < 2 {
 		// Same bootstrap rule as verifyProducerAndQC: below two members the
 		// producer may be the unregistered genesis validator.
 		byAddr[head.Header.ValidatorAddr] = head.ValidatorPubKey
@@ -2366,6 +2439,48 @@ func (e *Executor) HeadConsensus() HeadConsensus {
 		hc.Reason = fmt.Sprintf("qc has %d votes, need %d", len(head.Votes), hc.QuorumRequired)
 		return hc
 	}
+	hc.QCValid = true
+	return hc
+}
+
+func hardenedHeadConsensus(head *types.Block, hc HeadConsensus, committed state.CommittedView, data []byte, err error) HeadConsensus {
+	if !committed.HeightKnown || committed.Height != hc.Height || committed.Root != head.Header.StateRoot {
+		hc.Reason = "head state has not committed"
+		return hc
+	}
+	if !hc.QCPresent {
+		hc.Reason = "no certificate on head"
+		return hc
+	}
+	if hash, err := head.ComputeVotedHash(); err != nil || hash != head.Hash {
+		hc.Reason = "head header does not match the voted block hash"
+		return hc
+	}
+	if root := types.ComputeQCRoot(head.Votes); !bytes.Equal(root[:], head.Header.QCRoot) {
+		hc.Reason = "qc_root does not match the votes"
+		return hc
+	}
+	if errors.Is(err, leveldb.ErrNotFound) {
+		hc.Reason = "head certificate was not verified against parent state"
+		return hc
+	}
+	if err != nil {
+		hc.Reason = "verified head certificate unreadable: " + err.Error()
+		return hc
+	}
+	var verified verifiedHeadQC
+	if err := json.Unmarshal(data, &verified); err != nil {
+		hc.Reason = "verified head certificate unreadable: " + err.Error()
+		return hc
+	}
+	if verified.BlockHash != head.Hash || !bytes.Equal(verified.Root, head.Header.QCRoot) ||
+		verified.QuorumRequired < 1 || verified.QuorumRequired > len(head.Votes) {
+		hc.Reason = "stored head certificate does not match the verified certificate"
+		return hc
+	}
+	parentHeight := hc.Height - 1
+	hc.QCValidatorSetHeight = &parentHeight
+	hc.QuorumRequired = verified.QuorumRequired
 	hc.QCValid = true
 	return hc
 }
@@ -2408,35 +2523,40 @@ func (e *Executor) GetBlockByHeight(height uint64) (*types.Block, error) {
 	return e.GetBlock(string(hashHex))
 }
 
-func (e *Executor) LatestHeight() (uint64, error) {
+type chainHead struct {
+	Height uint64 `json:"height"`
+	Hash   string `json:"hash"`
+}
+
+func (e *Executor) readChainHead() (chainHead, error) {
+	var head chainHead
 	data, err := e.chainDB.Get([]byte(keyLatest), nil)
-	if err == leveldb.ErrNotFound {
-		return 0, nil
+	if errors.Is(err, leveldb.ErrNotFound) {
+		return head, nil
 	}
 	if err != nil {
-		return 0, err
+		return head, err
 	}
-	var info struct {
-		Height uint64 `json:"height"`
+	if err := json.Unmarshal(data, &head); err != nil {
+		return chainHead{}, err
 	}
-	return info.Height, json.Unmarshal(data, &info)
+	if head.Hash == "" {
+		return chainHead{}, errors.New("stored chain head has no block hash")
+	}
+	return head, nil
+}
+
+func (e *Executor) LatestHeight() (uint64, error) {
+	head, err := e.readChainHead()
+	return head.Height, err
 }
 
 func (e *Executor) LatestBlock() (*types.Block, error) {
-	data, err := e.chainDB.Get([]byte(keyLatest), nil)
-	if err == leveldb.ErrNotFound {
-		return nil, nil
-	}
-	if err != nil {
+	head, err := e.readChainHead()
+	if err != nil || head.Hash == "" {
 		return nil, err
 	}
-	var info struct {
-		Hash string `json:"hash"`
-	}
-	if err := json.Unmarshal(data, &info); err != nil {
-		return nil, err
-	}
-	return e.GetBlock(info.Hash)
+	return e.GetBlock(head.Hash)
 }
 
 // StoreBlockReceipts exposes batch receipt storage for external callers.
