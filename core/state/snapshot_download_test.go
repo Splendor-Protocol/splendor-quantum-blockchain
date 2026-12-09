@@ -68,6 +68,43 @@ func TestSnapshotDownloadRoundTripAndResume(t *testing.T) {
 	}
 }
 
+func TestSnapshotDownloadRejectsProgressThatDisagreesWithTheHead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*SnapshotDownloadProgress)
+	}{
+		{"height", func(p *SnapshotDownloadProgress) { p.Height++ }},
+		{"chain ID", func(p *SnapshotDownloadProgress) { p.ChainID = "other-chain" }},
+		{"state root", func(p *SnapshotDownloadProgress) { p.StateRoot = [32]byte{5} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			d, err := OpenSnapshotDownload(dir, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaves := testDownloadLeaves()
+			head := &types.Block{
+				Header: types.BlockHeader{Height: 7, ChainID: "snapshot-test", StateRoot: SnapshotRoot(leaves)},
+				Hash:   [32]byte{0x11},
+			}
+			if err := d.AcceptHead(head, 7); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.AppendPage(leaves, nil, true, ""); err != nil {
+				t.Fatal(err)
+			}
+			tc.edit(&d.progress)
+			if err := d.persistProgress(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := OpenSnapshotDownload(dir, 0); !errors.Is(err, ErrSnapshotDownloadCorrupt) {
+				t.Fatalf("reopen with edited %s = %v, want corrupt staging", tc.name, err)
+			}
+		})
+	}
+}
+
 func TestSnapshotDownloadRefusesDifferentHead(t *testing.T) {
 	dir := t.TempDir()
 	leaves := testDownloadLeaves()
@@ -162,6 +199,49 @@ func TestImportSnapshotJSONLRoundTrip(t *testing.T) {
 	}
 	if got, _ := dst.StateRoot(); got != root {
 		t.Fatalf("imported root %x != %x", got[:8], root[:8])
+	}
+}
+
+func TestImportSnapshotJSONLResumeRequiresMatchingPersistedLeaves(t *testing.T) {
+	leaves := testDownloadLeaves()
+	root := SnapshotRoot(leaves)
+	d, err := OpenSnapshotDownload(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := &types.Block{Header: types.BlockHeader{Height: 7, StateRoot: root}, Hash: [32]byte{0x22}}
+	if err := d.AcceptHead(head, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AppendPage(leaves, nil, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []types.StateLeaf{
+		{Key: []byte("unexpected-key"), Value: []byte("on disk")},
+		{Key: leaves[0].Key, Value: []byte("wrong value")},
+	} {
+		t.Run(string(tc.Key), func(t *testing.T) {
+			path := t.TempDir()
+			db, err := NewStateDB(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = db.Close() })
+			// A failed batch publish can leave disk contents that the active
+			// StateDB's committed tree has not seen yet.
+			if err := db.db.Put(tc.Key, tc.Value, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.ImportSnapshotJSONLResume(d.leavesPath(), 7, root); !errors.Is(err, ErrStateNotFresh) {
+				t.Fatalf("resume with inconsistent disk state = %v, want ErrStateNotFresh", err)
+			}
+			if _, err := db.db.Get([]byte(keyStateHeight), nil); !errors.Is(err, leveldb.ErrNotFound) {
+				t.Fatalf("height marker after refused resume: %v", err)
+			}
+			if current, err := db.db.Get(tc.Key, nil); err != nil || !bytes.Equal(current, tc.Value) {
+				t.Fatalf("persisted leaf changed during refused resume: %q, %v", current, err)
+			}
+		})
 	}
 }
 

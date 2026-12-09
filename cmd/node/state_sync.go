@@ -269,7 +269,15 @@ func runStateSync(ctx context.Context, d stateSyncDeps) error {
 	}
 
 	for {
-		err := d.syncer.StateSync(ctx, d.executor.ImportStateSnapshot)
+		height, missing, err := d.executor.MissingAppliedSnapshotHead()
+		if err != nil {
+			return err
+		}
+		if missing {
+			err = d.syncer.RecoverSnapshotHead(ctx, height, d.executor.RestoreAppliedSnapshotHead)
+		} else {
+			err = d.syncer.StateSync(ctx, d.executor.ImportStateSnapshot)
+		}
 		if err == nil {
 			return nil
 		}

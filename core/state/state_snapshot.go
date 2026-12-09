@@ -322,12 +322,22 @@ func (s *StateDB) freshLocked() bool {
 // wantRoot — the state_root of an already-authenticated block. On any refusal
 // nothing is written.
 func (s *StateDB) ImportSnapshot(leaves []types.StateLeaf, height uint64, wantRoot [32]byte) error {
+	return s.importSnapshot(leaves, height, wantRoot, false)
+}
+
+// ImportSnapshotResume also accepts matching leaves from an interrupted
+// bounded-batch import. Callers must bind the retry to the original head.
+func (s *StateDB) ImportSnapshotResume(leaves []types.StateLeaf, height uint64, wantRoot [32]byte) error {
+	return s.importSnapshot(leaves, height, wantRoot, true)
+}
+
+func (s *StateDB) importSnapshot(leaves []types.StateLeaf, height uint64, wantRoot [32]byte, resume bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sandbox {
 		return ErrSandboxCommit
 	}
-	if !s.freshLocked() {
+	if !s.importAllowedLocked(resume) {
 		return ErrStateNotFresh
 	}
 
@@ -354,6 +364,9 @@ func (s *StateDB) ImportSnapshot(leaves []types.StateLeaf, height uint64, wantRo
 	}
 	if got := tree.root; got != wantRoot {
 		return fmt.Errorf("%w: leaves hash to %x, header says %x", ErrSnapshotRootMismatch, got[:8], wantRoot[:8])
+	}
+	if err := s.verifySnapshotDiskLeaves(index, resume); err != nil {
+		return err
 	}
 	hb, err := json.Marshal(height)
 	if err != nil {

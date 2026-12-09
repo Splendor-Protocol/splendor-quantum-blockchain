@@ -33,7 +33,7 @@ var (
 	// ErrSnapshotDownloadTooLarge means the staged object would exceed the
 	// whole-object disk budget.
 	ErrSnapshotDownloadTooLarge = errors.New("state: snapshot download exceeds the disk budget")
-	// ErrSnapshotDownloadCorrupt means progress and the leaf file disagree.
+	// ErrSnapshotDownloadCorrupt means the progress, head, or leaf file disagree.
 	ErrSnapshotDownloadCorrupt = errors.New("state: snapshot download staging is corrupt")
 	// ErrSnapshotDownloadIncomplete means Assemble/import was asked for a
 	// transfer that has not reached its final page.
@@ -169,7 +169,7 @@ func (d *SnapshotDownload) load() error {
 	}
 	headRaw, err := os.ReadFile(d.headPath())
 	if os.IsNotExist(err) {
-		if d.progress.Height != 0 || d.progress.LeafCount > 0 {
+		if d.progress.BlockHash != ([32]byte{}) || d.progress.LeafCount > 0 || d.progress.Done {
 			return fmt.Errorf("%w: progress present but head file missing", ErrSnapshotDownloadCorrupt)
 		}
 		return nil
@@ -184,6 +184,10 @@ func (d *SnapshotDownload) load() error {
 	if head.Hash != d.progress.BlockHash {
 		return fmt.Errorf("%w: head hash %x != progress %x",
 			ErrSnapshotDownloadCorrupt, head.Hash[:8], d.progress.BlockHash[:8])
+	}
+	if head.Header.Height != d.progress.Height || head.Header.ChainID != d.progress.ChainID ||
+		head.Header.StateRoot != d.progress.StateRoot {
+		return fmt.Errorf("%w: download progress does not match the staged head", ErrSnapshotDownloadCorrupt)
 	}
 	d.head = &head
 	return nil
@@ -224,6 +228,9 @@ func (d *SnapshotDownload) repairLeavesFile() error {
 func (d *SnapshotDownload) AcceptHead(head *types.Block, height uint64) error {
 	if head == nil {
 		return errors.New("state: snapshot download head is nil")
+	}
+	if head.Header.Height != height {
+		return fmt.Errorf("%w: download height %d, head height %d", ErrSnapshotDownloadMismatch, height, head.Header.Height)
 	}
 	if d.head != nil {
 		if d.progress.BlockHash != head.Hash || d.progress.Height != height {
@@ -371,9 +378,9 @@ func (d *SnapshotDownload) VerifyRoot() error {
 	if err != nil {
 		return err
 	}
-	if got != d.progress.StateRoot {
+	if root := d.head.Header.StateRoot; got != root {
 		return fmt.Errorf("%w: staged leaves hash to %x, head commits to %x",
-			ErrSnapshotRootMismatch, got[:8], d.progress.StateRoot[:8])
+			ErrSnapshotRootMismatch, got[:8], root[:8])
 	}
 	return nil
 }
@@ -561,6 +568,9 @@ func (s *StateDB) importSnapshotJSONL(path string, height uint64, wantRoot [32]b
 	if got := tree.root; got != wantRoot {
 		return fmt.Errorf("%w: leaves hash to %x, header says %x", ErrSnapshotRootMismatch, got[:8], wantRoot[:8])
 	}
+	if err := s.verifySnapshotDiskLeaves(index, resume); err != nil {
+		return err
+	}
 
 	// Pass 2 — publish in bounded batches. A batch is flushed at
 	// snapshotImportBatchLeaves leaves OR snapshotImportBatchBytes of
@@ -590,9 +600,12 @@ func (s *StateDB) importSnapshotJSONL(path string, height uint64, wantRoot [32]b
 		// The file is a local staging artifact, but re-check each value against
 		// the pass-1 index so a mutation between passes cannot publish data the
 		// root never committed to.
-		if qcrypto.Hash32(l.Value) != index[string(l.Key)] {
+		key := string(l.Key)
+		hash, exists := index[key]
+		if !exists || qcrypto.Hash32(l.Value) != hash {
 			return fmt.Errorf("state: snapshot changed during import at key %q", l.Key)
 		}
+		delete(index, key)
 		batch.Put(l.Key, l.Value)
 		n++
 		batchBytes += len(l.Key) + len(l.Value)
@@ -602,6 +615,9 @@ func (s *StateDB) importSnapshotJSONL(path string, height uint64, wantRoot [32]b
 		return nil
 	}); err != nil {
 		return err
+	}
+	if len(index) != 0 {
+		return fmt.Errorf("state: snapshot changed during import: %d verified leaves are missing", len(index))
 	}
 	hb, err := json.Marshal(height)
 	if err != nil {
@@ -619,6 +635,25 @@ func (s *StateDB) importSnapshotJSONL(path string, height uint64, wantRoot [32]b
 	s.appliedHeight = height
 	s.heightKnown = true
 	return nil
+}
+
+// A resumable write can have flushed batches before the in-memory committed
+// tree was updated. Check the actual values on disk before publishing a
+// height marker so the root remains the same when the database reopens.
+func (s *StateDB) verifySnapshotDiskLeaves(index map[string][32]byte, resume bool) error {
+	iter := s.db.NewIterator(nil, nil)
+	defer iter.Release()
+	for iter.Next() {
+		key := iter.Key()
+		if bytes.HasPrefix(key, []byte(prefixMeta)) {
+			continue
+		}
+		want, found := index[string(key)]
+		if !resume || !found || want != qcrypto.Hash32(iter.Value()) {
+			return fmt.Errorf("%w: persisted key %q does not belong to this snapshot import", ErrStateNotFresh, key)
+		}
+	}
+	return iter.Error()
 }
 
 // importAllowedLocked reports whether an import may replace the committed

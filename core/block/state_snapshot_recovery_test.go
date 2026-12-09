@@ -678,11 +678,31 @@ func TestReconcileKeepsEvidenceWhenStateMatchesAndBlockMissing(t *testing.T) {
 	if err := exB.writeSnapshotMarker(marker); err != nil {
 		t.Fatal(err)
 	}
-	if err := exB.ReconcileSnapshotImport(); err == nil {
-		t.Fatal("expected error when the head cannot be restored")
+	if err := exB.ReconcileSnapshotImport(); !errors.Is(err, ErrSnapshotImportIncomplete) {
+		t.Fatalf("reconcile without a staged head = %v, want retryable incomplete import", err)
 	}
 	if m, _ := exB.readSnapshotMarker(); m == nil {
 		t.Fatal("marker was dropped even though the block is still missing")
+	}
+	if height, needed, err := exB.MissingAppliedSnapshotHead(); err != nil || !needed || height != snap.Height {
+		t.Fatalf("recovery target = %d, %t, %v; want height %d", height, needed, err, snap.Height)
+	}
+	old, err := exA.GetBlockByHeight(snap.Height - 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exB.RestoreAppliedSnapshotHead(old); err == nil {
+		t.Fatal("restored a different block from the checkpoint in the marker")
+	}
+	if err := exB.RestoreAppliedSnapshotHead(snap.Block); err != nil {
+		t.Fatalf("restore authenticated checkpoint: %v", err)
+	}
+	if got, err := exB.LatestBlock(); err != nil || got == nil || got.Hash != snap.Block.Hash || exB.HasIncompleteSnapshotImport() {
+		t.Fatalf("recovered block = (%v, %v), marker = %t", got, err, exB.HasIncompleteSnapshotImport())
+	}
+	if committed := sdbB.CommittedView(); !committed.HeightKnown || committed.Height != snap.Height ||
+		committed.Root != snap.Block.Header.StateRoot {
+		t.Fatalf("restoring the head changed committed state: %+v", committed)
 	}
 }
 
@@ -777,6 +797,13 @@ func TestReconcileLegacyNoStagingIsIncomplete(t *testing.T) {
 // the import from the retained, verified download — not refuse it as a mismatch
 // or discard the evidence.
 func TestReconcileResumesInterruptedBoundedBatchPublish(t *testing.T) {
+	t.Run("retained download", func(t *testing.T) { testResumeInterruptedSnapshot(t, "") })
+	t.Run("renewed inline snapshot", func(t *testing.T) { testResumeInterruptedSnapshot(t, "inline") })
+	t.Run("renewed chunked snapshot", func(t *testing.T) { testResumeInterruptedSnapshot(t, "chunked") })
+}
+
+func testResumeInterruptedSnapshot(t *testing.T, retry string) {
+	t.Helper()
 	exA, _, _, _, _, _ := threeBlockChain(t)
 	snap, err := exA.ExportStateSnapshot()
 	if err != nil {
@@ -805,16 +832,21 @@ func TestReconcileResumesInterruptedBoundedBatchPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A complete, verified download the recovery path can resume from.
-	dl, err := state.OpenSnapshotDownload(exB.snapshotDownloadPath(), 1<<20)
-	if err != nil {
-		t.Fatal(err)
+	stageDownload := func(ex *Executor) {
+		t.Helper()
+		dl, err := state.OpenSnapshotDownload(ex.snapshotDownloadPath(), 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dl.AcceptHead(snap.Block, snap.Height); err != nil {
+			t.Fatal(err)
+		}
+		if err := dl.AppendPage(snap.Leaves, nil, true, ""); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := dl.AcceptHead(snap.Block, snap.Height); err != nil {
-		t.Fatal(err)
-	}
-	if err := dl.AppendPage(snap.Leaves, nil, true, ""); err != nil {
-		t.Fatal(err)
+	if retry == "" {
+		stageDownload(exB)
 	}
 
 	// Simulate the interrupted publish: close everything, write the leaf values
@@ -831,7 +863,7 @@ func TestReconcileResumesInterruptedBoundedBatchPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	partial := new(leveldb.Batch)
-	for _, l := range snap.Leaves {
+	for _, l := range snap.Leaves[:1] {
 		partial.Put(l.Key, l.Value)
 	}
 	if err := rawDB.Write(partial, nil); err != nil {
@@ -844,19 +876,32 @@ func TestReconcileResumesInterruptedBoundedBatchPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sdbB2.Close()
+	t.Cleanup(func() { _ = sdbB2.Close() })
 	exB2, err := NewExecutor(sdbB2, chainPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer exB2.Close()
+	t.Cleanup(func() { _ = exB2.Close() })
 
 	if !sdbB2.CanResumeSnapshotImport() {
 		t.Fatal("partial publish must be resumable")
 	}
 
-	if err := exB2.ReconcileSnapshotImport(); err != nil {
-		t.Fatalf("reconcile: %v", err)
+	if retry != "" {
+		if err := exB2.ReconcileSnapshotImport(); !errors.Is(err, ErrSnapshotImportIncomplete) {
+			t.Fatalf("reconcile without staging = %v, want retryable incomplete import", err)
+		}
+		if retry == "inline" {
+			err = exB2.ImportStateSnapshot(snap)
+		} else {
+			stageDownload(exB2)
+			err = exB2.ImportSnapshotDownload(exB2.snapshotDownloadPath())
+		}
+	} else {
+		err = exB2.ReconcileSnapshotImport()
+	}
+	if err != nil {
+		t.Fatalf("complete the interrupted import: %v", err)
 	}
 
 	if h, ok := sdbB2.AppliedHeight(); !ok || h != snap.Height {

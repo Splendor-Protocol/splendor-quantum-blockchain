@@ -415,6 +415,35 @@ func (s *Syncer) StateSync(ctx context.Context, importer func(*types.StateSnapsh
 	return fmt.Errorf("state sync: no peer served a usable snapshot: %s", strings.Join(refusals, "; "))
 }
 
+// RecoverSnapshotHead requests a historical checkpoint by height after the
+// local state has committed. Each candidate is authenticated like a fresh
+// snapshot. The restorer checks its exact proof and can try another peer if a
+// peer holds a different certificate for the same block hash.
+func (s *Syncer) RecoverSnapshotHead(ctx context.Context, height uint64, restore func(*types.Block) error) error {
+	trusted := s.TrustedPubKey()
+	if len(trusted) == 0 {
+		return errors.New("state sync: no trusted genesis validator key for snapshot recovery")
+	}
+	var refusals []error
+	for _, peer := range s.pool.Addrs() {
+		b, err := s.fetcher.FetchBlockContext(ctx, peer, height)
+		if err == nil {
+			err = authenticateSnapshotHead(peer, trusted, b, height)
+		}
+		if err == nil {
+			err = restore(b)
+		}
+		if err == nil {
+			return nil
+		}
+		refusals = append(refusals, fmt.Errorf("%s: %w", peer, err))
+	}
+	if len(refusals) == 0 {
+		return fmt.Errorf("state sync: no peers for recovery of snapshot head %d", height)
+	}
+	return fmt.Errorf("state sync: no peer restored snapshot head %d: %w", height, errors.Join(refusals...))
+}
+
 func (s *Syncer) fetchSnapshotFromPeer(ctx context.Context, peer string, store *state.SnapshotDownload) (*types.StateSnapshot, error) {
 	if store != nil && store.HasHead() {
 		err := s.fetcher.fetchChunkedInto(peer, 0, store)
