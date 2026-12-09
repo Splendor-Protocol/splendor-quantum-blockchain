@@ -205,15 +205,18 @@ func (j *VoteJournal) Record(height uint64, round uint32, blockHash [32]byte) er
 func (j *VoteJournal) RecordWithPOL(height uint64, round uint32, blockHash [32]byte, polRound uint32) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if polRound > round {
+		return fmt.Errorf("%w: prevote quorum round %d is after the precommit round %d", ErrDoubleSign, polRound, round)
+	}
 	want := hex.EncodeToString(blockHash[:])
 	if l := j.last; l != nil {
 		switch {
 		case height < l.Height:
 			return fmt.Errorf("%w: already voted at height %d, asked to vote at %d", ErrDoubleSign, l.Height, height)
+		case height == l.Height && round < l.Round:
+			return fmt.Errorf("%w: already precommitted at height %d round %d, asked to vote at round %d", ErrDoubleSign, l.Height, l.Round, round)
 		case height == l.Height && l.BlockHash != want && polRound <= l.Round:
 			return fmt.Errorf("%w: conflicting precommit without a later POL", ErrDoubleSign)
-		case height == l.Height && l.BlockHash == want && round < l.Round:
-			return fmt.Errorf("%w: already precommitted at height %d round %d, asked to vote at round %d", ErrDoubleSign, l.Height, l.Round, round)
 		case height == l.Height && l.BlockHash == want && round == l.Round:
 			return nil
 		}
@@ -403,7 +406,7 @@ func (j *VoteJournal) Clear() (backupPath string, err error) {
 	return j.clearLocked(0, false)
 }
 
-// ClearIfHeight clears only when the journal's last vote is at height h.
+// ClearIfHeight clears only when the newest journal record is at height h.
 // If the journal is empty, it is a no-op. If it holds a different height,
 // it returns an error and leaves the file untouched — so an operator who
 // mistypes the stalled height cannot wipe a live lock by accident.
@@ -414,6 +417,21 @@ func (j *VoteJournal) ClearIfHeight(h uint64) (backupPath string, err error) {
 }
 
 func (j *VoteJournal) clearLocked(h uint64, requireHeight bool) (string, error) {
+	if requireHeight {
+		var newest uint64
+		if j.last != nil {
+			newest = j.last.Height
+		}
+		if j.lastPrevote != nil {
+			newest = max(newest, j.lastPrevote.Height)
+		}
+		if j.cert != nil {
+			newest = max(newest, j.cert.Height)
+		}
+		if (j.last != nil || j.lastPrevote != nil || j.cert != nil) && newest != h {
+			return "", fmt.Errorf("vote journal clear: journal is at height %d, not %d — refusing to clear", newest, h)
+		}
+	}
 	if j.last == nil {
 		// Still remove a stray empty/corrupt-looking file if present, plus the
 		// sidecars (prevote, POL) so a clear leaves no lock state behind.
@@ -423,9 +441,6 @@ func (j *VoteJournal) clearLocked(h uint64, requireHeight bool) (string, error) 
 		j.clearPrevoteLocked()
 		j.clearPOLLocked()
 		return "", nil
-	}
-	if requireHeight && j.last.Height != h {
-		return "", fmt.Errorf("vote journal clear: journal is at height %d, not %d — refusing to clear", j.last.Height, h)
 	}
 	backup := fmt.Sprintf("%s.bak-%d", j.path, time.Now().Unix())
 	if err := os.Rename(j.path, backup); err != nil {

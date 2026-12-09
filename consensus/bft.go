@@ -749,6 +749,12 @@ func (e *BFTEngine) isMember() bool {
 // the apply returned.
 func (e *BFTEngine) Run(ctx context.Context) error {
 	log.Info().Str("addr", e.localAddr.String()).Msg("BFT: multi-validator engine starting")
+	e.stateMu.Lock()
+	if ctx.Err() == nil && e.roundsV1(e.currentHeight) && e.currentRound > 0 &&
+		e.rcByRound[e.currentRound][e.localAddr] == nil {
+		e.broadcastLocalRoundChangeLocked()
+	}
+	e.stateMu.Unlock()
 	rt := newRoundTimer()
 	defer rt.disarm()
 	e.syncRoundTimer(rt, false)
@@ -823,9 +829,8 @@ func (rt *roundTimer) disarm() {
 // for at its current view:
 //
 //   - a proposal held open, waiting for a quorum: roundTimeout;
-//   - no proposal, and the view's leader is another member of a set larger
-//     than one: roundTimeout + proposalWait, so a leader that never proposes
-//     is rotated away;
+//   - no proposal, with a remote leader or a local leader waiting for a
+//     round-change quorum: roundTimeout + proposalWait;
 //   - anything else — a sole validator, a height just committed, a view this
 //     node leads itself: no timer at all.
 //
@@ -843,6 +848,7 @@ func (e *BFTEngine) syncRoundTimer(rt *roundTimer, renew bool) {
 	e.stateMu.Lock()
 	h, r := e.currentHeight, e.currentRound
 	open := e.voteSet != nil && e.proposal != nil
+	waitingForRoundChange := r > 0 && e.roundsV1(h) && e.rcQCRound != int32(r)
 	e.stateMu.Unlock()
 
 	var wait time.Duration
@@ -850,6 +856,8 @@ func (e *BFTEngine) syncRoundTimer(rt *roundTimer, renew bool) {
 	case open:
 		wait = e.roundTimeout
 	case e.awaitingRemoteLeader(h, r):
+		wait = e.roundTimeout + e.proposalWait
+	case waitingForRoundChange && e.activeCount() > 1:
 		wait = e.roundTimeout + e.proposalWait
 	default:
 		rt.disarm()
@@ -1558,6 +1566,11 @@ func (e *BFTEngine) SetHeight(h uint64) {
 				Hex("committed_to", jhash[:8]).
 				Bool("proposal_body", e.lockedProposal != nil).
 				Msg("crash recovery: restored vote commitment from journal")
+		}
+		if e.roundsV1(h) {
+			if ph, pr, _, ok := e.journal.LastPrevote(); ok && ph == h && pr >= e.currentRound {
+				e.currentRound = pr + 1
+			}
 		}
 	}
 	e.restorePOLOnceLocked(h)

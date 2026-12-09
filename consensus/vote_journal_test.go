@@ -306,3 +306,48 @@ func TestVoteJournalClearAndClearIfHeight(t *testing.T) {
 		t.Fatalf("Clear on empty journal: %v", err)
 	}
 }
+
+func TestVoteJournalScopedClearPreservesNewerPrevote(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vote-journal.json")
+	j, err := OpenVoteJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.RecordWithPOL(11, 2, [32]byte{1}, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.RecordPrevote(12, 0, [32]byte{2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.ClearIfHeight(11); err == nil {
+		t.Fatal("height-scoped operation accepted the height of an older precommit")
+	}
+	j, err = OpenVoteJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h, _, hash, ok := j.LastPrevote(); h != 12 || hash != ([32]byte{2}) || !ok {
+		t.Fatal("newer prevote did not survive a refused operation")
+	}
+	if h, _, _, ok := j.Last(); !ok || h != 11 {
+		t.Fatal("refused operation removed the old precommit")
+	}
+}
+
+func TestVoteJournalRequiresAPrevoteQuorumFromTheCurrentOrEarlierRound(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "vote-journal.json")
+	j, err := OpenVoteJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := [32]byte{1}
+	if err := j.RecordWithPOL(11, 2, hash, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.RecordWithPOL(11, 2, hash, 3); !errors.Is(err, ErrDoubleSign) {
+		t.Fatalf("precommit paired with a later quorum = %v, want ErrDoubleSign", err)
+	}
+	if _, r, h, ok := j.Last(); !ok || r != 2 || h != hash {
+		t.Fatal("invalid precommit changed the journal")
+	}
+}

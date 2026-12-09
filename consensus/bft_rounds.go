@@ -510,15 +510,7 @@ func (e *BFTEngine) viewChangeTwoPhaseLocked() bool {
 	e.precommits = nil
 	e.proposal = nil
 	h, r := e.currentHeight, e.currentRound
-	rc, err := e.signRoundChange(h, r)
-	if err != nil {
-		log.Error().Err(err).Msg("BFT: failed to sign round-change")
-	} else {
-		e.addRoundChangeLocked(rc)
-		if e.broadcastRC != nil {
-			e.broadcastRC(rc)
-		}
-	}
+	e.broadcastLocalRoundChangeLocked()
 	log.Warn().Uint64("height", h).Uint32("round", r).
 		Msg("BFT: round timeout, two-phase view change")
 	cb := e.onViewChange
@@ -526,6 +518,21 @@ func (e *BFTEngine) viewChangeTwoPhaseLocked() bool {
 		go cb(h, r)
 	}
 	return true
+}
+
+func (e *BFTEngine) broadcastLocalRoundChangeLocked() {
+	if !e.isMember() {
+		return
+	}
+	rc, err := e.signRoundChange(e.currentHeight, e.currentRound)
+	if err != nil {
+		log.Error().Err(err).Msg("BFT: failed to sign round-change")
+		return
+	}
+	e.addRoundChangeLocked(rc)
+	if e.broadcastRC != nil {
+		e.broadcastRC(rc)
+	}
 }
 
 func (e *BFTEngine) signRoundChange(height uint64, round uint32) (*RoundChange, error) {
