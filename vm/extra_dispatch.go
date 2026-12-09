@@ -57,8 +57,14 @@ func dispatchValidators(stateDB *state.StateDB, ctx ModuleContext, action string
 		}
 		return reg.Register(ctx.Caller, pk, ctx.Height)
 	case "unregister":
+		if ctx.Forks.Active(forks.ValidatorsHardeningV1, ctx.Height) {
+			return reg.UnregisterV2(ctx.Caller, ctx.Height)
+		}
 		return reg.Unregister(ctx.Caller, ctx.Height)
 	case "finalize_exit":
+		if activationHeight, scheduled := ctx.Forks.At(forks.ValidatorsHardeningV1); scheduled && ctx.Height >= activationHeight {
+			return reg.FinalizeExitV2(ctx.Caller, ctx.Height, activationHeight)
+		}
 		return reg.FinalizeExit(ctx.Caller, ctx.Height)
 	case "approve", "revoke":
 		if err := requireFork(ctx, forks.ValidatorsAdmissionV1); err != nil {
@@ -82,6 +88,9 @@ func dispatchValidators(stateDB *state.StateDB, ctx ModuleContext, action string
 			if err != nil {
 				return fmt.Errorf("validators %s: address: %w", action, err)
 			}
+		}
+		if ctx.Forks.Active(forks.ValidatorsHardeningV1, ctx.Height) && (addr.IsZero() || addr == ctx.Caller) {
+			return fmt.Errorf("validators %s: target must be a nonzero address other than the caller", action)
 		}
 		if action == "approve" {
 			return reg.Approve(ctx.Caller, addr)

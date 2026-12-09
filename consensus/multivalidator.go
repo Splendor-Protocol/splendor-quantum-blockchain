@@ -56,8 +56,13 @@ func (m *MultiValidator) Subscribe(ch chan<- *types.Block) {
 }
 
 func (m *MultiValidator) RefreshSet() {
-	active, err := m.executor.CommittedActiveValidators()
+	active, genesisOnly, err := m.executor.NextVotingValidators()
 	if err != nil {
+		if genesisOnly {
+			m.engine.UpdateValidatorSet(nil)
+			log.Error().Err(err).Msg("BFT: cannot resolve the genesis voter")
+			return
+		}
 		// Fail closed: keep the set the engine already holds. An unreadable
 		// registry used to be indistinguishable from an empty one, and an
 		// empty one elects the genesis validator — or, with no genesis key
@@ -74,12 +79,12 @@ func (m *MultiValidator) RefreshSet() {
 	// one bond replace the leader set with themselves — a stranger who cannot
 	// push a proposal to this node, so the chain simply stopped. A lone
 	// registrant that IS the genesis validator changes nothing.
-	fallback := m.cfg.GenesisValidator
-	if len(fallback.PublicKey) == 0 {
-		fallback = ValidatorInfo{Address: m.cfg.Address, PublicKey: m.cfg.PublicKey}
-	}
-	fallback.IsActive = true
-	if len(active) < 2 {
+	if !genesisOnly && len(active) < 2 {
+		fallback := m.cfg.GenesisValidator
+		if len(fallback.PublicKey) == 0 {
+			fallback = ValidatorInfo{Address: m.cfg.Address, PublicKey: m.cfg.PublicKey}
+		}
+		fallback.IsActive = true
 		if len(active) == 1 && active[0].Address != fallback.Address {
 			if m.warnedLoneRegistrant.CompareAndSwap(false, true) {
 				log.Warn().Str("registrant", active[0].Address.String()).Str("producer", fallback.Address.String()).

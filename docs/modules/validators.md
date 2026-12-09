@@ -65,6 +65,24 @@ Two consequences worth knowing before scheduling it:
   the `list` read shows nothing but the tier's own key before setting the
   activation height, and register that key first.
 
+## Validator hardening (`validators_hardening_v1`)
+
+This fork can be added at a future height on a running chain. Its schedule
+requires `validators_admission_v1`, `modules_v2`, and `multi_validator`
+at the same or an earlier height.
+
+- Approval and revocation reject the zero address and the caller's own address.
+  A standing approval permits registration. Once registered, a validator's
+  voting eligibility comes from the committed registry and revoking its
+  approval leaves that registration in place.
+- Below two active registry members, the trusted genesis key is the sole
+  eligible producer and voter. A snapshot-joined node uses the configured
+  trusted genesis validator key if it lacks block 0. At two or more active
+  members, certificates use the committed parent registry.
+- New exits deduct their bond from the staking total at `unregister`. The
+  pool holds the bond until `finalize_exit`. Exits begun before activation
+  deduct their bond from the total at finalization under the original rule.
+
 ## Reads / RPC
 
 | Route | What |

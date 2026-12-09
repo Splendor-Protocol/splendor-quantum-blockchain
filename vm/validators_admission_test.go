@@ -2,6 +2,7 @@ package vm
 
 import (
 	"encoding/json"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -170,5 +171,106 @@ func TestApproveRegisterRevokeCycle(t *testing.T) {
 	if err := DispatchModuleCall(sdb, ctxProduced(genesis, genesis, 5, 99, sched),
 		moduleData(t, "validators", "approve", map[string]string{"address": late.String()}), &types.Receipt{}); err == nil || !IsHardModuleError(err) {
 		t.Fatalf("approve below the fork must be a HARD refusal, got %v", err)
+	}
+}
+
+func TestValidatorsHardeningExitAccounting(t *testing.T) {
+	sdb := newAdmissionState(t)
+	reg := NewStakingContract(sdb, ValidatorsModuleAddress())
+	schedule := admissionForks(1)
+	schedule[forks.MultiValidator] = 1
+	const activation = 10
+	schedule[forks.ValidatorsHardeningV1] = activation
+	legacy, legacyKey := fundedValidator(t, sdb)
+	upgraded, upgradedKey := fundedValidator(t, sdb)
+	legacyBalance := balanceOf(t, sdb, legacy)
+	upgradedBalance := balanceOf(t, sdb, upgraded)
+	bond := ValidatorBond()
+
+	call := func(caller qcrypto.Address, height uint64, action string, params map[string]string) error {
+		t.Helper()
+		return DispatchModuleCall(sdb, ctxProduced(caller, legacy, 0, height, schedule),
+			moduleData(t, "validators", action, params), &types.Receipt{})
+	}
+	check := func(staked, locked, active int64) {
+		t.Helper()
+		total, err := reg.TotalStaked()
+		if err != nil || total.Cmp(new(big.Int).Mul(bond, big.NewInt(staked))) != 0 {
+			t.Fatalf("total staked = %v, %v, want %d bonds", total, err, staked)
+		}
+		if pool := balanceOf(t, sdb, ValidatorsModuleAddress()); pool.Cmp(new(big.Int).Mul(bond, big.NewInt(locked))) != 0 {
+			t.Fatalf("pool balance = %s, want %d bonds", pool, locked)
+		}
+		list, err := reg.ListActive()
+		if err != nil || len(list) != int(active) {
+			t.Fatalf("active registry = %d, %v, want %d", len(list), err, active)
+		}
+		if count, err := reg.ValidatorCount(); err != nil || count != uint64(active) {
+			t.Fatalf("validator count = %d, %v, want %d", count, err, active)
+		}
+	}
+
+	if err := call(legacy, 1, "register", map[string]string{"pubkey": hexOf(legacyKey)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := call(legacy, 2, "approve", map[string]string{"address": upgraded.String()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := call(upgraded, 3, "register", map[string]string{"pubkey": hexOf(upgradedKey)}); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 2, 2)
+	if err := call(legacy, activation-1, "unregister", nil); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 2, 1)
+	if err := call(upgraded, activation, "unregister", nil); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 2, 0)
+	if err := call(upgraded, activation+1, "register", map[string]string{"pubkey": hexOf(upgradedKey)}); err == nil {
+		t.Fatal("unbonding validator registered again")
+	}
+	if err := call(upgraded, activation+UnbondingBlocks-1, "finalize_exit", nil); err == nil {
+		t.Fatal("new exit finalized before the delay elapsed")
+	}
+	check(1, 2, 0)
+	if err := call(legacy, activation+UnbondingBlocks-1, "finalize_exit", nil); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 1, 0)
+	if err := call(upgraded, activation+UnbondingBlocks, "finalize_exit", nil); err != nil {
+		t.Fatal(err)
+	}
+	check(0, 0, 0)
+	if balanceOf(t, sdb, legacy).Cmp(legacyBalance) != 0 || balanceOf(t, sdb, upgraded).Cmp(upgradedBalance) != 0 {
+		t.Fatal("a caller did not get its full bond back")
+	}
+	if err := call(upgraded, activation+UnbondingBlocks+1, "register", map[string]string{"pubkey": hexOf(upgradedKey)}); err != nil {
+		t.Fatalf("standing approval did not allow re-registration: %v", err)
+	}
+	check(1, 1, 1)
+}
+
+func TestValidatorsHardeningApprovalTargets(t *testing.T) {
+	sdb := newAdmissionState(t)
+	schedule := admissionForks(1)
+	schedule[forks.MultiValidator] = 1
+	schedule[forks.ValidatorsHardeningV1] = 10
+	caller, key := fundedValidator(t, sdb)
+	if err := register(t, sdb, ctxProduced(caller, caller, 0, 1, schedule), key); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"approve", "revoke"} {
+		for _, target := range []qcrypto.Address{{}, caller} {
+			data := moduleData(t, "validators", action, map[string]string{"address": target.String()})
+			if err := DispatchModuleCall(sdb, ctxProduced(caller, caller, 0, 9, schedule), data, &types.Receipt{}); err != nil {
+				t.Fatalf("legacy %s of %s: %v", action, target, err)
+			}
+			if err := DispatchModuleCall(sdb, ctxProduced(caller, caller, 0, 10, schedule), data, &types.Receipt{}); err == nil ||
+				IsHardModuleError(err) || !strings.Contains(err.Error(), "nonzero address other than the caller") {
+				t.Fatalf("hardened %s of %s: %v", action, target, err)
+			}
+		}
 	}
 }

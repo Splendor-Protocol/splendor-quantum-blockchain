@@ -260,9 +260,27 @@ func (s *StakingContract) requireActive(who qcrypto.Address, what string) error 
 
 // Unregister starts the unbonding delay. Bond returns at FinalizeExit.
 func (s *StakingContract) Unregister(caller qcrypto.Address, currentHeight uint64) error {
+	return s.unregister(caller, currentHeight, false)
+}
+
+// UnregisterV2 deducts the bond from totalStaked as soon as the validator exits.
+// The pool still holds the bond until FinalizeExitV2 returns it.
+func (s *StakingContract) UnregisterV2(caller qcrypto.Address, currentHeight uint64) error {
+	return s.unregister(caller, currentHeight, true)
+}
+
+func (s *StakingContract) unregister(caller qcrypto.Address, currentHeight uint64, debitStake bool) error {
 	rec, err := s.GetValidator(caller)
 	if err != nil || rec == nil || rec.Status != ValidatorActive {
 		return fmt.Errorf("validators: %s is not active", caller)
+	}
+	if debitStake {
+		if currentHeight > ^uint64(0)-UnbondingBlocks {
+			return fmt.Errorf("validators: unbonding height overflow")
+		}
+		if err := s.debitStakedBond(rec.Bond, true); err != nil {
+			return err
+		}
 	}
 	rec.Status = ValidatorExiting
 	rec.ExitHeight = currentHeight + UnbondingBlocks
@@ -283,6 +301,16 @@ func (s *StakingContract) Unregister(caller qcrypto.Address, currentHeight uint6
 
 // FinalizeExit returns the bond after UnbondingBlocks.
 func (s *StakingContract) FinalizeExit(caller qcrypto.Address, currentHeight uint64) error {
+	return s.finalizeExit(caller, currentHeight, 0)
+}
+
+// FinalizeExitV2 returns the bond and settles any legacy exit still included
+// in totalStaked. Historical records keep the same encoding.
+func (s *StakingContract) FinalizeExitV2(caller qcrypto.Address, currentHeight, activationHeight uint64) error {
+	return s.finalizeExit(caller, currentHeight, activationHeight)
+}
+
+func (s *StakingContract) finalizeExit(caller qcrypto.Address, currentHeight, activationHeight uint64) error {
 	rec, err := s.GetValidator(caller)
 	if err != nil || rec == nil || rec.Status != ValidatorExiting {
 		return fmt.Errorf("validators: %s is not exiting", caller)
@@ -315,14 +343,27 @@ func (s *StakingContract) FinalizeExit(caller qcrypto.Address, currentHeight uin
 	if err := s.setValidator(rec); err != nil {
 		return err
 	}
+	// The recorded release height carries the start height without a new
+	// storage field. Exits started before activation still owe this deduction.
+	debitedOnExit := activationHeight != 0 && rec.ExitHeight >= UnbondingBlocks &&
+		rec.ExitHeight-UnbondingBlocks >= activationHeight
+	if !debitedOnExit {
+		if err := s.debitStakedBond(bond, activationHeight != 0); err != nil {
+			return err
+		}
+	}
+	return s.removeIndex(caller)
+}
+
+func (s *StakingContract) debitStakedBond(bond *big.Int, strict bool) error {
 	total, err := s.TotalStaked()
 	if err != nil {
 		return err
 	}
-	if err := s.setBigInt(slotStakingTotalStaked, new(big.Int).Sub(total, bond)); err != nil {
-		return err
+	if strict && (bond.Sign() < 0 || total.Cmp(bond) < 0) {
+		return fmt.Errorf("validators: invalid stake total %s for bond %s", total, bond)
 	}
-	return s.removeIndex(caller)
+	return s.setBigInt(slotStakingTotalStaked, total.Sub(total, bond))
 }
 
 func (s *StakingContract) GetValidator(addr qcrypto.Address) (*ValidatorRecord, error) {

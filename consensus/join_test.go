@@ -10,6 +10,7 @@ import (
 
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/forks"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/mempool"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
@@ -71,6 +72,22 @@ func TestRefreshSetUsesLocalWhenNoGenesisValidatorKnown(t *testing.T) {
 	mv.RefreshSet()
 	if !eng.IsLeader(1, 0) {
 		t.Fatal("with no genesis validator configured the local fallback must hold")
+	}
+
+	ex.SetForks(forks.Schedule{
+		forks.ModuleRevertV1: 1, forks.ModulesV2: 1, forks.ValidatorsV1: 1,
+		forks.MultiValidator: 1, forks.ValidatorsAdmissionV1: 1, forks.ValidatorsHardeningV1: 1,
+	})
+	mv.RefreshSet()
+	if _, ok := eng.LeaderAddress(1, 0); ok || eng.isMember() {
+		t.Fatal("hardened consensus elected a fallback without a trusted genesis key")
+	}
+
+	_, genPK, genAddr := testKey(t)
+	ex.WithGenesisValidatorKey(func() []byte { return genPK })
+	mv.RefreshSet()
+	if leader, ok := eng.LeaderAddress(1, 0); !ok || leader != genAddr || eng.isMember() {
+		t.Fatalf("trusted bootstrap leader = %s, ok=%v, want %s", leader, ok, genAddr)
 	}
 }
 

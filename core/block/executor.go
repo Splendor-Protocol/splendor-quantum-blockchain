@@ -1615,6 +1615,20 @@ func (e *Executor) assembleBlock(
 			return nil, nil, err
 		}
 	}
+	if e.schedule().Active(forks.ValidatorsHardeningV1, height) {
+		active, err := e.committedActiveValidatorsLocked()
+		if err != nil {
+			return nil, nil, fmt.Errorf("validator set: %w", err)
+		}
+		keys, err := e.validatorKeysAtHeight(active, height)
+		if err != nil {
+			return nil, nil, err
+		}
+		if key := keys[validatorAddr]; len(key) == 0 || !bytes.Equal(key, validatorPubKey) {
+			return nil, nil, fmt.Errorf("%s: producer %s is not eligible at height %d",
+				forks.ValidatorsHardeningV1, validatorAddr, height)
+		}
+	}
 	genesisHash, err := e.headerGenesisHash(height)
 	if err != nil {
 		return nil, nil, err
@@ -1951,6 +1965,34 @@ func (e *Executor) CommittedActiveValidators() ([]vm.ValidatorRecord, error) {
 	return e.committedActiveValidatorsLocked()
 }
 
+// NextVotingValidators reads the registry and next height from the same
+// committed view. genesisOnly marks the hardened fallback, including a missing
+// genesis key, so callers never replace it with a node-local key.
+func (e *Executor) NextVotingValidators() (active []vm.ValidatorRecord, genesisOnly bool, err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	active, err = e.committedActiveValidatorsLocked()
+	if err != nil || len(active) >= 2 {
+		return active, false, err
+	}
+	activationHeight, scheduled := e.schedule().At(forks.ValidatorsHardeningV1)
+	if !scheduled {
+		return active, false, nil
+	}
+	head, err := e.LatestHeight()
+	if err != nil {
+		return nil, false, err
+	}
+	if head < activationHeight-1 {
+		return active, false, nil
+	}
+	voter, err := e.genesisVoter()
+	if err != nil {
+		return nil, true, err
+	}
+	return []vm.ValidatorRecord{voter}, true, nil
+}
+
 // CommittedValidator reads one committed registry record under the block lock.
 func (e *Executor) CommittedValidator(addr qcrypto.Address) (*vm.ValidatorRecord, error) {
 	e.mu.Lock()
@@ -1975,6 +2017,33 @@ func (e *Executor) genesisProducerKey() []byte {
 	return nil
 }
 
+func (e *Executor) genesisVoter() (vm.ValidatorRecord, error) {
+	key := e.genesisProducerKey()
+	if len(key) == 0 {
+		return vm.ValidatorRecord{}, fmt.Errorf("%s: trusted genesis validator key is required below two registered validators", forks.ValidatorsHardeningV1)
+	}
+	pub, err := qcrypto.PublicKeyFromBytes(key)
+	if err != nil {
+		return vm.ValidatorRecord{}, fmt.Errorf("genesis validator key unreadable: %w", err)
+	}
+	return vm.ValidatorRecord{Address: qcrypto.DeriveAddress(pub), PublicKey: key}, nil
+}
+
+func (e *Executor) validatorKeysAtHeight(active []vm.ValidatorRecord, height uint64) (map[qcrypto.Address][]byte, error) {
+	if len(active) < 2 && e.schedule().Active(forks.ValidatorsHardeningV1, height) {
+		voter, err := e.genesisVoter()
+		if err != nil {
+			return nil, err
+		}
+		return map[qcrypto.Address][]byte{voter.Address: voter.PublicKey}, nil
+	}
+	keys := make(map[qcrypto.Address][]byte, len(active))
+	for _, rec := range active {
+		keys[rec.Address] = rec.PublicKey
+	}
+	return keys, nil
+}
+
 // verifyProducerAndQC authorizes the block's producer and, once a quorum is
 // required of the chain, its certificate. requireQC is false for a proposal,
 // which is judged before any vote exists; everything else applies to both.
@@ -1996,9 +2065,10 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) error {
 		// the former means this node cannot tell who is allowed to produce.
 		return fmt.Errorf("validator set unreadable, refusing to judge block %d: %w", b.Header.Height, err)
 	}
-	byAddr := make(map[qcrypto.Address][]byte, len(active))
-	for _, rec := range active {
-		byAddr[rec.Address] = rec.PublicKey
+	hardened := sched.Active(forks.ValidatorsHardeningV1, b.Header.Height)
+	byAddr, err := e.validatorKeysAtHeight(active, b.Header.Height)
+	if err != nil {
+		return err
 	}
 	pub := byAddr[b.Header.ValidatorAddr]
 	// validators_admission_v1: below two members the genesis validator is the
@@ -2008,12 +2078,16 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) error {
 	// genesis key alone. When no genesis key is known the rule cannot be
 	// applied and the pre-fork behaviour (a listed producer is accepted)
 	// stands, which the carried-key warning below already covers.
-	if len(active) < 2 && len(pub) > 0 && sched.Active(forks.ValidatorsAdmissionV1, b.Header.Height) {
+	if !hardened && len(active) < 2 && len(pub) > 0 && sched.Active(forks.ValidatorsAdmissionV1, b.Header.Height) {
 		if gk := e.genesisProducerKey(); len(gk) > 0 {
 			pub = nil
 		}
 	}
 	if len(pub) == 0 {
+		if hardened {
+			return fmt.Errorf("%s: producer %s is not eligible at height %d",
+				forks.ValidatorsHardeningV1, b.Header.ValidatorAddr, b.Header.Height)
+		}
 		// Once a quorum is required the leader is always drawn from the active
 		// set, so a producer outside it cannot have sealed a canonical block.
 		if len(active) >= 2 {
@@ -2252,11 +2326,13 @@ func (e *Executor) HeadConsensus() HeadConsensus {
 		hc.Reason = "qc_root does not match the votes"
 		return hc
 	}
-	byAddr := make(map[qcrypto.Address][]byte, len(active))
-	for _, rec := range active {
-		byAddr[rec.Address] = rec.PublicKey
+	byAddr, err := e.validatorKeysAtHeight(active, head.Header.Height)
+	if err != nil {
+		hc.Reason = err.Error()
+		return hc
 	}
-	if _, ok := byAddr[head.Header.ValidatorAddr]; !ok && len(active) < 2 {
+	if _, ok := byAddr[head.Header.ValidatorAddr]; !ok && len(active) < 2 &&
+		!e.schedule().Active(forks.ValidatorsHardeningV1, head.Header.Height) {
 		// Same bootstrap rule as verifyProducerAndQC: below two members the
 		// producer may be the unregistered genesis validator.
 		byAddr[head.Header.ValidatorAddr] = head.ValidatorPubKey
