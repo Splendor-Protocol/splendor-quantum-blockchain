@@ -533,6 +533,10 @@ func (e *Executor) verifyChainIdentity(b *types.Block) error {
 	if b.Header.ChainID != types.ChainID {
 		return fmt.Errorf("wrong chain id: block %q, node %q", b.Header.ChainID, types.ChainID)
 	}
+	return e.verifyBlockGenesis(b)
+}
+
+func (e *Executor) verifyBlockGenesis(b *types.Block) error {
 	bound := b.Header.GenesisHash != ([32]byte{})
 	if !e.schedule().Active(forks.GenesisHashV1, b.Header.Height) {
 		if bound {

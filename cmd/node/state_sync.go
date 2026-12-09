@@ -85,11 +85,18 @@ func nodeReadyStatus(ex *block.Executor, sdb *state.StateDB, syncer *network.Syn
 // reconcileSnapshotImportAtStartup runs ReconcileSnapshotImport. A retryable
 // incomplete import is not fatal when allowRetry is set (--state-sync), so
 // the normal retry path can repair a legacy interrupted import.
-func reconcileSnapshotImportAtStartup(ex *block.Executor, allowRetry bool) error {
-	if err := classifyReconcileStartupError(ex.ReconcileSnapshotImport(), allowRetry); err != nil {
-		return err
+func reconcileSnapshotImportAtStartup(ex *block.Executor, stateDB *state.StateDB, allowRetry bool) error {
+	if ex.HasIncompleteSnapshotImport() {
+		schedule, _, err := readStoredForkSchedule(stateDB)
+		if err != nil {
+			return err
+		}
+		if err := schedule.Validate(); err != nil {
+			return fmt.Errorf("snapshot import recovery: stored fork schedule: %w", err)
+		}
+		ex.SetForks(schedule)
 	}
-	return nil
+	return classifyReconcileStartupError(ex.ReconcileSnapshotImport(), allowRetry)
 }
 
 func classifyReconcileStartupError(err error, allowRetry bool) error {

@@ -247,6 +247,11 @@ func (f *BlockFetcher) fetchChunkedInto(peerAddr string, chunkSize int, store *s
 	if f.cfg.Identities == nil {
 		return fmt.Errorf("state sync from %s: no sealed transport configured, and snapshots are only served sealed", peerAddr)
 	}
+	if store.HasHead() {
+		if err := authenticateSnapshotHead("download staging", trusted, store.Head(), store.Height()); err != nil {
+			return err
+		}
+	}
 	if store.Done() {
 		return store.VerifyRoot()
 	}

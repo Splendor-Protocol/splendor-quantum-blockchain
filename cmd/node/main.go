@@ -387,15 +387,6 @@ func runNode(cmd *cobra.Command, args []string) error {
 		defer txIndex.Close()
 	}
 
-	// A prior --state-sync import that was interrupted mid-flight leaves a
-	// recovery marker on disk; resolve it before anything else touches the
-	// chain or state DB so the node never runs consensus on a half-imported
-	// snapshot. A retryable incomplete import is not fatal when --state-sync
-	// is set: the retry path below can resume. See core/block/state_snapshot.go.
-	if err := reconcileSnapshotImportAtStartup(executor, flagStateSync); err != nil {
-		return err
-	}
-
 	// ── Hook registry ──────────────────────────────────────────────────────
 	hooks := block.NewHookRegistry()
 	hooks.OnPreTx("min_fee", func(tx *types.Transaction, height uint64) error {
@@ -518,6 +509,13 @@ func runNode(cmd *cobra.Command, args []string) error {
 	}
 	if genesisDocPin != nil {
 		log.Info().Str("genesis_doc_hash", fmt.Sprintf("%x", genesisDocPin[:8])).Msg("Genesis document hash pinned")
+	}
+
+	// Recover an interrupted state-sync import under the schedule persisted
+	// for that import. Recover the head before considering extensions so
+	// their activation heights are checked against the actual chain head.
+	if err := reconcileSnapshotImportAtStartup(executor, stateDB, flagStateSync); err != nil {
+		return err
 	}
 
 	// The rule-change schedule is read on every start, not only on the run that

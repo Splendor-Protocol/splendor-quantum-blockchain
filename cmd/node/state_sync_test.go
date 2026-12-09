@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"math/big"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -238,5 +241,91 @@ func TestReconcileSnapshotImportAtStartupAllowsRetry(t *testing.T) {
 	}
 	if err := classifyReconcileStartupError(errors.New("stores disagree"), true); err == nil {
 		t.Fatal("hard recovery errors must stay fatal")
+	}
+}
+
+func TestReconcileSnapshotAtStartupUsesStoredRules(t *testing.T) {
+	chainDir := t.TempDir()
+	sdb, err := state.NewStateDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sdb.Close() })
+	keys, privateKey, err := qcrypto.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaves := []types.StateLeaf{{Key: []byte("snapshot-key"), Value: []byte("value")}}
+	const height = 3
+	genesis := [32]byte{0x42}
+	head := types.GenesisBlock(qcrypto.DeriveAddress(keys), state.SnapshotRoot(leaves), 1)
+	head.Header.Height = height
+	head.Header.ChainID = "snapshot-restart-net"
+	head.Header.GenesisHash = genesis
+	head.Hash, err = head.ComputeVotedHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := head.SignBlock(privateKey); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := json.Marshal(map[string]any{
+		"height": height, "block_hash": head.Hash, "state_root": head.Header.StateRoot,
+		"chain_id": head.Header.ChainID, "phase": "started",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chainDir, "snapshot_import.marker"), marker, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := state.OpenSnapshotDownload(filepath.Join(chainDir, "snapshot_download"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AcceptHead(head, height); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AppendPage(leaves, nil, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	ex, err := block.NewExecutor(sdb, chainDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ex.Close() })
+	if err := ex.WithGenesisHash(genesis); err != nil {
+		t.Fatal(err)
+	}
+	schedule := forks.Schedule{
+		forks.GenesisHashV1: 1, forks.ModuleRevertV1: 1, forks.ModulesV2: 1,
+		forks.ValidatorsV1: 1, forks.MultiValidator: 1, forks.ValidatorsAdmissionV1: 1,
+		forks.ValidatorsHardeningV1: height,
+	}
+	if err := storeForkSchedule(sdb, schedule); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileSnapshotImportAtStartup(ex, sdb, true); err == nil || !strings.Contains(err.Error(), "requires a quorum certificate") {
+		t.Fatalf("post-fork startup recovery = %v, want a missing certificate error", err)
+	}
+	if !ex.HasIncompleteSnapshotImport() || !sdb.IsFresh() {
+		t.Fatal("refused startup recovery discarded evidence or published state")
+	}
+
+	// At the same checkpoint before activation, the legacy marker remains
+	// usable. The restore happens before startup adopts its non-default ID.
+	schedule[forks.ValidatorsHardeningV1] = height + 1
+	if err := storeForkSchedule(sdb, schedule); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileSnapshotImportAtStartup(ex, sdb, false); err != nil {
+		t.Fatalf("pre-fork startup recovery: %v", err)
+	}
+	restored, err := ex.LatestBlock()
+	if err != nil || restored == nil || restored.Hash != head.Hash {
+		t.Fatalf("restored checkpoint = %v, %v", restored, err)
+	}
+	if applied, ok := sdb.AppliedHeight(); !ok || applied != height || ex.HasIncompleteSnapshotImport() {
+		t.Fatalf("recovered height = (%d, %t), marker remains = %t", applied, ok, ex.HasIncompleteSnapshotImport())
 	}
 }
