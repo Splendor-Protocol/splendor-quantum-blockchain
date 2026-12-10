@@ -3,11 +3,14 @@ package compiler
 import "fmt"
 
 type parser struct {
-	toks []token
-	pos  int
+	toks    []token
+	pos     int
+	profile compileProfile
 }
 
-func newParser(toks []token) *parser { return &parser{toks: toks} }
+func newParser(toks []token, profile compileProfile) *parser {
+	return &parser{toks: toks, profile: profile}
+}
 
 func (p *parser) cur() token  { return p.toks[p.pos] }
 func (p *parser) next() token { t := p.toks[p.pos]; p.pos++; return t }
@@ -248,6 +251,11 @@ func (p *parser) parseFunc() (*funcNode, error) {
 		}
 		if !matched {
 			break
+		}
+		if p.profile == legacyProfile {
+			fn.isInternal = fn.isInternal || t.text == "internal" || t.text == "private"
+			p.next()
+			continue
 		}
 		switch t.text {
 		case "internal", "private", "public", "external":
