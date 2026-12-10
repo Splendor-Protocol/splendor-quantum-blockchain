@@ -16,7 +16,7 @@ import (
 // a fresh output directory so a failed run cannot replace a working checkpoint.
 func newExportCheckpointCmd() *cobra.Command {
 	var limit int64
-	cmd := &cobra.Command{Use: "export-checkpoint DATA_DIR NEW_ARCHIVE_DIR", Short: "Export the finalized state and block from a stopped node", Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "export-checkpoint DATA_DIR NEW_ARCHIVE_DIR", Short: "Export the finalized state and block from a stopped node", Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) (result error) {
 		if limit <= 0 {
 			return errors.New("positive archive byte limit required")
 		}
@@ -30,12 +30,12 @@ func newExportCheckpointCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		defer s.Close()
+		defer func() { result = errors.Join(result, s.Close()) }()
 		e, err := block.NewExecutor(s, filepath.Join(args[0], "chain"))
 		if err != nil {
 			return err
 		}
-		defer e.Close()
+		defer func() { result = errors.Join(result, e.Close()) }()
 		if err := os.Mkdir(args[1], 0o700); err != nil {
 			return err
 		}
@@ -72,8 +72,8 @@ func newExportCheckpointCmd() *cobra.Command {
 		if err := d.VerifyRoot(); err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "height=%d block_hash=%x votes_hash=%x state_root=%x\n", d.Height(), d.BlockHash(), types.ComputeQCRoot(d.Head().Votes), d.StateRoot())
-		return nil
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "height=%d block_hash=%x votes_hash=%x state_root=%x\n", d.Height(), d.BlockHash(), types.ComputeQCRoot(d.Head().Votes), d.StateRoot())
+		return err
 	}}
 	cmd.Flags().Int64Var(&limit, "max-bytes", state.DefaultMaxSnapshotDiskBytes, "Maximum archive bytes")
 	return cmd

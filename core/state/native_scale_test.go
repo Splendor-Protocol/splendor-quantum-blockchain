@@ -194,7 +194,11 @@ func TestNativeBalanceDiskScale(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	got, err := db.StateRoot()
 	v, e := db.GetStorageValue(token, slotAt(uint64(n)|1))
 	if err != nil || e != nil || got != expected || len(v) != 1 || v[0] != 0xa7 {

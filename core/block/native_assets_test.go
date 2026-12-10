@@ -32,7 +32,14 @@ func TestNativeAssetPayoutAndReplay(t *testing.T) {
 	}
 	newNode := func() (*Executor, *state.StateDB, *receiptSink) {
 		ex, db := newTestExecutor(t)
-		t.Cleanup(func() { ex.Close(); db.Close() })
+		t.Cleanup(func() {
+			if err := ex.Close(); err != nil {
+				t.Error(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		})
 		sink := &receiptSink{}
 		ex.WithForks(schedule).WithTxIndex(sink)
 		fund(t, db, issuer, 4_000_000)
@@ -176,7 +183,9 @@ func TestNativeAssetPayoutAndReplay(t *testing.T) {
 		if token.Mint(issuer, receiver, big.NewInt(1)) == nil || token.Mint(qcrypto.Address{}, receiver, big.NewInt(1)) == nil {
 			t.Fatal("fixed supply reissued after burn")
 		}
-		node.RevertToSnapshot(rev)
+		if err := node.RevertToSnapshot(rev); err != nil {
+			t.Fatal(err)
+		}
 		engine := vm.NewEngine(node)
 		engine.SetNativeAssetRules(func(uint64) bool { return true })
 		data, err := compiler.EncodeCall(methods["funds"], word(fixed), word(reserve))

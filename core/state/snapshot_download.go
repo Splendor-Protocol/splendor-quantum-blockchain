@@ -3,6 +3,7 @@ package state
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha3"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,8 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-
-	"golang.org/x/crypto/sha3"
 
 	"github.com/syndtr/goleveldb/leveldb"
 
