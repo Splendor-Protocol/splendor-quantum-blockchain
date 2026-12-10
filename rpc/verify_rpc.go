@@ -3,18 +3,15 @@
 //	POST /contract/verify — does this source compile to the code deployed at
 //	                        this address?
 //
-// The proof is byte equality. compiler.Compile is a pure function of its input
-// (no clock, no map-iteration order — see TestCompileDeterministic), so the
-// same source always produces the same bytecode. If a recompile reproduces the
-// deployed runtime code exactly, the source IS what is running; if it does
-// not, it is not. Nothing is trusted about the submitter.
+// Verification requires byte-for-byte equality with the deployed code.
+// Compilation is deterministic for each supported compiler profile, including
+// the historical rules used before QSol enforced function visibility.
 //
 // The endpoint is read-only: it compiles in memory and reads one account's
 // code. It never writes state and is not consensus code.
 package rpc
 
 import (
-	"bytes"
 	"encoding/hex"
 	"fmt"
 	"net/http"
@@ -137,7 +134,7 @@ func makeVerifyHandler(stateDB *state.StateDB) http.HandlerFunc {
 			return
 		}
 
-		c, cerr := compiler.CompileContext(r.Context(), req.Source)
+		c, matched, cerr := compiler.MatchDeployedSource(r.Context(), req.Source, onchain)
 		if cerr != nil && r.Context().Err() != nil {
 			writeError(w, http.StatusRequestTimeout, "verification cancelled")
 			return
@@ -150,7 +147,7 @@ func makeVerifyHandler(stateDB *state.StateDB) http.HandlerFunc {
 			})
 			return
 		}
-		if !bytes.Equal(onchain, c.Bytecode) {
+		if !matched {
 			writeVerifyVerdict(w, verifyResponse{
 				Kind: "mismatch", Address: req.Address,
 				Reason:       "this source compiles to different bytecode than the contract deployed at this address",

@@ -38,6 +38,7 @@ func localAddr(i int) int64 { return localsBase + int64(i)*32 }
 type codegen struct {
 	a        *asm
 	c        *contractNode
+	profile  compileProfile
 	states   map[string]*stateVar
 	fn       *funcNode      // function currently being compiled
 	params   map[string]int // param name → calldata word index
@@ -348,7 +349,7 @@ func (g *codegen) spend() error {
 	return nil
 }
 
-func newCodegen(c *contractNode, ctx context.Context) *codegen {
+func newCodegen(c *contractNode, ctx context.Context, profile compileProfile) *codegen {
 	states := map[string]*stateVar{}
 	for _, s := range c.states {
 		states[s.name] = s
@@ -356,7 +357,7 @@ func newCodegen(c *contractNode, ctx context.Context) *codegen {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return &codegen{a: newAsm(), c: c, states: states, ctx: ctx, emittedItemBudget: MaxEmittedItems}
+	return &codegen{a: newAsm(), c: c, profile: profile, states: states, ctx: ctx, emittedItemBudget: MaxEmittedItems}
 }
 
 // FunctionSelector is the 4-byte selector of a function signature, computed the
@@ -417,7 +418,7 @@ func (g *codegen) generate() ([]byte, error) {
 	g.a.op(vm.OpSHR) // selector now in the low 4 bytes
 
 	for i, fn := range g.c.funcs {
-		if fn.isInternal {
+		if !g.profile.dispatches(fn) {
 			continue
 		}
 		sel := FunctionSelector(signature(fn))
@@ -436,10 +437,11 @@ func (g *codegen) generate() ([]byte, error) {
 
 	for i, fn := range g.c.funcs {
 		start := len(g.a.items)
-		if !fn.isInternal {
+		dispatched := g.profile.dispatches(fn)
+		if dispatched {
 			g.a.label(fnLabel(i))
 		}
-		if !fn.isInternal && fn.mutability != "payable" {
+		if g.profile == currentProfile && dispatched && fn.mutability != "payable" {
 			g.a.op(vm.OpCALLVALUE)
 			g.a.op(vm.OpISZERO)
 			g.a.pushInt(0)
@@ -449,10 +451,12 @@ func (g *codegen) generate() ([]byte, error) {
 		if err := g.genFunc(fn); err != nil {
 			return nil, fmt.Errorf("function %s: %w", fn.name, err)
 		}
-		if err := checkFunctionEffects(fn, g.a.items[bodyStart:]); err != nil {
-			return nil, err
+		if g.profile == currentProfile {
+			if err := checkFunctionEffects(fn, g.a.items[bodyStart:]); err != nil {
+				return nil, err
+			}
 		}
-		if fn.isInternal {
+		if !dispatched {
 			g.a.items = g.a.items[:start]
 		}
 	}
@@ -566,7 +570,7 @@ func (g *codegen) genStmt(s stmt) error {
 		g.a.op(vm.OpJUMP)
 		return nil
 	case *callStmt:
-		if st.name == "qrc20Transfer" {
+		if g.profile == currentProfile && st.name == "qrc20Transfer" {
 			return g.genAssetInstruction(st.args, 3, vm.OpQRC20Transfer)
 		}
 		// Internal function call as a statement: inline the callee, discard return.
@@ -989,7 +993,7 @@ func (g *codegen) genExpr(e expr) error {
 		g.a.pushBig(new(big.Int).SetBytes(padded))
 		return nil
 	case *callExpr:
-		if ex.name == "qrc20Balance" {
+		if g.profile == currentProfile && ex.name == "qrc20Balance" {
 			return g.genAssetInstruction(ex.args, 2, vm.OpQRC20Balance)
 		}
 		// Internal function call in expression position: inline and load return.
