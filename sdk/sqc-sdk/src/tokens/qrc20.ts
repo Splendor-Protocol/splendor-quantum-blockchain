@@ -34,6 +34,7 @@ export type QRC20DeployParams = {
   decimals: number;
   totalSupply: string;
   maxSupply?: string;
+  fixedSupply?: boolean;
 };
 
 export type QRC20TokenInfo = {
@@ -44,6 +45,7 @@ export type QRC20TokenInfo = {
   symbol?: string;
   decimals?: number;
   total_supply?: string;
+  fixed_supply?: boolean;
   exists?: boolean;
   owner?: string;
 };
@@ -236,7 +238,7 @@ export async function deployQRC20(
   const predicted = QRC20.predictAddress(wallet.getAddress(), nonce);
   const result = await wallet.sendModuleCall({
     module: 'qrc20',
-    action: 'deploy',
+    action: params.fixedSupply ? 'deploy_fixed' : 'deploy',
     params: {
       name: params.name,
       symbol: params.symbol,

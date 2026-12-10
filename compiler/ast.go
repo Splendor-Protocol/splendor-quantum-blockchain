@@ -51,7 +51,8 @@ type funcNode struct {
 	hasReturn  bool
 	returnType varType
 	body       []stmt
-	isInternal bool // private/internal — may be called by other functions in the contract
+	mutability string // view, pure, payable, or empty (nonpayable)
+	isInternal bool   // private/internal — may be called by other functions in the contract
 }
 
 type param struct {

@@ -423,7 +423,7 @@ func (s *Server) handleGetBalance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	balance, err := s.stateDB.GetBalance(addr)
+	account, err := s.stateDB.CommittedAccount(addr)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -431,7 +431,7 @@ func (s *Server) handleGetBalance(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]string{
 		"address": addrStr,
-		"balance": balance.String(),
+		"balance": account.Balance.String(),
 		"unit":    "smallest_spld",
 	})
 }
@@ -444,7 +444,7 @@ func (s *Server) handleGetNonce(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nonce, err := s.stateDB.GetNonce(addr)
+	nonce, err := s.stateDB.CommittedNonce(addr)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -562,6 +562,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if len(schedule) > 0 {
 		status["forks"] = schedule
 	}
+	leaves, keyBytes := s.stateDB.CommittedIndexSize()
+	status["state_index_leaves"], status["state_index_key_bytes"] = leaves, keyBytes
 	status["min_fee"] = s.pool.MinFeeNow()
 	// min_fee is an integer in the smallest unit. The unit is stated because
 	// "1000" has been read as 0.001 SPLD; it is 1000 × 10^-18 SPLD.

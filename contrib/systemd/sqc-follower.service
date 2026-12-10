@@ -26,7 +26,7 @@ ExecStart=/opt/sqc/sqc-node \
     --data-dir /var/sqc/data \
     --rpc-addr 127.0.0.1:8080 \
     --chain-id splendor-quantum-1 \
-    --genesis-hash ba748263713642d619abb7c4b4d596cddc0d9429f296c438beacf3e656510949 \
+    --genesis-hash d865193d3bd88fb4446626940e63b5658275342a0153638079cf9e962332a257 \
     --genesis-doc-hash REPLACE_GENESIS_DOC_HASH \
     --peer https://quantum-rpc.splendor.org \
     --peer-pin https://quantum-rpc.splendor.org=REPLACE_PEER_IDENTITY_HEX \

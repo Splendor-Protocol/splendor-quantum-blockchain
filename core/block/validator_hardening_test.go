@@ -405,3 +405,28 @@ func TestValidatorsHardeningCertificateVoteKinds(t *testing.T) {
 		}
 	}
 }
+
+func TestCertificateRoundAcrossForks(t *testing.T) {
+	schedule := forks.Schedule{forks.QCRoundV1: 2, forks.ValidatorsHardeningV1: 3, forks.BFTRoundsV1: 4}
+	for height := uint64(1); height <= 4; height++ {
+		b := &types.Block{Header: types.BlockHeader{Height: height}}
+		kind := ""
+		if height == 4 {
+			kind = types.VoteKindPrecommit
+		}
+		for i := range 2 {
+			b.Votes = append(b.Votes, types.QCVote{
+				ValidatorAddr: qcrypto.Address{byte(i + 1)},
+				AlgID:         qcrypto.AlgMLDSA65, Height: height, Kind: kind,
+				Round: uint32(i), Signature: make([]byte, qcrypto.SignatureSize),
+			})
+		}
+		if err := validateQCVotes(b, schedule); (err != nil) != (height >= 2) {
+			t.Errorf("mixed-round certificate at height %d: %v", height, err)
+		}
+		b.Votes[1].Round = b.Votes[0].Round
+		if err := validateQCVotes(b, schedule); err != nil {
+			t.Errorf("same-round certificate at height %d: %v", height, err)
+		}
+	}
+}

@@ -292,3 +292,22 @@ func TestUnchangedScheduleNeedsNoFlag(t *testing.T) {
 		t.Fatalf("schedule = %v, want %s at 1", got, forks.MultiValidator)
 	}
 }
+
+func TestForkExtensionUsesCanonicalSupplyForDocumentPin(t *testing.T) {
+	sdb, ex := newBootstrapNode(t)
+	original := forkGenesis(t, forks.Schedule{forks.MultiValidator: 1})
+	if _, err := applyLocalGenesis(saveGenesis(t, original), sdb, ex, genesisPolicy{}); err != nil {
+		t.Fatal(err)
+	}
+	extended := forkGenesis(t, forks.Schedule{forks.MultiValidator: 1, forks.QCRoundV1: 200})
+	extended.TotalSupply = ""
+	path := saveGenesis(t, extended)
+	if err := extended.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	pin := extended.Hash()
+	got, err := loadForkSchedule(path, sdb, false, forkPolicy{Head: 100, AllowExtension: true, DocHash: &pin})
+	if err != nil || !got.Active(forks.QCRoundV1, 200) {
+		t.Fatalf("canonical supply pin: schedule %v, error %v", got, err)
+	}
+}

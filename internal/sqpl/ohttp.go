@@ -2,6 +2,7 @@ package sqpl
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 
 	"github.com/cloudflare/circl/hpke"
@@ -19,6 +20,25 @@ const (
 	responseLabel = "message/bhttp response"
 )
 
+const HybridKEM = "xwing"
+const LegacyKEM = "x25519"
+
+func gatewayKEM(name string) (hpke.KEM, error) {
+	switch name {
+	case HybridKEM:
+		return hpke.KEM_XWING, nil
+	case "", LegacyKEM:
+		return hpke.KEM_X25519_HKDF_SHA256, nil // legacy key files have no suite field
+	default:
+		return 0, fmt.Errorf("unsupported gateway KEM %q", name)
+	}
+}
+
+func gatewaySuite(k hpke.KEM) hpke.Suite {
+	return hpke.NewSuite(k, hpke.KDF_HKDF_SHA256, hpke.AEAD_AES128GCM)
+}
+
+// Classical suite used by the RFC interoperability fixture.
 const pilotKEM = hpke.KEM_X25519_HKDF_SHA256
 
 func pilotSuite() hpke.Suite {

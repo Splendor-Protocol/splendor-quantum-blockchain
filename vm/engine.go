@@ -168,6 +168,9 @@ const (
 	OpLOG3 byte = 0xA3
 	OpLOG4 byte = 0xA4
 
+	OpQRC20Balance  byte = 0xB0 // token, account -> balance
+	OpQRC20Transfer byte = 0xB1 // token, recipient, amount -> ()
+
 	// ── Contract interaction & halting (0xF0–0xFF) ───────────────────────
 	OpCREATE       byte = 0xF0
 	OpCALL         byte = 0xF1
@@ -424,7 +427,11 @@ type Engine struct {
 	precompiles *PrecompileRegistry
 	gasRules    func(uint64) bool
 	callRules   func(uint64) bool
+	assetRules  func(uint64) bool
 }
+
+// SetNativeAssetRules installs the activation predicate for QRC-20 instructions.
+func (e *Engine) SetNativeAssetRules(fn func(uint64) bool) { e.assetRules = fn }
 
 // SetGasRules installs the vm_gas_v1 predicate. nil keeps pre-fork gas.
 func (e *Engine) SetGasRules(fn func(uint64) bool) {
@@ -523,6 +530,10 @@ func (e *Engine) Execute(ctx *ExecutionContext) *ExecutionResult {
 
 		// Use the gas table for base cost
 		baseCost := e.gasTable.GasOf(op)
+		nativeAsset := (op == OpQRC20Balance || op == OpQRC20Transfer) && e.assetRules != nil && e.assetRules(ctx.BlockHeight)
+		if nativeAsset {
+			baseCost = nativeAssetGas(op, baseCost)
+		}
 		if err := useGas(baseCost); err != nil {
 			return &ExecutionResult{Err: err, GasUsed: gasUsed, Logs: ctx.Logs}
 		}
@@ -1137,6 +1148,11 @@ func (e *Engine) Execute(ctx *ExecutionContext) *ExecutionResult {
 			})
 
 		// ── Token ─────────────────────────────────────────────────────────
+		case nativeAsset:
+			if err := e.runQRC20(ctx, stk, op); err != nil {
+				return &ExecutionResult{Err: err, GasUsed: gasUsed, Reverted: true}
+			}
+
 		case op == OpTRANSFER:
 			if ctx.IsStatic {
 				return &ExecutionResult{Err: fmt.Errorf("TRANSFER: static context"), GasUsed: gasUsed}

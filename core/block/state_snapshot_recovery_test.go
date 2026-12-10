@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -14,6 +15,88 @@ import (
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
+
+func TestReconcilePinnedCheckpointAfterHardening(t *testing.T) {
+	source, _, pub, priv, _, _ := threeBlockChain(t)
+	const height = 4
+	source.SetForks(forks.Schedule{forks.ReceiptRootV1: height})
+	prev, err := source.LatestBlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := qcrypto.DeriveAddress(pub)
+	if _, err := source.ProduceBlock(nil, addr, pub.Bytes(), priv, prev.Hash, height); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := source.ExportStateSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := snap.Block
+	head.Votes = []types.QCVote{signVote(t, head, addr, priv)}
+	pin := types.ComputeQCRoot(head.Votes)
+	head.Header.QCRoot = pin[:]
+	archive := filepath.Join(t.TempDir(), "published")
+	const limit = 1 << 20
+	d, err := state.OpenSnapshotDownload(archive, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AcceptHead(head, height); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AppendPage(snap.Leaves, nil, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	stateDir, chainDir := t.TempDir(), t.TempDir()
+	open := func() (*Executor, *state.StateDB) {
+		t.Helper()
+		sdb, err := state.NewStateDB(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sdb.Close() })
+		ex, err := NewExecutor(sdb, chainDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ex.Close() })
+		ex.SetForks(forks.Schedule{
+			forks.ReceiptRootV1: height, forks.QCRoundV1: height, forks.ValidatorsHardeningV1: height,
+		})
+		return ex, sdb
+	}
+	ex, sdb := open()
+	if err := sdb.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ex.ImportPinnedCheckpoint(archive, head.Hash, pin, limit); !errors.Is(err, leveldb.ErrClosed) {
+		t.Fatalf("interrupted checkpoint import = %v, want a closed state store", err)
+	}
+	marker, err := ex.readSnapshotMarker()
+	if err != nil || marker == nil || marker.HeadProof == nil || marker.VotesHash == nil ||
+		*marker.VotesHash != pin || marker.ArchiveLimit != limit {
+		t.Fatalf("checkpoint marker = %+v, %v", marker, err)
+	}
+	if err := os.Rename(archive, archive+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ex.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ex, sdb = open()
+	if err := ex.ReconcileSnapshotImport(); err != nil {
+		t.Fatalf("recover checkpoint without the published archive: %v", err)
+	}
+	restored, err := ex.LatestBlock()
+	if err != nil || restored == nil || restored.Hash != head.Hash || !bytes.Equal(restored.Header.QCRoot, pin[:]) {
+		t.Fatalf("restored checkpoint differs from the pins: %v", err)
+	}
+	view := sdb.CommittedView()
+	if !view.HeightKnown || view.Height != height || view.Root != head.Header.StateRoot || ex.HasIncompleteSnapshotImport() {
+		t.Fatalf("recovered height and root = %+v, marker remains = %t", view, ex.HasIncompleteSnapshotImport())
+	}
+}
 
 func TestReconcileSnapshotRequiresAcceptedHeadProof(t *testing.T) {
 	source, _, pub, priv, _, _ := threeBlockChain(t)
@@ -197,15 +280,22 @@ func TestSnapshotMarkerWriteReadDelete(t *testing.T) {
 		t.Fatalf("fresh executor: readSnapshotMarker = (%v, %v), want (nil, nil)", got, err)
 	}
 
+	votes := [32]byte{0xcc}
 	marker := &snapshotImportMarker{
 		Height:    7,
 		BlockHash: [32]byte{0xaa},
 		StateRoot: [32]byte{0xbb},
+		VotesHash: &votes,
 		ChainID:   "test-chain",
 		Phase:     phaseStarted,
 	}
 	if err := ex.writeSnapshotMarker(marker); err != nil {
 		t.Fatalf("writeSnapshotMarker: %v", err)
+	}
+	anchor, err := ex.PendingSnapshotAnchor()
+	if err != nil || anchor == nil || anchor.Height != marker.Height || anchor.ChainID != marker.ChainID ||
+		anchor.BlockHash != marker.BlockHash || anchor.VotesHash == nil || *anchor.VotesHash != votes {
+		t.Fatalf("pending recovery anchor = %+v, error = %v", anchor, err)
 	}
 	if _, err := os.Stat(ex.snapshotMarkerPath()); err != nil {
 		t.Fatalf("marker file missing after write: %v", err)

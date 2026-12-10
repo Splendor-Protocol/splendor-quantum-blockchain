@@ -64,7 +64,7 @@ describe('audit scenarios', () => {
         if (confirmPolls < 4) {
           return jsonResponse({ status: 'pending' });
         }
-        return jsonResponse({ status: 1 });
+        return jsonResponse({ tx_hash: 'aa'.repeat(32), status: 1 });
       }
       return jsonResponse({ error: `unexpected ${url}` }, 404);
     }) as typeof fetch;
@@ -153,7 +153,7 @@ describe('audit scenarios', () => {
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes('/receipt')) {
-        return jsonResponse({ status: 'failed', error: 'reverted' });
+        return jsonResponse({ tx_hash: 'bb'.repeat(32), status: 'failed', error: 'reverted' });
       }
       return jsonResponse({ address: from, nonce: 1 });
     }) as typeof fetch;

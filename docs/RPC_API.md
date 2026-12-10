@@ -137,7 +137,7 @@ GET /status
   "head_qc_votes": 1,
   "head_quorum_required": 1,
   "validator_set_height": 130001,
-  "genesis_hash": "ba748263713642d619abb7c4b4d596cddc0d9429f296c438beacf3e656510949"
+  "genesis_hash": "d865193d3bd88fb4446626940e63b5658275342a0153638079cf9e962332a257"
 }
 ```
 

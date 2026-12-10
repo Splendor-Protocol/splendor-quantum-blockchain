@@ -149,3 +149,14 @@ per scenario (`$LAB/logs/s*.json`).
 runs the same scenarios in-process, over a link that reorders and delays every
 message, in a few seconds and under `-race`. Use it in the edit loop; use the
 scripts to prove it against real processes and the real network stack.
+
+
+## Native payouts and validator recovery
+
+Run `bash scripts/validator-join/run-native-settlement.sh` from the chain checkout. The fixture builds its binaries, generates disposable validator wallets, registers four validators and observes each node's block hash, state root, producer and certificate. It stops and restarts one validator, retires the genesis signer and compares two new followers with the three remaining validators.
+
+Set `SQC_SDK_SETTLEMENT=1` after building `sdk/sqc-sdk` to exercise issuance, signed transfers and a funded contract payout from an ordinary account. The issuer deposits 17 base units into the contract. It pays 7 to its fixed beneficiary and retains 10. Each validator must return matching receipts and inclusion proofs. The script prints its scratch directory and stops its processes on exit. The scratch directory contains disposable keys. Its phase JSON files contain the observations.
+
+At the scheduled `qc_round_v1` height, followers and validators require the signatures in each quorum certificate to belong to one voting round and phase. Two-phase chains require precommits. This upgrade requires `multi_validator` at or before activation.
+
+For portable recovery, stop a fully synchronized source node and run `sqc-node export-checkpoint DATA_DIR NEW_ARCHIVE_DIR`. Verify the block hash and the attached certificate at that height with an independently validated copy of the same block. For certified blocks, the hexadecimal form of the header's `qc_root` is the certificate pin. For a block with no votes, confirm the independent copy also has no certificate and use SHA3-256 of the four ASCII bytes `null`. Start a fresh follower with its usual chain identity and peer settings plus `--state-checkpoint NEW_ARCHIVE_DIR --checkpoint-block-hash HEX --checkpoint-votes-hash HEX`. The node retains recovery evidence until import commits and verifies subsequent blocks. An archival follower can also replay from genesis.

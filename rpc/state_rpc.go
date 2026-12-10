@@ -11,8 +11,10 @@ package rpc
 import (
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 
 	"github.com/gorilla/mux"
 
@@ -24,12 +26,36 @@ import (
 
 // RegisterStateRoutes mounts the state proof endpoints on r.
 //
-// guard may be nil in tests. /state/proof walks and sorts the committed leaf
-// set, so production must pass Server.SimGuard() — the same meter as /call.
+// Proof generation shares the simulation request budget. Tests may omit the guard.
 func RegisterStateRoutes(r *mux.Router, stateDB *state.StateDB, executor *block.Executor, guard *ExecGuard) {
+	if executor != nil {
+		r.Handle("/block/{height}/receipt-proof/{index}", guard.Wrap(receiptProofHandler(executor))).Methods(http.MethodGet)
+	}
 	r.HandleFunc("/state/root", stateRootHandler(stateDB, executor)).Methods(http.MethodGet)
 	r.HandleFunc("/state/account/{address}", accountStateHandler(stateDB, executor)).Methods(http.MethodGet)
 	r.Handle("/state/proof/{address}", guard.Wrap(merkleProofHandler(stateDB, executor))).Methods(http.MethodGet)
+}
+
+func receiptProofHandler(ex *block.Executor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		vars := mux.Vars(r)
+		height, herr := strconv.ParseUint(vars["height"], 10, 64)
+		idx, ierr := strconv.ParseUint(vars["index"], 10, 32)
+		if herr != nil || ierr != nil {
+			writeStateJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid height or receipt index"})
+			return
+		}
+		proof, err := ex.ReceiptProof(height, uint32(idx))
+		if err != nil {
+			code := http.StatusInternalServerError
+			if errors.Is(err, types.ErrBlockNotFound) || errors.Is(err, types.ErrNoReceiptCommitment) || errors.Is(err, types.ErrReceiptIndex) {
+				code = http.StatusNotFound
+			}
+			writeStateJSON(w, code, map[string]string{"error": err.Error()})
+			return
+		}
+		writeStateJSON(w, http.StatusOK, proof)
+	}
 }
 
 func writeStateJSON(w http.ResponseWriter, code int, v interface{}) {

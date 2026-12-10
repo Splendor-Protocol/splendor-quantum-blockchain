@@ -50,12 +50,13 @@ const (
 // are committed. A marker present at startup means import was interrupted and
 // must be completed or rolled back.
 type snapshotImportMarker struct {
-	Height    uint64   `json:"height"`
-	BlockHash [32]byte `json:"block_hash"`
-	StateRoot [32]byte `json:"state_root"`
-	ChainID   string   `json:"chain_id"`
+	Height       uint64    `json:"height"`
+	BlockHash    [32]byte  `json:"block_hash"`
+	StateRoot    [32]byte  `json:"state_root"`
+	ChainID      string    `json:"chain_id"`
+	ArchiveLimit int64     `json:"archive_limit,omitempty"`
+	VotesHash    *[32]byte `json:"votes_hash,omitempty"`
 	// The voted hash excludes the certificate and producer signature.
-	// Older markers lack this field.
 	HeadProof *snapshotHeadProof `json:"head_proof,omitempty"`
 	// Phase tracks how far import progressed before interruption
 	// "started" = marker written, nothing stored yet
@@ -81,6 +82,20 @@ func newSnapshotImportMarker(b *types.Block) *snapshotImportMarker {
 		},
 		Phase: phaseStarted,
 	}
+}
+
+func (e *Executor) snapshotMarkerForImport(b *types.Block, resume bool) (*snapshotImportMarker, error) {
+	marker := newSnapshotImportMarker(b)
+	if resume {
+		pending, err := e.readSnapshotMarker()
+		if err != nil {
+			return nil, err
+		}
+		if pending != nil {
+			marker.ArchiveLimit, marker.VotesHash = pending.ArchiveLimit, pending.VotesHash
+		}
+	}
+	return marker, nil
 }
 
 const (
@@ -690,9 +705,14 @@ func (e *Executor) validateSnapshotHead(b *types.Block) error {
 
 func (e *Executor) validateSnapshotCertificate(b *types.Block) error {
 	schedule := e.schedule()
-	if schedule.Active(forks.ValidatorsHardeningV1, b.Header.Height) {
+	height := b.Header.Height
+	hardened := schedule.Active(forks.ValidatorsHardeningV1, height)
+	if hardened && len(b.Header.QCRoot) == 0 {
+		return fmt.Errorf("state snapshot head block %d requires a quorum certificate", height)
+	}
+	if hardened || (schedule.Active(forks.QCRoundV1, height) && (len(b.Votes) > 0 || len(b.Header.QCRoot) > 0)) {
 		if len(b.Header.QCRoot) == 0 {
-			return fmt.Errorf("state snapshot head block %d requires a quorum certificate", b.Header.Height)
+			return fmt.Errorf("state snapshot head block %d has votes without a certificate root", height)
 		}
 		if err := validateQCVotes(b, schedule); err != nil {
 			return fmt.Errorf("state snapshot head block: %w", err)
@@ -702,19 +722,25 @@ func (e *Executor) validateSnapshotCertificate(b *types.Block) error {
 }
 
 func (e *Executor) validateSnapshotRecoveryHead(marker *snapshotImportMarker, b *types.Block) error {
+	chainID := marker.ChainID
+	if chainID == "" {
+		chainID = types.ChainID
+	}
 	if b.Header.Height != marker.Height || b.Hash != marker.BlockHash ||
-		b.Header.StateRoot != marker.StateRoot || b.Header.ChainID != marker.ChainID {
+		b.Header.StateRoot != marker.StateRoot || b.Header.ChainID != chainID {
 		return fmt.Errorf("recovery: snapshot head does not match the marker at height %d", marker.Height)
 	}
 	if err := b.Validate(); err != nil {
 		return fmt.Errorf("recovery: snapshot head: %w", err)
 	}
-	// During startup, the node adopts the chain ID after recovering the head.
-	if err := e.verifyBlockGenesis(b); err != nil {
+	// The marker binds the chain ID when restoring a head from legacy staging.
+	if err := e.verifyScheduledHeader(b); err != nil {
 		return fmt.Errorf("recovery: snapshot head identity: %w", err)
 	}
-	if marker.Height == 0 && e.genesisHash != nil && b.Hash != *e.genesisHash {
-		return fmt.Errorf("recovery: snapshot block 0 hashes to %x, pinned --genesis-hash is %x", b.Hash[:8], e.genesisHash[:8])
+	if marker.Height == 0 {
+		if genesis, ok := e.GenesisHash(); ok && b.Hash != genesis {
+			return errors.New("recovery: snapshot block 0 differs from the established genesis hash")
+		}
 	}
 	if err := e.validateSnapshotCertificate(b); err != nil {
 		return fmt.Errorf("recovery: %w", err)
@@ -724,8 +750,11 @@ func (e *Executor) validateSnapshotRecoveryHead(marker *snapshotImportMarker, b 
 			proof.ProducerSignatureHash != qcrypto.Hash32(b.ValidatorSignature) {
 			return fmt.Errorf("recovery: snapshot head proof at height %d does not match the marker", marker.Height)
 		}
-	} else if e.ForkActive(forks.ValidatorsHardeningV1, marker.Height) {
+	} else if marker.VotesHash == nil && e.ForkActive(forks.ValidatorsHardeningV1, marker.Height) {
 		return fmt.Errorf("%w: recovery marker at height %d lacks the accepted head proof", ErrSnapshotImportIncomplete, marker.Height)
+	}
+	if marker.VotesHash != nil {
+		return verifyCheckpointProof(b, *marker.VotesHash)
 	}
 	return nil
 }
@@ -741,7 +770,7 @@ func (e *Executor) validateRetainedSnapshotHead(latest, incoming *types.Block, a
 	}
 	hardened := e.ForkActive(forks.ValidatorsHardeningV1, latest.Header.Height)
 	if marker != nil {
-		if marker.HeadProof == nil && hardened {
+		if marker.HeadProof == nil && marker.VotesHash == nil && hardened {
 			marker.HeadProof = newSnapshotImportMarker(incoming).HeadProof
 		}
 		return e.validateSnapshotRecoveryHead(marker, latest)
@@ -832,7 +861,10 @@ func (e *Executor) ImportStateSnapshot(snap *types.StateSnapshot) error {
 	// state decide HOW to reconcile — never the marker phase alone, which can be
 	// stale if the write that would have advanced it was itself the crash point.
 	// See ReconcileSnapshotImport.
-	marker := newSnapshotImportMarker(b)
+	marker, err := e.snapshotMarkerForImport(b, resume)
+	if err != nil {
+		return err
+	}
 	if err := e.writeSnapshotMarker(marker); err != nil {
 		return fmt.Errorf("write recovery marker: %w", err)
 	}
@@ -1133,6 +1165,10 @@ func (e *Executor) missingAppliedSnapshotHeadLocked() (*snapshotImportMarker, er
 func (e *Executor) RestoreAppliedSnapshotHead(head *types.Block) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.restoreAppliedSnapshotHeadLocked(head)
+}
+
+func (e *Executor) restoreAppliedSnapshotHeadLocked(head *types.Block) error {
 	marker, err := e.missingAppliedSnapshotHeadLocked()
 	if err != nil {
 		return err
@@ -1189,6 +1225,24 @@ func (e *Executor) HasIncompleteSnapshotImport() bool {
 	return err == nil && m != nil
 }
 
+// SnapshotRecoveryAnchor describes the verified import recorded by this node
+// before it started writing either store. It never reads an external archive.
+type SnapshotRecoveryAnchor struct {
+	Height    uint64
+	ChainID   string
+	BlockHash [32]byte
+	VotesHash *[32]byte
+}
+
+// PendingSnapshotAnchor returns nil when no interrupted import needs recovery.
+func (e *Executor) PendingSnapshotAnchor() (*SnapshotRecoveryAnchor, error) {
+	m, err := e.readSnapshotMarker()
+	if err != nil || m == nil {
+		return nil, err
+	}
+	return &SnapshotRecoveryAnchor{Height: m.Height, ChainID: m.ChainID, BlockHash: m.BlockHash, VotesHash: m.VotesHash}, nil
+}
+
 func (e *Executor) snapshotDownloadPath() string {
 	if e.dataDir == "" {
 		return ""
@@ -1207,7 +1261,13 @@ func (e *Executor) openSnapshotDownload() (*state.SnapshotDownload, error) {
 	if _, err := os.Stat(filepath.Join(path, "progress.json")); os.IsNotExist(err) {
 		return nil, nil
 	}
-	return state.OpenSnapshotDownload(path, 0)
+	var limit int64
+	if marker, err := e.readSnapshotMarker(); err != nil {
+		return nil, err
+	} else if marker != nil {
+		limit = marker.ArchiveLimit
+	}
+	return state.OpenSnapshotDownload(path, limit)
 }
 
 func (e *Executor) deleteSnapshotDownload() error {
@@ -1234,17 +1294,58 @@ func (e *Executor) deleteSnapshotEvidence() error {
 // ImportSnapshotDownload adopts a completed on-disk chunked download. Used by
 // StateSync so a large snapshot is never assembled into a second RAM copy.
 func (e *Executor) ImportSnapshotDownload(dir string) error {
-	d, err := state.OpenSnapshotDownload(dir, 0)
+	return e.importSnapshotDownload(dir, nil, nil, 0)
+}
+
+// ImportPinnedCheckpoint uses independently finalized commitments to both the
+// voted block and its certificate. A checkpoint may follow a validator rotation.
+func (e *Executor) ImportPinnedCheckpoint(dir string, expected, votesHash [32]byte, maxBytes int64) error {
+	if expected == ([32]byte{}) || votesHash == ([32]byte{}) || maxBytes <= 0 {
+		return errors.New("checkpoint requires block and certificate pins and a positive size limit")
+	}
+	return e.importSnapshotDownload(dir, &expected, &votesHash, maxBytes)
+}
+
+// The voted hash omits the certificate. Its pin comes from a fully validating
+// source that knows the parent validator set, which can differ from this state.
+func verifyCheckpointProof(b *types.Block, votesHash [32]byte) error {
+	root := types.ComputeQCRoot(b.Votes)
+	if root != votesHash || (len(b.Votes) > 0 && !bytes.Equal(b.Header.QCRoot, root[:])) {
+		return errors.New("checkpoint certificate differs from the trusted pin")
+	}
+	pk, err := qcrypto.PublicKeyFromBytes(b.ValidatorPubKey)
+	if err != nil || qcrypto.DeriveAddress(pk) != b.Header.ValidatorAddr {
+		return errors.New("checkpoint producer key differs from header")
+	}
+	return b.VerifySignature(b.ValidatorPubKey)
+}
+
+func (e *Executor) importSnapshotDownload(dir string, expected, votesHash *[32]byte, maxBytes int64) error {
+	var d *state.SnapshotDownload
+	var err error
+	if expected != nil {
+		d, err = state.OpenSnapshotArchive(dir, maxBytes)
+	} else {
+		d, err = state.OpenSnapshotDownload(dir, maxBytes)
+	}
 	if err != nil {
 		return err
 	}
 	if !d.Done() || d.Head() == nil {
 		return state.ErrSnapshotDownloadIncomplete
 	}
+	b := d.Head()
+	if expected != nil {
+		if b.Hash != *expected {
+			return errors.New("checkpoint block hash differs from the trusted pin")
+		}
+		if err := verifyCheckpointProof(b, *votesHash); err != nil {
+			return err
+		}
+	}
 	if err := d.VerifyRoot(); err != nil {
 		return err
 	}
-	b := d.Head()
 	if b.Header.Height != d.Height() {
 		return fmt.Errorf("state snapshot says height %d but its block is at %d", d.Height(), b.Header.Height)
 	}
@@ -1253,9 +1354,23 @@ func (e *Executor) ImportSnapshotDownload(dir string) error {
 	if err := e.validateSnapshotHead(b); err != nil {
 		return err
 	}
+	if votesHash != nil {
+		marker, err := e.missingAppliedSnapshotHeadLocked()
+		if err != nil {
+			return err
+		}
+		if marker != nil {
+			return e.restoreAppliedSnapshotHeadLocked(b)
+		}
+	}
 	latest, err := e.LatestBlock()
 	if err != nil {
 		return fmt.Errorf("read chain head: %w", err)
+	}
+	if votesHash != nil && latest != nil && latest.Hash == b.Hash {
+		if err := verifyCheckpointProof(latest, *votesHash); err != nil {
+			return fmt.Errorf("stored checkpoint: %w", err)
+		}
 	}
 	if latest != nil && e.snapshotAlreadyAppliedLocked(latest, d.Height(), b) {
 		if err := e.validateRetainedSnapshotHead(latest, b, true); err != nil {
@@ -1264,7 +1379,7 @@ func (e *Executor) ImportSnapshotDownload(dir string) error {
 		if err := e.deleteSnapshotEvidence(); err != nil {
 			return err
 		}
-		if filepath.Clean(dir) != e.snapshotDownloadPath() {
+		if expected == nil && filepath.Clean(dir) != e.snapshotDownloadPath() {
 			return d.Remove()
 		}
 		return nil
@@ -1287,8 +1402,21 @@ func (e *Executor) ImportSnapshotDownload(dir string) error {
 	if b.Header.Height == 0 && e.genesisHash != nil && b.Hash != *e.genesisHash {
 		return fmt.Errorf("state snapshot's block 0 hashes to %x, pinned --genesis-hash is %x", b.Hash[:8], e.genesisHash[:8])
 	}
+	marker, err := e.snapshotMarkerForImport(b, resume)
+	if err != nil {
+		return err
+	}
+	if expected != nil {
+		marker.ArchiveLimit, marker.VotesHash = maxBytes, votesHash
+		d, err = d.StageArchive(e.snapshotDownloadPath())
+		if err != nil {
+			return fmt.Errorf("stage checkpoint for recovery: %w", err)
+		}
+		if err := e.validateSnapshotRecoveryHead(marker, d.Head()); err != nil {
+			return fmt.Errorf("staged checkpoint: %w", err)
+		}
+	}
 
-	marker := newSnapshotImportMarker(b)
 	if err := e.writeSnapshotMarker(marker); err != nil {
 		return fmt.Errorf("write recovery marker: %w", err)
 	}

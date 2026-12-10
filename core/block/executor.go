@@ -221,6 +221,7 @@ func NewExecutor(stateDB *state.StateDB, chainDBPath string) (*Executor, error) 
 		// blocks and state it is guarding an import into.
 		dataDir: chainDBPath,
 	}
+	ex.vmEngine.SetNativeAssetRules(func(h uint64) bool { return ex.schedule().Active(forks.VMNativeAssetsV1, h) })
 	ex.vmEngine.SetGasRules(func(h uint64) bool {
 		return ex.schedule().Active(forks.VMGasV1, h)
 	})
@@ -485,6 +486,43 @@ func (e *Executor) adoptGenesisHash(h [32]byte) {
 	e.genesisHashStored.CompareAndSwap(nil, &h)
 }
 
+// RetainGenesis stores a missing block zero for an existing follower. Its
+// identity must already be known from a configured pin or verified history.
+// This fills the archive without re-executing genesis or moving the head.
+func (e *Executor) RetainGenesis(b *types.Block) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	want, known := e.GenesisHash()
+	if !known || b == nil || b.Header.Height != 0 || b.Hash != want {
+		return errors.New("genesis block differs from the established chain")
+	}
+	if err := b.Validate(); err != nil {
+		return err
+	}
+	if err := e.verifyChainIdentity(b); err != nil {
+		return err
+	}
+	key, err := qcrypto.PublicKeyFromBytes(b.ValidatorPubKey)
+	if err != nil || qcrypto.DeriveAddress(key) != b.Header.ValidatorAddr {
+		return errors.New("genesis signer differs from header")
+	}
+	if err := b.VerifySignature(b.ValidatorPubKey); err != nil {
+		return err
+	}
+	if existing, err := e.GetBlockByHeight(0); err == nil {
+		if existing.Hash != want {
+			return errors.New("stored genesis conflicts with authenticated block")
+		}
+		return nil
+	} else if !errors.Is(err, types.ErrBlockNotFound) {
+		return err
+	}
+	if h, ok := e.latestHeightRaw(); !ok || h == 0 {
+		return errors.New("genesis archival requires an established head")
+	}
+	return e.storeBlock(b)
+}
+
 // storedGenesisHash reads this node's genesis from its own chain DB: block 0
 // when stored, else block 1's parent. Only snapshot-joined nodes need the
 // fallback to a previously validated bound head already on disk.
@@ -533,10 +571,13 @@ func (e *Executor) verifyChainIdentity(b *types.Block) error {
 	if b.Header.ChainID != types.ChainID {
 		return fmt.Errorf("wrong chain id: block %q, node %q", b.Header.ChainID, types.ChainID)
 	}
-	return e.verifyBlockGenesis(b)
+	return e.verifyScheduledHeader(b)
 }
 
-func (e *Executor) verifyBlockGenesis(b *types.Block) error {
+func (e *Executor) verifyScheduledHeader(b *types.Block) error {
+	if (b.Header.ReceiptRoot != ([32]byte{})) != e.schedule().Active(forks.ReceiptRootV1, b.Header.Height) {
+		return fmt.Errorf("block %d receipt commitment disagrees with %s schedule", b.Header.Height, forks.ReceiptRootV1)
+	}
 	bound := b.Header.GenesisHash != ([32]byte{})
 	if !e.schedule().Active(forks.GenesisHashV1, b.Header.Height) {
 		if bound {
@@ -934,6 +975,10 @@ func (e *Executor) applyBlockPending(b *types.Block, requireQC bool) (appliedBlo
 		return appliedBlock{}, err
 	}
 
+	if err := e.verifyReceiptRoot(b, receipts); err != nil {
+		e.state.DiscardPending()
+		return appliedBlock{}, err
+	}
 	// Verify the declared state root BEFORE persisting.
 	stateRoot, err := e.state.PendingStateRoot()
 	if err != nil {
@@ -1099,6 +1144,10 @@ func (e *Executor) reapplyBlock(b *types.Block) error {
 		e.state.DiscardPending()
 		return fmt.Errorf("reapply state root: %w", err)
 	}
+	if err := e.verifyReceiptRoot(b, receipts); err != nil {
+		e.state.DiscardPending()
+		return err
+	}
 	if root != b.Header.StateRoot {
 		e.state.DiscardPending()
 		return fmt.Errorf("reapply state root mismatch at height %d: computed %x, header %x",
@@ -1124,6 +1173,9 @@ func (e *Executor) reapplyBlock(b *types.Block) error {
 // unknown type, rejected by a pre-tx hook — produce an error, because
 // ProduceBlock drops exactly those and never puts them in a block.
 func (e *Executor) executeTxWithReceipt(tx *types.Transaction, txIndex uint32, blockHeight uint64, blockTime int64, blockHash [32]byte, producer qcrypto.Address) (*types.Receipt, error) {
+	if err := tx.Validate(); err != nil {
+		return nil, fmt.Errorf("validation: %w", err)
+	}
 	receipt, err := types.NewReceipt(tx, txIndex, blockHeight, blockHash)
 	if err != nil {
 		return nil, fmt.Errorf("receipt init failed: %w", err)
@@ -1177,10 +1229,6 @@ func (e *Executor) executeTx(tx *types.Transaction, blockHeight uint64, blockTim
 			err = fmt.Errorf("tx execution panic: %v", r)
 		}
 	}()
-	if err := tx.Validate(); err != nil {
-		return fmt.Errorf("validation: %w", err)
-	}
-
 	fromAcc, err := e.state.GetAccount(tx.From)
 	if err != nil {
 		return err
@@ -1736,6 +1784,10 @@ func (e *Executor) assembleBlock(
 	nextNonce := make(map[qcrypto.Address]uint64)
 
 	for _, tx := range txs {
+		if err := tx.Validate(); err != nil {
+			skip(tx, err)
+			continue
+		}
 		// Snapshot so a skipped (failed) tx leaves NO residue: executeTx deducts
 		// fee + bumps nonce before the op, so without reverting, a failed tx that
 		// is excluded from `executed` would still dirty the state → the block's
@@ -1881,6 +1933,12 @@ func (e *Executor) assembleBlock(
 	header.TxCount = uint32(len(executed))
 	header.GenesisHash = genesisHash
 
+	if e.schedule().Active(forks.ReceiptRootV1, height) {
+		header.ReceiptRoot, err = types.ReceiptRoot(receipts)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	b = &types.Block{Header: header, Transactions: executed}
 
 	hash, err := b.ComputeHash()
@@ -2251,34 +2309,41 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) (int, err
 	if len(b.Header.QCRoot) == 0 || len(b.Votes) == 0 {
 		return 0, fmt.Errorf("multi_validator requires a quorum certificate at height %d", b.Header.Height)
 	}
-	if err := validateQCVotes(b, sched); err != nil {
-		return 0, err
-	}
 	// From here a certificate is present and is judged in full whatever the
 	// set size. A malformed certificate on a one-validator chain used to pass
 	// unread, so "qc_root present" meant nothing until a second validator
 	// registered.
-	if root := types.ComputeQCRoot(b.Votes); !bytes.Equal(root[:], b.Header.QCRoot) {
-		return 0, fmt.Errorf("qc_root does not cover the votes at height %d", b.Header.Height)
-	}
 	n := len(active)
 	if n == 0 {
 		n = 1
 	}
 	need := (n*2)/3 + 1
+	if err := verifyCertificateVotes(b, byAddr, need, sched); err != nil {
+		return 0, err
+	}
+	return need, nil
+}
+
+func verifyCertificateVotes(b *types.Block, byAddr map[qcrypto.Address][]byte, need int, sched forks.Schedule) error {
+	if root := types.ComputeQCRoot(b.Votes); !bytes.Equal(root[:], b.Header.QCRoot) {
+		return fmt.Errorf("qc_root does not cover the votes at height %d", b.Header.Height)
+	}
 	if len(b.Votes) < need {
-		return 0, fmt.Errorf("qc has %d votes, need %d", len(b.Votes), need)
+		return fmt.Errorf("qc has %d votes, need %d", len(b.Votes), need)
+	}
+	if err := validateQCVotes(b, sched); err != nil {
+		return err
 	}
 	for _, v := range b.Votes {
 		pk, ok := byAddr[v.ValidatorAddr]
 		if !ok || len(pk) == 0 {
-			return 0, fmt.Errorf("vote from unknown validator %s", v.ValidatorAddr)
+			return fmt.Errorf("vote from unknown validator %s, not in the validator set", v.ValidatorAddr)
 		}
 		if err := v.Verify(pk); err != nil {
-			return 0, err
+			return err
 		}
 	}
-	return need, nil
+	return nil
 }
 
 // validateQCVotes checks a present certificate after Block.Validate bound the
@@ -2286,7 +2351,7 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) (int, err
 // so snapshot import can apply them before adopting a checkpoint.
 func validateQCVotes(b *types.Block, schedule forks.Schedule) error {
 	height := b.Header.Height
-	hardened := schedule.Active(forks.ValidatorsHardeningV1, height)
+	strict := schedule.Active(forks.ValidatorsHardeningV1, height) || schedule.Active(forks.QCRoundV1, height)
 	twoPhase := schedule.Active(forks.BFTRoundsV1, height)
 	seen := make(map[qcrypto.Address]struct{}, len(b.Votes))
 	for _, vote := range b.Votes {
@@ -2294,16 +2359,18 @@ func validateQCVotes(b *types.Block, schedule forks.Schedule) error {
 			return fmt.Errorf("duplicate vote from %s", vote.ValidatorAddr)
 		}
 		seen[vote.ValidatorAddr] = struct{}{}
+		if vote.BlockHash != b.Hash {
+			return fmt.Errorf("vote from %s is for another block", vote.ValidatorAddr)
+		}
 		if vote.Height != height {
 			return fmt.Errorf("vote from %s is for height %d, block is %d", vote.ValidatorAddr, vote.Height, height)
 		}
 		if twoPhase && vote.Kind != types.VoteKindPrecommit {
 			return fmt.Errorf("%s: vote from %s is %q, want precommit", forks.BFTRoundsV1, vote.ValidatorAddr, vote.Kind)
 		}
-		if hardened {
+		if strict {
 			if !twoPhase && vote.Kind != "" {
-				return fmt.Errorf("%s: vote from %s is %q, want an untagged single vote",
-					forks.ValidatorsHardeningV1, vote.ValidatorAddr, vote.Kind)
+				return fmt.Errorf("vote from %s is %q, want an untagged single vote", vote.ValidatorAddr, vote.Kind)
 			}
 			if vote.Round != b.Votes[0].Round {
 				return fmt.Errorf("quorum certificate mixes rounds %d and %d", b.Votes[0].Round, vote.Round)
@@ -2481,10 +2548,6 @@ func (e *Executor) HeadConsensus() HeadConsensus {
 		hc.Reason = "no certificate on head"
 		return hc
 	}
-	if got := types.ComputeQCRoot(head.Votes); !bytes.Equal(got[:], head.Header.QCRoot) {
-		hc.Reason = "qc_root does not match the votes"
-		return hc
-	}
 	byAddr := make(map[qcrypto.Address][]byte, len(active))
 	for _, rec := range active {
 		byAddr[rec.Address] = rec.PublicKey
@@ -2494,33 +2557,8 @@ func (e *Executor) HeadConsensus() HeadConsensus {
 		// producer may be the unregistered genesis validator.
 		byAddr[head.Header.ValidatorAddr] = head.ValidatorPubKey
 	}
-	seen := make(map[qcrypto.Address]struct{}, len(head.Votes))
-	for _, v := range head.Votes {
-		pk, ok := byAddr[v.ValidatorAddr]
-		if !ok || len(pk) == 0 {
-			hc.Reason = fmt.Sprintf("vote from %s, not in the validator set", v.ValidatorAddr)
-			return hc
-		}
-		if _, dup := seen[v.ValidatorAddr]; dup {
-			hc.Reason = fmt.Sprintf("duplicate vote from %s", v.ValidatorAddr)
-			return hc
-		}
-		seen[v.ValidatorAddr] = struct{}{}
-		if v.Height != head.Header.Height {
-			hc.Reason = fmt.Sprintf("vote from %s is for height %d", v.ValidatorAddr, v.Height)
-			return hc
-		}
-		if v.BlockHash != head.Hash {
-			hc.Reason = fmt.Sprintf("vote from %s is for another block", v.ValidatorAddr)
-			return hc
-		}
-		if err := v.Verify(pk); err != nil {
-			hc.Reason = err.Error()
-			return hc
-		}
-	}
-	if len(head.Votes) < hc.QuorumRequired {
-		hc.Reason = fmt.Sprintf("qc has %d votes, need %d", len(head.Votes), hc.QuorumRequired)
+	if err := verifyCertificateVotes(head, byAddr, hc.QuorumRequired, schedule); err != nil {
+		hc.Reason = err.Error()
 		return hc
 	}
 	hc.QCValid = true
@@ -2585,6 +2623,47 @@ func (e *Executor) GetBlock(hashHex string) (*types.Block, error) {
 	}
 	var b types.Block
 	return &b, json.Unmarshal(data, &b)
+}
+
+func (e *Executor) verifyReceiptRoot(b *types.Block, receipts []*types.Receipt) error {
+	var want [32]byte
+	if e.schedule().Active(forks.ReceiptRootV1, b.Header.Height) {
+		root, err := types.ReceiptRoot(receipts)
+		if err != nil {
+			return err
+		}
+		want = root
+	}
+	if b.Header.ReceiptRoot != want {
+		return fmt.Errorf("receipt root mismatch at height %d", b.Header.Height)
+	}
+	return nil
+}
+
+// ReceiptProof returns inclusion evidence from the durable block and receipt batch.
+func (e *Executor) ReceiptProof(height uint64, index uint32) (*types.ReceiptProof, error) {
+	b, err := e.GetBlockByHeight(height)
+	if err != nil {
+		return nil, err
+	}
+	if b.Header.ReceiptRoot == ([32]byte{}) {
+		return nil, types.ErrNoReceiptCommitment
+	}
+	if index >= b.Header.TxCount {
+		return nil, types.ErrReceiptIndex
+	}
+	receipts, err := e.loadChainReceipts(height)
+	if err != nil {
+		return nil, err
+	}
+	proof, err := types.NewReceiptProof(receipts, index)
+	if err != nil {
+		return nil, err
+	}
+	if err := proof.Verify(b.Header); err != nil {
+		return nil, err
+	}
+	return proof, nil
 }
 
 func (e *Executor) loadChainReceipts(height uint64) ([]*types.Receipt, error) {

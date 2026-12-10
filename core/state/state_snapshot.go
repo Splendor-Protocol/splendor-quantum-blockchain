@@ -365,7 +365,7 @@ func (s *StateDB) importSnapshot(leaves []types.StateLeaf, height uint64, wantRo
 	if got := tree.root; got != wantRoot {
 		return fmt.Errorf("%w: leaves hash to %x, header says %x", ErrSnapshotRootMismatch, got[:8], wantRoot[:8])
 	}
-	if err := s.verifySnapshotDiskLeaves(index, resume); err != nil {
+	if err := s.verifySnapshotDiskLeaves(tree, resume); err != nil {
 		return err
 	}
 	hb, err := json.Marshal(height)

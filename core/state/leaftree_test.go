@@ -164,7 +164,7 @@ func checkApplied(t *testing.T, name string, got *leafTree, merged map[string][3
 		if got.key(i) != k {
 			t.Fatalf("%s: key %d = %q, want %q", name, i, got.key(i), k)
 		}
-		if got.dig[i] != leafDigest(k, merged[k]) {
+		if got.digest(i) != leafDigest(k, merged[k]) {
 			t.Fatalf("%s: digest %d is stale", name, i)
 		}
 	}

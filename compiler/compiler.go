@@ -77,6 +77,9 @@ func CompileContext(ctx context.Context, src string) (*Contract, error) {
 
 	out := &Contract{Name: node.name, Bytecode: code}
 	for _, fn := range node.funcs {
+		if fn.isInternal {
+			continue
+		}
 		sig := signature(fn)
 		f := ABIFunction{Name: fn.name, Signature: sig, Selector: FunctionSelector(sig)}
 		for _, p := range fn.params {
@@ -167,6 +170,9 @@ func check(c *contractNode) error {
 	}
 	funcs := map[string]bool{}
 	for _, fn := range c.funcs {
+		if fn.name == "qrc20Transfer" || fn.name == "qrc20Balance" {
+			return fmt.Errorf("%s is a reserved native asset operation", fn.name)
+		}
 		if funcs[signature(fn)] {
 			return fmt.Errorf("duplicate function %q", signature(fn))
 		}

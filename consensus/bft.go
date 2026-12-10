@@ -414,7 +414,7 @@ type BFTConfig struct {
 	// RoundsV1 reports whether two-phase BFT is active at height. nil keeps
 	// the pre-fork single-vote path.
 	RoundsV1 func(height uint64) bool
-	// ValidatorHardeningV1 enforces the vote types of the consensus mode at height.
+	// ValidatorHardeningV1 enforces vote types when strict certificates activate.
 	ValidatorHardeningV1 func(height uint64) bool
 	// BroadcastRoundChange sends an authenticated round-change. nil (tests)
 	// still records the local message so a solo validator can form a QC.

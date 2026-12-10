@@ -262,6 +262,10 @@ func TestReconcileSnapshotAtStartupUsesStoredRules(t *testing.T) {
 	head.Header.Height = height
 	head.Header.ChainID = "snapshot-restart-net"
 	head.Header.GenesisHash = genesis
+	head.Header.ReceiptRoot, err = types.ReceiptRoot(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	head.Hash, err = head.ComputeVotedHash()
 	if err != nil {
 		t.Fatal(err)
@@ -300,12 +304,21 @@ func TestReconcileSnapshotAtStartupUsesStoredRules(t *testing.T) {
 	schedule := forks.Schedule{
 		forks.GenesisHashV1: 1, forks.ModuleRevertV1: 1, forks.ModulesV2: 1,
 		forks.ValidatorsV1: 1, forks.MultiValidator: 1, forks.ValidatorsAdmissionV1: 1,
-		forks.ValidatorsHardeningV1: height,
+		forks.ValidatorsHardeningV1: height, forks.ReceiptRootV1: height,
 	}
-	if err := storeForkSchedule(sdb, schedule); err != nil {
-		t.Fatal(err)
+	recoverWithSchedule := func(allowRetry bool) error {
+		t.Helper()
+		if err := storeForkSchedule(sdb, schedule); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := loadForkSchedule("", sdb, false, forkPolicy{Head: height})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ex.SetForks(loaded)
+		return reconcileSnapshotImportAtStartup(ex, allowRetry)
 	}
-	if err := reconcileSnapshotImportAtStartup(ex, sdb, true); err == nil || !strings.Contains(err.Error(), "requires a quorum certificate") {
+	if err := recoverWithSchedule(true); err == nil || !strings.Contains(err.Error(), "requires a quorum certificate") {
 		t.Fatalf("post-fork startup recovery = %v, want a missing certificate error", err)
 	}
 	if !ex.HasIncompleteSnapshotImport() || !sdb.IsFresh() {
@@ -313,12 +326,9 @@ func TestReconcileSnapshotAtStartupUsesStoredRules(t *testing.T) {
 	}
 
 	// At the same checkpoint before activation, the legacy marker remains
-	// usable. The restore happens before startup adopts its non-default ID.
+	// usable, with the receipt commitment still required.
 	schedule[forks.ValidatorsHardeningV1] = height + 1
-	if err := storeForkSchedule(sdb, schedule); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconcileSnapshotImportAtStartup(ex, sdb, false); err != nil {
+	if err := recoverWithSchedule(false); err != nil {
 		t.Fatalf("pre-fork startup recovery: %v", err)
 	}
 	restored, err := ex.LatestBlock()

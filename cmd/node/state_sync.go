@@ -82,20 +82,9 @@ func nodeReadyStatus(ex *block.Executor, sdb *state.StateDB, syncer *network.Syn
 	return st
 }
 
-// reconcileSnapshotImportAtStartup runs ReconcileSnapshotImport. A retryable
-// incomplete import is not fatal when allowRetry is set (--state-sync), so
-// the normal retry path can repair a legacy interrupted import.
-func reconcileSnapshotImportAtStartup(ex *block.Executor, stateDB *state.StateDB, allowRetry bool) error {
-	if ex.HasIncompleteSnapshotImport() {
-		schedule, _, err := readStoredForkSchedule(stateDB)
-		if err != nil {
-			return err
-		}
-		if err := schedule.Validate(); err != nil {
-			return fmt.Errorf("snapshot import recovery: stored fork schedule: %w", err)
-		}
-		ex.SetForks(schedule)
-	}
+// reconcileSnapshotImportAtStartup uses the installed fork schedule and chain
+// pins. With --state-sync, a retryable import can request missing evidence.
+func reconcileSnapshotImportAtStartup(ex *block.Executor, allowRetry bool) error {
 	return classifyReconcileStartupError(ex.ReconcileSnapshotImport(), allowRetry)
 }
 
@@ -218,6 +207,10 @@ func fetchPeerGenesis(peerURL string, policy genesisPolicy) (*genesiscfg.Genesis
 
 // stateSyncDeps is what runStateSync needs from the node.
 type stateSyncDeps struct {
+	checkpointDir   string
+	checkpoint      *[32]byte
+	checkpointVotes *[32]byte
+	checkpointLimit int64
 	// genesisPrepared is true when main already ran prepareStateSyncGenesis
 	// from a local --genesis; otherwise the document is fetched from peers.
 	genesisPrepared bool
@@ -268,6 +261,12 @@ func runStateSync(ctx context.Context, d stateSyncDeps) error {
 		}
 	}
 
+	if d.checkpoint != nil {
+		if d.checkpointVotes == nil {
+			return errors.New("missing checkpoint certificate pin")
+		}
+		return d.executor.ImportPinnedCheckpoint(d.checkpointDir, *d.checkpoint, *d.checkpointVotes, d.checkpointLimit)
+	}
 	for {
 		height, missing, err := d.executor.MissingAppliedSnapshotHead()
 		if err != nil {

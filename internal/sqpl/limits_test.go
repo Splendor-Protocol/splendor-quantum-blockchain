@@ -234,7 +234,7 @@ func TestGatewayConcurrencyQuotaAndRequestSize(t *testing.T) {
 	}))
 	t.Cleanup(node.Close)
 	limits := DefaultLimits()
-	limits.Concurrency, limits.Requests, limits.RequestBytes = 1, 3, 512
+	limits.Concurrency, limits.Requests, limits.RequestBytes = 1, 3, 2048 // includes the X-Wing encapsulation
 	limits.Timeout = 750 * time.Millisecond
 	h, err := NewGateway(GatewayConfig{RPCOrigin: node.URL, TargetAuthority: testAuthority, RelayName: testRelayName,
 		Limits: limits, Keys: []GatewayKey{key}})
