@@ -198,10 +198,11 @@ type cachedIdentity struct {
 // operator name each peer's key up front. A pin that is present is always
 // enforced, required or not — a mismatch is a rejection either way.
 type IdentityCache struct {
-	mu     sync.RWMutex
-	docs   map[string]cachedIdentity // peer URL → document
-	pinned map[string][]byte         // peer URL → pinned node pubkey
-	client *http.Client
+	mu         sync.RWMutex
+	docs       map[string]cachedIdentity // peer URL → document
+	configured map[string][]byte         // operator-supplied, separate from first-contact pins
+	pinned     map[string][]byte         // peer URL → pinned node pubkey
+	client     *http.Client
 
 	// requirePins turns trust-on-first-use off entirely: a peer with no
 	// operator-supplied pin is refused instead of being pinned to whatever it
@@ -286,9 +287,10 @@ func canonicalPeerURL(raw string) string {
 // NewIdentityCache creates an identity cache.
 func NewIdentityCache() *IdentityCache {
 	return &IdentityCache{
-		docs:   make(map[string]cachedIdentity),
-		pinned: make(map[string][]byte),
-		warned: make(map[string]struct{}),
+		docs:       make(map[string]cachedIdentity),
+		configured: make(map[string][]byte),
+		pinned:     make(map[string][]byte),
+		warned:     make(map[string]struct{}),
 		client: &http.Client{
 			Timeout:       5 * time.Second,
 			CheckRedirect: noRedirect,
@@ -312,7 +314,11 @@ func (c *IdentityCache) Pin(peerURL string, nodePubKey []byte) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.pinned[canonicalPeerURL(peerURL)] = nodePubKey
+	peerURL = canonicalPeerURL(peerURL)
+	key := append([]byte(nil), nodePubKey...)
+	c.pinned[peerURL] = key
+	c.configured[peerURL] = key
+	delete(c.docs, peerURL)
 	return nil
 }
 
@@ -412,6 +418,7 @@ func (c *IdentityCache) Get(peerURL string) (*IdentityDocument, error) {
 	c.mu.RLock()
 	entry, ok := c.docs[peerURL]
 	pin := c.pinned[peerURL]
+	operatorPin := c.configured[peerURL]
 	requirePins := c.requirePins
 	c.mu.RUnlock()
 
@@ -419,7 +426,7 @@ func (c *IdentityCache) Get(peerURL string) (*IdentityDocument, error) {
 	// point where a peer identity becomes trusted — every sealed path (block
 	// push, announce, catch-up query) reaches the network through here — so
 	// enforcing anywhere else would leave a way in.
-	if requirePins && len(pin) == 0 {
+	if requirePins && len(operatorPin) == 0 {
 		c.warnUnpinned(peerURL)
 		// Say exactly how to obtain the value. %s serves node_pubkey as BASE64,
 		// not hex, so an operator told only to "supply the pubkey hex" copies the
@@ -453,6 +460,10 @@ func (c *IdentityCache) Get(peerURL string) (*IdentityDocument, error) {
 	}
 
 	c.mu.Lock()
+	if expected := c.pinned[peerURL]; len(expected) != 0 && !bytes.Equal(expected, doc.NodePubKey) {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("%w: identity changed during refresh", ErrPeerNotPinned)
+	}
 	if len(c.pinned[peerURL]) == 0 {
 		// Trust on first use, then hold the peer to it. Unreachable while pins
 		// are required — that check above returns before any fetch. Keyed on
@@ -510,6 +521,16 @@ func (c *IdentityCache) SendSealed(peerURL, token, kind string, body []byte) err
 		return err
 	}
 
+	if token != "" {
+		// Public messages authenticate themselves. Even privileged messages
+		// may carry a credential only to an explicitly configured identity.
+		c.mu.RLock()
+		trusted := bytes.Equal(c.configured[peerURL], doc.NodePubKey) && len(c.configured[peerURL]) > 0
+		c.mu.RUnlock()
+		if !trusted || (kind != KindBlock && kind != KindAnnounce) {
+			token = ""
+		}
+	}
 	payload, err := json.Marshal(SealedRequest{Token: token, Kind: kind, Body: body})
 	if err != nil {
 		return fmt.Errorf("marshal sealed request: %w", err)

@@ -68,6 +68,49 @@ func TestSnapshotDownloadRoundTripAndResume(t *testing.T) {
 	}
 }
 
+func TestReadOnlyArchiveStagesRecoverableCopy(t *testing.T) {
+	dir := t.TempDir()
+	input, err := OpenSnapshotDownload(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaves := testDownloadLeaves()
+	head := &types.Block{Header: types.BlockHeader{Height: 8, StateRoot: SnapshotRoot(leaves), ChainID: "local"}, Hash: [32]byte{1}}
+	if err := input.AcceptHead(head, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := input.AppendPage(leaves, nil, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := OpenSnapshotArchive(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if archive.SetSession("second") == nil || archive.Remove() == nil {
+		t.Fatal("archive accepted a modification")
+	}
+	if _, err := archive.StageArchive(dir); err == nil {
+		t.Fatal("overlapping staging paths")
+	}
+	dest := filepath.Join(t.TempDir(), "stage")
+	stage, err := archive.StageArchive(dest)
+	if err != nil || stage.BlockHash() != head.Hash {
+		t.Fatalf("stage: %v", err)
+	}
+	if err := os.Rename(dir, dir+"-unmounted"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Rename(dir+"-unmounted", dir); err != nil {
+			t.Error(err)
+		}
+	})
+	reopened, err := OpenSnapshotDownload(dest, 1<<20)
+	if err != nil || !reopened.Done() || reopened.VerifyRoot() != nil {
+		t.Fatalf("recovery evidence: %v", err)
+	}
+}
+
 func TestSnapshotDownloadRefusesDifferentHead(t *testing.T) {
 	dir := t.TempDir()
 	leaves := testDownloadLeaves()

@@ -531,6 +531,16 @@ func (s *StateDB) GetAccount(addr qcrypto.Address) (*types.Account, error) {
 	return &acc, nil
 }
 
+// CommittedIndexSize reports the number of persisted leaves and total key bytes.
+func (s *StateDB) CommittedIndexSize() (int, uint64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.committed == nil {
+		return 0, 0
+	}
+	return s.committed.size(), s.committed.keySize
+}
+
 // CommittedAccount reads the account from committed state only (the durable
 // LevelDB leaf set), ignoring the pending overlay. RPC responses that also carry
 // a committed root/height must use this instead of GetAccount, so a speculative
@@ -1309,7 +1319,7 @@ func (s *StateDB) AccountProofContext(ctx context.Context, addr qcrypto.Address)
 		Address:      addr,
 		LeafKey:      targetKey,
 		LeafPreimage: append([]byte(nil), preimage...),
-		LeafHash:     tree.dig[idx],
+		LeafHash:     tree.digest(idx),
 		Steps:        steps,
 		Root:         tree.root,
 		Height:       height,

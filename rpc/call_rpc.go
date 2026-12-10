@@ -306,6 +306,7 @@ func newVMEngine(sim *state.StateDB, executor *block.Executor) *vm.Engine {
 	e := vm.NewEngine(sim)
 	if executor != nil {
 		schedule := executor.Forks()
+		e.SetNativeAssetRules(func(h uint64) bool { return schedule.Active(forks.VMNativeAssetsV1, h) })
 		e.SetGasRules(func(h uint64) bool { return schedule.Active(forks.VMGasV1, h) })
 		e.SetCallRules(func(h uint64) bool { return schedule.Active(forks.VMCallV1, h) })
 	}

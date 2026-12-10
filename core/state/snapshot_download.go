@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -67,10 +68,12 @@ type SnapshotDownloadProgress struct {
 // chunked snapshot: pages are appended as JSONL, progress is fsynced after
 // each page, and a crash can resume from AfterKey under the same head.
 type SnapshotDownload struct {
-	dir      string
-	maxBytes int64
-	progress SnapshotDownloadProgress
-	head     *types.Block
+	dir          string
+	maxBytes     int64
+	progress     SnapshotDownloadProgress
+	head         *types.Block
+	leavesHasher hash.Hash
+	readOnly     bool
 }
 
 // OpenSnapshotDownload creates or reopens dir. maxBytes <= 0 uses
@@ -86,8 +89,8 @@ func OpenSnapshotDownload(dir string, maxBytes int64) (*SnapshotDownload, error)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("state: create snapshot download dir: %w", err)
 	}
-	d := &SnapshotDownload{dir: dir, maxBytes: maxBytes}
-	if err := d.load(); err != nil {
+	d := &SnapshotDownload{dir: dir, maxBytes: maxBytes, leavesHasher: sha3.New256()}
+	if err := d.load(false); err != nil {
 		return nil, err
 	}
 	return d, nil
@@ -145,7 +148,33 @@ func (d *SnapshotDownload) leavesPath() string {
 	return filepath.Join(d.dir, snapshotDownloadLeavesFile)
 }
 
-func (d *SnapshotDownload) load() error {
+// OpenSnapshotArchive opens an existing completed export without repairing, creating or deleting files.
+func OpenSnapshotArchive(dir string, maxBytes int64) (*SnapshotDownload, error) {
+	if dir == "" || maxBytes <= 0 {
+		return nil, ErrSnapshotDownloadTooLarge
+	}
+	// Bound control files before parsing. The block limit includes transactions and certificates.
+	for name, cap := range map[string]int64{snapshotDownloadProgressFile: 1 << 20, snapshotDownloadHeadFile: 64 << 20, snapshotDownloadLeavesFile: maxBytes} {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() || info.Size() > cap {
+			return nil, fmt.Errorf("%w: %s", ErrSnapshotDownloadTooLarge, name)
+		}
+	}
+	d := &SnapshotDownload{dir: dir, maxBytes: maxBytes, leavesHasher: sha3.New256()}
+	d.readOnly = true
+	if err := d.load(true); err != nil {
+		return nil, err
+	}
+	if !d.Done() || d.Head() == nil {
+		return nil, ErrSnapshotDownloadIncomplete
+	}
+	return d, nil
+}
+
+func (d *SnapshotDownload) load(readOnly bool) error {
 	raw, err := os.ReadFile(d.progressPath())
 	if os.IsNotExist(err) {
 		return nil
@@ -156,10 +185,13 @@ func (d *SnapshotDownload) load() error {
 	if err := json.Unmarshal(raw, &d.progress); err != nil {
 		return fmt.Errorf("state: decode snapshot download progress: %w", err)
 	}
-	if err := d.repairLeavesFile(); err != nil {
+	if d.progress.LeafBytes < 0 || d.progress.LeafBytes > d.maxBytes || d.progress.LeafFileBytes < 0 {
+		return ErrSnapshotDownloadTooLarge
+	}
+	if err := d.repairLeavesFile(readOnly); err != nil {
 		return err
 	}
-	got, err := hashFileSHA3(d.leavesPath())
+	got, err := d.hashExistingLeaves()
 	if err != nil {
 		return err
 	}
@@ -181,6 +213,9 @@ func (d *SnapshotDownload) load() error {
 	if err := json.Unmarshal(headRaw, &head); err != nil {
 		return fmt.Errorf("state: decode snapshot download head: %w", err)
 	}
+	if head.Header.Height != d.Height() || head.Header.StateRoot != d.StateRoot() || head.Header.ChainID != d.progress.ChainID {
+		return fmt.Errorf("%w: progress differs from the checkpoint header", ErrSnapshotDownloadCorrupt)
+	}
 	if head.Hash != d.progress.BlockHash {
 		return fmt.Errorf("%w: head hash %x != progress %x",
 			ErrSnapshotDownloadCorrupt, head.Hash[:8], d.progress.BlockHash[:8])
@@ -189,7 +224,7 @@ func (d *SnapshotDownload) load() error {
 	return nil
 }
 
-func (d *SnapshotDownload) repairLeavesFile() error {
+func (d *SnapshotDownload) repairLeavesFile(readOnly bool) error {
 	path := d.leavesPath()
 	info, err := os.Stat(path)
 	if os.IsNotExist(err) {
@@ -206,6 +241,9 @@ func (d *SnapshotDownload) repairLeavesFile() error {
 			ErrSnapshotDownloadCorrupt, info.Size(), d.progress.LeafFileBytes)
 	}
 	if info.Size() > d.progress.LeafFileBytes {
+		if readOnly {
+			return fmt.Errorf("%w: archive has an unexpected tail", ErrSnapshotDownloadCorrupt)
+		}
 		// Crash after appending a page and before progress landed: drop the
 		// torn tail so the next page resumes from the last acknowledged cursor.
 		if err := os.Truncate(path, d.progress.LeafFileBytes); err != nil {
@@ -222,6 +260,9 @@ func (d *SnapshotDownload) repairLeavesFile() error {
 // identity is a no-op; a different identity is refused without mutating the
 // store so a failover peer cannot clobber an in-flight transfer.
 func (d *SnapshotDownload) AcceptHead(head *types.Block, height uint64) error {
+	if d.readOnly {
+		return errors.New("state: archive is read-only")
+	}
 	if head == nil {
 		return errors.New("state: snapshot download head is nil")
 	}
@@ -251,6 +292,9 @@ func (d *SnapshotDownload) AcceptHead(head *types.Block, height uint64) error {
 // SetSession records the serving session id (may change after a peer failover
 // starts a new session at the saved cursor).
 func (d *SnapshotDownload) SetSession(sessionID string) error {
+	if d.readOnly {
+		return errors.New("state: archive is read-only")
+	}
 	if d.progress.SessionID == sessionID {
 		return nil
 	}
@@ -261,7 +305,13 @@ func (d *SnapshotDownload) SetSession(sessionID string) error {
 // AppendPage writes verified page leaves to disk and advances the cursor.
 // Leaves whose keys are at or before the persisted cursor are skipped so a
 // restarted session that re-sends an earlier page does not duplicate.
-func (d *SnapshotDownload) AppendPage(leaves []types.StateLeaf, nextKey []byte, done bool, sessionID string) error {
+func (d *SnapshotDownload) AppendPage(leaves []types.StateLeaf, nextKey []byte, done bool, sessionID string) (retErr error) {
+	if d.readOnly {
+		return errors.New("state: archive is read-only")
+	}
+	if d.Done() {
+		return errors.New("state: download is already complete")
+	}
 	if d.head == nil {
 		return errors.New("state: snapshot download AppendPage before AcceptHead")
 	}
@@ -288,12 +338,28 @@ func (d *SnapshotDownload) AppendPage(leaves []types.StateLeaf, nextKey []byte, 
 			ErrSnapshotDownloadTooLarge, d.progress.LeafBytes+addedBytes, d.maxBytes)
 	}
 
-	if _, err := d.appendLeavesJSONL(filtered); err != nil {
-		return err
-	}
-	sum, err := hashFileSHA3(d.leavesPath())
+	// A write can fail on either side of the progress file rename. Reload the
+	// durable cursor and its hash before accepting a retry on this object.
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		recovered, err := OpenSnapshotDownload(d.dir, d.maxBytes)
+		if err != nil {
+			d.readOnly = true
+			retErr = errors.Join(retErr, err)
+			return
+		}
+		*d = *recovered
+	}()
+	data, err := d.appendLeavesJSONL(filtered)
 	if err != nil {
 		return err
+	}
+	_, _ = d.leavesHasher.Write(data)
+	var sum [32]byte
+	if len(data) > 0 || d.progress.LeafFileBytes > 0 {
+		copy(sum[:], d.leavesHasher.Sum(nil))
 	}
 	info, err := os.Stat(d.leavesPath())
 	var fileBytes int64
@@ -319,9 +385,6 @@ func (d *SnapshotDownload) AppendPage(leaves []types.StateLeaf, nextKey []byte, 
 }
 
 func (d *SnapshotDownload) appendLeavesJSONL(leaves []types.StateLeaf) ([]byte, error) {
-	if len(leaves) == 0 {
-		return nil, nil
-	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	for _, l := range leaves {
@@ -371,9 +434,9 @@ func (d *SnapshotDownload) VerifyRoot() error {
 	if err != nil {
 		return err
 	}
-	if got != d.progress.StateRoot {
+	if got != d.head.Header.StateRoot {
 		return fmt.Errorf("%w: staged leaves hash to %x, head commits to %x",
-			ErrSnapshotRootMismatch, got[:8], d.progress.StateRoot[:8])
+			ErrSnapshotRootMismatch, got[:8], d.head.Header.StateRoot[:8])
 	}
 	return nil
 }
@@ -405,6 +468,9 @@ func (d *SnapshotDownload) Assemble() (*types.StateSnapshot, error) {
 
 // Remove deletes this staging directory.
 func (d *SnapshotDownload) Remove() error {
+	if d.readOnly {
+		return errors.New("state: archive is read-only")
+	}
 	return RemoveSnapshotDownload(d.dir)
 }
 
@@ -416,6 +482,9 @@ func (d *SnapshotDownload) Remove() error {
 // flight, and must be adopted or removed by the importer, never silently
 // overwritten.
 func (d *SnapshotDownload) Reset() error {
+	if d.readOnly {
+		return errors.New("state: archive is read-only")
+	}
 	if d.Done() {
 		return fmt.Errorf("state: refusing to reset a completed snapshot download")
 	}
@@ -433,13 +502,14 @@ func (d *SnapshotDownload) Reset() error {
 		return fmt.Errorf("state: recreate snapshot download dir: %w", err)
 	}
 	d.progress = SnapshotDownloadProgress{}
+	d.leavesHasher = sha3.New256()
 	d.head = nil
 	return nil
 }
 
-func hashFileSHA3(path string) ([32]byte, error) {
+func (d *SnapshotDownload) hashExistingLeaves() ([32]byte, error) {
 	var zero [32]byte
-	f, err := os.Open(path)
+	f, err := os.Open(d.leavesPath())
 	if os.IsNotExist(err) {
 		return zero, nil
 	}
@@ -447,20 +517,77 @@ func hashFileSHA3(path string) ([32]byte, error) {
 		return zero, err
 	}
 	defer f.Close()
-	h := sha3.New256()
-	if _, err := io.Copy(h, f); err != nil {
+	d.leavesHasher.Reset()
+	size, err := io.Copy(d.leavesHasher, f)
+	if err != nil || size == 0 {
 		return zero, err
 	}
 	var out [32]byte
-	copy(out[:], h.Sum(nil))
+	copy(out[:], d.leavesHasher.Sum(nil))
 	return out, nil
 }
 
 // SnapshotRootJSONL is SnapshotRoot over a JSONL leaf file.
 func SnapshotRootJSONL(path string) ([32]byte, error) {
-	index := make(map[string][32]byte)
+	// Chunk exports are in LevelDB key order. Fold completed pairs while
+	// streaming so verification needs one digest per tree level.
+	var frontier [64][32]byte
+	var count uint64
+	var prev []byte
 	err := forEachLeafJSONL(path, func(l types.StateLeaf) error {
 		if len(l.Key) == 0 {
+			return errors.New("state: snapshot carries an empty key")
+		}
+		if prev != nil && bytes.Compare(prev, l.Key) >= 0 {
+			return errUnorderedSnapshot
+		}
+		prev = append(prev[:0], l.Key...)
+		h := leafDigest(string(l.Key), qcrypto.Hash32(l.Value))
+		depth := 0
+		for bits := count; bits&1 != 0; bits >>= 1 {
+			h = internalHash(frontier[depth], h)
+			depth++
+		}
+		frontier[depth] = h
+		count++
+		return nil
+	})
+	if errors.Is(err, errUnorderedSnapshot) {
+		tree, err := unorderedSnapshotTree(path)
+		if err != nil {
+			return [32]byte{}, err
+		}
+		return tree.root, nil
+	}
+	if err != nil {
+		return [32]byte{}, err
+	}
+	if count == 0 {
+		return stateEmptyRoot, nil
+	}
+	var root [32]byte
+	present := false
+	for depth := 0; count != 0; depth++ {
+		if count&1 != 0 {
+			if present {
+				root = internalHash(frontier[depth], root)
+			} else {
+				root = frontier[depth]
+				present = true
+			}
+		}
+		count >>= 1
+	}
+	return root, nil
+}
+
+var errUnorderedSnapshot = errors.New("snapshot keys are not in canonical order")
+
+// Historical local snapshots could contain an unsorted leaf list.
+func unorderedSnapshotTree(path string) (*leafTree, error) {
+	index := make(map[string][32]byte)
+	err := forEachLeafJSONL(path, func(l types.StateLeaf) error {
+		if len(l.Key) == 0 || bytes.HasPrefix(l.Key, []byte(prefixMeta)) {
 			return errors.New("state: snapshot carries an empty key")
 		}
 		if _, dup := index[string(l.Key)]; dup {
@@ -470,9 +597,9 @@ func SnapshotRootJSONL(path string) ([32]byte, error) {
 		return nil
 	})
 	if err != nil {
-		return [32]byte{}, err
+		return nil, err
 	}
-	return merkleRoot(index), nil
+	return leafTreeFromIndex(index)
 }
 
 func forEachLeafJSONL(path string, fn func(types.StateLeaf) error) error {
@@ -531,32 +658,30 @@ func (s *StateDB) importSnapshotJSONL(path string, height uint64, wantRoot [32]b
 		return ErrStateNotFresh
 	}
 
-	// Pass 1 — verify. Build the leaf-hash index (32 bytes per leaf, plus the
-	// leaf key string the map indexes by) and check the root. No leaf VALUES
-	// are retained: the memory is bounded by the hash index, not by the
-	// snapshot's value bytes.
-	index := make(map[string][32]byte)
-	if err := forEachLeafJSONL(path, func(l types.StateLeaf) error {
-		if len(l.Key) == 0 {
-			return errors.New("state: snapshot carries an empty key")
+	// Build an immutable sorted index directly from the export. Preserve the
+	// historical unordered-file format without paying for a map on normal imports.
+	var builder leafTreeBuilder
+	err := forEachLeafJSONL(path, func(l types.StateLeaf) error {
+		if len(l.Key) == 0 || bytes.HasPrefix(l.Key, []byte(prefixMeta)) {
+			return errors.New("state: invalid snapshot leaf key")
 		}
-		if bytes.HasPrefix(l.Key, []byte(prefixMeta)) {
-			return fmt.Errorf("state: snapshot carries node-local key %q", l.Key)
+		if len(builder.offs) > 1 && bytes.Compare(builder.arena[builder.offs[len(builder.offs)-2]:], l.Key) >= 0 {
+			return errUnorderedSnapshot
 		}
-		if _, dup := index[string(l.Key)]; dup {
-			return fmt.Errorf("state: snapshot carries key %q twice", l.Key)
-		}
-		index[string(l.Key)] = qcrypto.Hash32(l.Value)
-		return nil
-	}); err != nil {
-		return err
+		return builder.add(l.Key, leafDigest(string(l.Key), qcrypto.Hash32(l.Value)))
+	})
+	var tree *leafTree
+	if errors.Is(err, errUnorderedSnapshot) {
+		builder = leafTreeBuilder{}
+		tree, err = unorderedSnapshotTree(path)
+	} else if err == nil {
+		tree = builder.build()
 	}
-	if len(index) == 0 {
-		return errors.New("state snapshot carries no leaves")
-	}
-	tree, err := leafTreeFromIndex(index)
 	if err != nil {
 		return err
+	}
+	if tree.size() == 0 {
+		return errors.New("state snapshot carries no leaves")
 	}
 	if got := tree.root; got != wantRoot {
 		return fmt.Errorf("%w: leaves hash to %x, header says %x", ErrSnapshotRootMismatch, got[:8], wantRoot[:8])
@@ -586,13 +711,31 @@ func (s *StateDB) importSnapshotJSONL(path string, height uint64, wantRoot [32]b
 		batchBytes = 0
 		return nil
 	}
+	published := 0
+	var seen []byte // allocate only for an unordered input
 	if err := forEachLeafJSONL(path, func(l types.StateLeaf) error {
-		// The file is a local staging artifact, but re-check each value against
-		// the pass-1 index so a mutation between passes cannot publish data the
-		// root never committed to.
-		if qcrypto.Hash32(l.Value) != index[string(l.Key)] {
+		if published >= tree.size() || bytes.HasPrefix(l.Key, []byte(prefixMeta)) {
+			return errors.New("state: snapshot changed during import")
+		}
+		i := published
+		if seen != nil || !bytes.Equal(l.Key, tree.keyBytes(i)) {
+			if seen == nil {
+				seen = make([]byte, (tree.size()+7)/8)
+				for k := 0; k < published; k++ {
+					seen[k/8] |= 1 << uint(k%8)
+				}
+			}
+			var ok bool
+			i, ok = tree.find(string(l.Key))
+			if !ok || seen[i/8]&(1<<uint(i%8)) != 0 {
+				return errors.New("state: unknown or duplicate snapshot import key")
+			}
+			seen[i/8] |= 1 << uint(i%8)
+		}
+		if leafDigest(string(l.Key), qcrypto.Hash32(l.Value)) != tree.digest(i) {
 			return fmt.Errorf("state: snapshot changed during import at key %q", l.Key)
 		}
+		published++
 		batch.Put(l.Key, l.Value)
 		n++
 		batchBytes += len(l.Key) + len(l.Value)
@@ -602,6 +745,9 @@ func (s *StateDB) importSnapshotJSONL(path string, height uint64, wantRoot [32]b
 		return nil
 	}); err != nil {
 		return err
+	}
+	if published != tree.size() {
+		return errors.New("state: snapshot was truncated during import")
 	}
 	hb, err := json.Marshal(height)
 	if err != nil {

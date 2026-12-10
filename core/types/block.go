@@ -28,11 +28,12 @@ type BlockHeader struct {
 	// SHA3-256 Merkle root of all transactions in this block.
 	TxMerkleRoot [32]byte `json:"tx_merkle_root"`
 
-	// State commitment after applying this block: a flat SHA3-256 hash over the
-	// sorted set of account records (NOT a Sparse Merkle Tree — an SMT is future
-	// work). NOTE: this covers accounts only; contract code and storage slots are
-	// not yet included in the commitment.
+	// Merkle commitment over the sorted consensus state after executing this block,
+	// including accounts, bytecode, contract storage and payment records.
 	StateRoot [32]byte `json:"state_root"`
+
+	// ReceiptRoot is absent from historical headers and commits the ordered outcomes after activation.
+	ReceiptRoot [32]byte `json:"receipt_root,omitzero"`
 
 	// Address of the validator that produced this block.
 	ValidatorAddr qcrypto.Address `json:"validator_addr"`

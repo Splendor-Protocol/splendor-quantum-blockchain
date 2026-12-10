@@ -36,6 +36,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	rpcOrigin := flags.String("rpc-origin", "", "fixed devnet node origin over HTTPS or loopback HTTP")
 	rpcCA := flags.String("rpc-ca", "", "node CA in PEM format (defaults to system roots)")
 	authority := flags.String("target-authority", "", "expected HTTPS authority inside private RPC requests")
+	requireHybrid := flags.Bool("require-hybrid", false, "Require X-Wing for every OHTTP key")
 	keyFile := flags.String("keys", "", "gateway OHTTP private key file")
 	replayDir := flags.String("replay-dir", "", "private replay database directory (enables submission)")
 	replayCapacity := flags.Int("replay-capacity", 100000, "maximum retained submission envelopes")
@@ -67,7 +68,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		defer func() { _ = replay.Close() }()
 	}
 	h, err := sqpl.NewGateway(sqpl.GatewayConfig{RPCOrigin: *rpcOrigin, TargetAuthority: *authority,
-		RelayName: *relayName, NodeRoots: nodeRoots, Keys: keys, Replay: replay, Limits: *limits})
+		RelayName: *relayName, NodeRoots: nodeRoots, Keys: keys, RequireHybrid: *requireHybrid, Replay: replay, Limits: *limits})
 	if err != nil {
 		return err
 	}
@@ -76,6 +77,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 
 func keygen(args []string, out io.Writer) error {
 	flags := flag.NewFlagSet("sqpl-gateway keygen", flag.ContinueOnError)
+	kem := flags.String("kem", sqpl.HybridKEM, "OHTTP KEM: xwing or x25519")
 	id := flags.Uint("id", 256, "unused key identifier (0–255)")
 	expires := flags.String("expires", "", "public expiry in RFC3339 format")
 	path := flags.String("out", "", "new private key file")
@@ -89,7 +91,7 @@ func keygen(args []string, out io.Writer) error {
 	if err != nil {
 		return errors.New("key expiry must be an RFC3339 timestamp")
 	}
-	private, public, err := sqpl.GenerateKey(uint8(*id), expiry)
+	private, public, err := sqpl.GenerateGatewayKey(uint8(*id), expiry, *kem)
 	if err != nil {
 		return err
 	}

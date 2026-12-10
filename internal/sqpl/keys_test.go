@@ -12,7 +12,7 @@ import (
 
 func TestKeyConfigAndRotation(t *testing.T) {
 	timeout := time.Now().UTC().Truncate(time.Second).Add(time.Hour)
-	first, public, err := GenerateKey(24, timeout)
+	first, public, err := GenerateGatewayKey(24, timeout, LegacyKEM)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,12 +41,40 @@ func TestKeyConfigAndRotation(t *testing.T) {
 		t.Fatal("permissive private key file passed validation")
 	}
 	second := testKey(t, 25, timeout.Add(time.Hour))
+	if second.KEM != HybridKEM {
+		t.Fatal("new keys must default to the hybrid KEM")
+	}
+	first.KEM = "" // historical key files carry the implicit X25519 profile
 	receivers, err := receiversFor([]GatewayKey{first, second})
 	if err != nil || len(receivers) != 2 {
 		t.Fatal("could not load two overlapping keys")
 	}
 	if _, err := receiversFor([]GatewayKey{first, first}); err == nil {
 		t.Fatal("duplicate key IDs passed validation")
+	}
+}
+
+func TestHybridOnlyGateway(t *testing.T) {
+	expiry := time.Now().Add(time.Hour)
+	hybrid, _, err := GenerateGatewayKey(1, expiry, HybridKEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, _, err := GenerateGatewayKey(2, expiry, LegacyKEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := GatewayConfig{RPCOrigin: "https://node.example", TargetAuthority: "wallet.example", RelayName: "relay.example", Limits: DefaultLimits(), Keys: []GatewayKey{hybrid}, RequireHybrid: true}
+	if _, err := NewGateway(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Keys = append(cfg.Keys, legacy)
+	if _, err := NewGateway(cfg); err == nil {
+		t.Fatal("accepted a classical key in hybrid-only mode")
+	}
+	cfg.RequireHybrid = false
+	if _, err := NewGateway(cfg); err != nil {
+		t.Fatal(err)
 	}
 }
 

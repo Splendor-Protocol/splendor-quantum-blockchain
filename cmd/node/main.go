@@ -91,6 +91,10 @@ var (
 	flagPeerPins           []string
 	flagRequirePeerPins    bool
 	flagStateSync          bool
+	flagCheckpointDir      string
+	flagCheckpointHash     string
+	flagCheckpointVotes    string
+	flagCheckpointMaxBytes int64
 	flagClearVoteJournal   bool
 	flagClearVoteJournalAt uint64
 	flagVoteOnly           bool
@@ -157,6 +161,10 @@ No ECDSA. No SHA-256. No conventional cryptography.`,
 	root.Flags().BoolVar(&flagAllowPlaintextP2P, "allow-plaintext-p2p", false, "Accept AND send cleartext peer traffic: registers the plaintext POST /block and /peers/announce routes and permits outbound fallback when a peer serves no sealed transport. Off by default, so the sealed ML-KEM channel is the only way in or out.")
 	root.Flags().StringArrayVar(&flagPeerPins, "peer-pin", nil, "Pin a peer's node identity as URL=PUBKEY_HEX (repeatable). Without a pin, peer identities are trusted on first use — set --require-peer-pins to refuse unpinned peers instead.")
 	root.Flags().BoolVar(&flagRequirePeerPins, "require-peer-pins", false, "Refuse to talk to any peer that has no --peer-pin, instead of trusting its identity on first contact. Governs who this node dials — block push, announce and catch-up pull; inbound blocks stay authenticated by the validator signature and the write-plane token. Recommended once a cluster's peers are known: trust-on-first-use hands the relationship to whoever answers first at bootstrap.")
+	root.Flags().StringVar(&flagCheckpointDir, "state-checkpoint", "", "Directory created by export-checkpoint for an empty or recovering data directory")
+	root.Flags().StringVar(&flagCheckpointHash, "checkpoint-block-hash", "", "Independently verified finalized hash of the exact checkpoint head")
+	root.Flags().StringVar(&flagCheckpointVotes, "checkpoint-votes-hash", "", "Independently verified commitment to the checkpoint head's attached certificate")
+	root.Flags().Int64Var(&flagCheckpointMaxBytes, "checkpoint-max-bytes", state.DefaultMaxSnapshotDiskBytes, "Maximum bytes accepted from a local checkpoint archive")
 	root.Flags().BoolVar(&flagStateSync, "state-sync", false, "Join a chain whose history cannot be replayed. On an empty data dir: take the fork schedule, chain id and minted supply from the pinned genesis document (--genesis, or --peer with --genesis-doc-hash), then import a peer's live state snapshot — its head block authenticated by the genesis validator key — and follow from the next block. Needs --validator-pubkey-hex or --genesis-hash. A --validator may use it too, and needs at least one --peer: it holds production until the snapshot has landed and it has caught up.")
 	root.Flags().BoolVar(&flagClearVoteJournal, "clear-vote-journal", false, "Backup and clear dataDir/vote-journal.json at startup. Ops recovery for a split durable vote-lock after peers are healthy; coordinate across conflicting validators. Misuse can enable conflicting votes if a prior vote already left the node.")
 	root.Flags().Uint64Var(&flagClearVoteJournalAt, "clear-vote-journal-at-height", 0, "Like --clear-vote-journal, but only if the journal's last vote is at this height; refuse to start if it holds a different height (0 disables).")
@@ -182,7 +190,7 @@ No ECDSA. No SHA-256. No conventional cryptography.`,
 		},
 	})
 
-	root.AddCommand(newExportAllocationsCmd())
+	root.AddCommand(newExportAllocationsCmd(), newExportCheckpointCmd())
 
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -329,6 +337,23 @@ func runNode(cmd *cobra.Command, args []string) error {
 				"account yourself — the node cannot verify it.")
 	}
 
+	checkpointPin, err := parsePinnedHash("--checkpoint-block-hash", flagCheckpointHash)
+	if err != nil {
+		return err
+	}
+	checkpointVotes, err := parsePinnedHash("--checkpoint-votes-hash", flagCheckpointVotes)
+	if err != nil {
+		return err
+	}
+	if (flagCheckpointDir != "") != (checkpointPin != nil) || (checkpointVotes != nil) != (checkpointPin != nil) {
+		return errors.New("--state-checkpoint, --checkpoint-block-hash and --checkpoint-votes-hash must be provided together")
+	}
+	if checkpointPin != nil {
+		if *checkpointPin == ([32]byte{}) || *checkpointVotes == ([32]byte{}) || flagCheckpointMaxBytes <= 0 || flagGenesisHashHex == "" || flagGenesisDocHashHex == "" {
+			return errors.New("checkpoint import requires a nonzero checkpoint pin, a positive byte limit, --genesis-hash and --genesis-doc-hash")
+		}
+		flagStateSync = true
+	}
 	if (flagTLSCert == "") != (flagTLSKey == "") {
 		return fmt.Errorf("--tls-cert and --tls-key must be provided together")
 	}
@@ -385,15 +410,6 @@ func runNode(cmd *cobra.Command, args []string) error {
 	} else {
 		executor.WithTxIndex(txIndex)
 		defer txIndex.Close()
-	}
-
-	// A prior --state-sync import that was interrupted mid-flight leaves a
-	// recovery marker on disk; resolve it before anything else touches the
-	// chain or state DB so the node never runs consensus on a half-imported
-	// snapshot. A retryable incomplete import is not fatal when --state-sync
-	// is set: the retry path below can resume. See core/block/state_snapshot.go.
-	if err := reconcileSnapshotImportAtStartup(executor, flagStateSync); err != nil {
-		return err
 	}
 
 	// ── Hook registry ──────────────────────────────────────────────────────
@@ -525,12 +541,60 @@ func runNode(cmd *cobra.Command, args []string) error {
 	// which rules that chain switches to and when. It is installed on the
 	// executor here, before crash recovery below, so a block replayed by
 	// ReconcileState is gated exactly as it was when first applied.
-	headBlock, _ := executor.LatestBlock()
+	headBlock, err := executor.LatestBlock()
+	if err != nil {
+		return fmt.Errorf("read chain head before loading fork schedule: %w", err)
+	}
 	var headHeight uint64
 	if headBlock != nil {
 		headHeight = headBlock.Header.Height
 	}
-	forkSchedule, err := loadForkSchedule(flagGenesisPath, stateDB, headBlock == nil, forkPolicy{
+	pendingAnchor, err := executor.PendingSnapshotAnchor()
+	if err != nil {
+		return fmt.Errorf("read pending snapshot anchor: %w", err)
+	}
+	if pendingAnchor != nil {
+		headHeight = max(headHeight, pendingAnchor.Height)
+		if checkpointPin != nil && (pendingAnchor.BlockHash != *checkpointPin || pendingAnchor.VotesHash == nil || *pendingAnchor.VotesHash != *checkpointVotes) {
+			return errors.New("checkpoint pins differ from the pending snapshot import")
+		}
+	}
+	// Chain id assertion (env fallback), so a container can be told which network
+	// it is on without editing its command line.
+	if flagChainID == "" {
+		flagChainID = os.Getenv("SQC_CHAIN_ID")
+	}
+	if flagChainID != "" {
+		if err := types.SetChainID(flagChainID); err != nil {
+			return fmt.Errorf("--chain-id: %w", err)
+		}
+	}
+	// Snapshot recovery verifies the staged block using this chain's pins and
+	// active rules. An interrupted import may not have written a head yet.
+	if headBlock != nil {
+		if err := establishChainIDFromChain(executor); err != nil {
+			return err
+		}
+	} else if pendingAnchor != nil && flagGenesisPath != "" {
+		doc, err := genesiscfg.LoadFile(flagGenesisPath)
+		if err != nil {
+			return fmt.Errorf("read genesis for snapshot recovery: %w", err)
+		}
+		if err := verifyGenesisDocument(doc, genesisDocPin, flagGenesisPath); err != nil {
+			return err
+		}
+	}
+	if pendingAnchor != nil && pendingAnchor.ChainID != "" {
+		// Peer-only joins have already authenticated this ID before writing the
+		// marker. Explicit configuration and a stored head must agree with it.
+		if (headBlock != nil || flagChainID != "" || flagGenesisPath != "") && pendingAnchor.ChainID != types.ChainID {
+			return fmt.Errorf("pending snapshot chain %q differs from the configured chain %q", pendingAnchor.ChainID, types.ChainID)
+		}
+		if err := types.SetChainID(pendingAnchor.ChainID); err != nil {
+			return fmt.Errorf("pending snapshot chain id: %w", err)
+		}
+	}
+	forkSchedule, err := loadForkSchedule(flagGenesisPath, stateDB, headBlock == nil && pendingAnchor == nil, forkPolicy{
 		Head:           headHeight,
 		AllowExtension: flagAllowForkExtension,
 		DocHash:        genesisDocPin,
@@ -538,7 +602,7 @@ func runNode(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if headBlock != nil {
+	if headBlock != nil || pendingAnchor != nil {
 		if err := requireScheduledGenesis(executor, forkSchedule); err != nil {
 			return err
 		}
@@ -550,15 +614,8 @@ func runNode(cmd *cobra.Command, args []string) error {
 		log.Info().Str("upgrade", name).Uint64("at_height", at).Msg("Scheduled consensus rule change")
 	}
 
-	// Chain id assertion (env fallback), so a container can be told which network
-	// it is on without editing its command line.
-	if flagChainID == "" {
-		flagChainID = os.Getenv("SQC_CHAIN_ID")
-	}
-	if flagChainID != "" {
-		if err := types.ValidateChainID(flagChainID); err != nil {
-			return fmt.Errorf("--chain-id: %w", err)
-		}
+	if err := reconcileSnapshotImportAtStartup(executor, flagStateSync); err != nil {
+		return err
 	}
 
 	// Write-plane token for block ingest + peer announce (env fallback).
@@ -640,10 +697,8 @@ func runNode(cmd *cobra.Command, args []string) error {
 
 	for _, peer := range flagPeers {
 		peerPool.Add(&network.PeerInfo{Addr: peer, LastSeen: time.Now().Unix()})
-		// Validator nodes: add RPC peers to broadcaster so blocks get pushed
-		if flagIsValidator {
-			broadcaster.AddPeer(peer)
-		}
+		// Followers relay signed transactions to their configured upstream peers.
+		broadcaster.AddPeer(peer)
 	}
 	discoverer.Bootstrap(flagPeers)
 	discoverer.Start()
@@ -726,21 +781,12 @@ func runNode(cmd *cobra.Command, args []string) error {
 	}()
 
 	// ── Chain identity ─────────────────────────────────────────────────────
-	// Settle which network this is BEFORE anything reads types.ChainID. On an
-	// empty chain the genesis document decides (applyLocalGenesis, below); on a
-	// chain that already has blocks the blocks themselves decide, because they
-	// were sealed under an id and the executor checks every header against it.
-	// Without this a restarted node would silently fall back to the compiled
-	// default and then reject its own history as "wrong chain id".
-	//
-	// It runs BEFORE crash recovery deliberately. ReconcileState replays the
-	// blocks a crash left behind, and replay checks each header's chain id
-	// against types.ChainID — so recovering first made a node on a non-default
-	// chain validate its own stored blocks against the compiled default and
-	// reject them. Safe in this order: adoption reads only the chain DB, and on
-	// an empty chain (where the document decides instead) recovery is a no-op.
-	if err := establishChainIDFromChain(executor); err != nil {
-		return err
+	// An interrupted import can restore the first head after the initial
+	// identity check. Confirm that head before replaying any further blocks.
+	if headBlock == nil {
+		if err := establishChainIDFromChain(executor); err != nil {
+			return err
+		}
 	}
 
 	// ── Crash recovery ─────────────────────────────────────────────────────
@@ -778,10 +824,17 @@ func runNode(cmd *cobra.Command, args []string) error {
 	var joiningValidator bool
 	latestBlock, _ := executor.LatestBlock()
 	if shouldRunStateSync(flagStateSync, latestBlock, executor.HasIncompleteSnapshotImport()) {
+		if checkpointPin != nil {
+			info, err := os.Stat(filepath.Join(flagCheckpointDir, "progress.json"))
+			if err != nil || !info.Mode().IsRegular() {
+				return errors.New("checkpoint archive progress file is missing")
+			}
+		}
 		if err := validateStateSyncFlags(flagIsValidator, trustedPK, genesisHashPin, flagGenesisPath, flagPeers); err != nil {
 			return err
 		}
 		deps := stateSyncDeps{
+			checkpointDir: flagCheckpointDir, checkpoint: checkpointPin, checkpointVotes: checkpointVotes, checkpointLimit: flagCheckpointMaxBytes,
 			peers:    flagPeers,
 			policy:   genesisPolicy{docHash: genesisDocPin, trustPeer: flagTrustPeerGenesis},
 			stateDB:  stateDB,
@@ -1119,6 +1172,9 @@ func runNode(cmd *cobra.Command, args []string) error {
 	// (readyToPropose refuses until it has a head), so there is no second
 	// producer to create.
 	pullsBlocks := func() bool { return !flagIsValidator || joiningValidator || bftEngine() != nil }
+	if len(flagPeers) > 0 {
+		go retainReplayGenesis(ctx, executor, syncer)
+	}
 	go func() {
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
@@ -1807,6 +1863,11 @@ func loadForkSchedule(genesisPath string, stateDB *state.StateDB, chainEmpty boo
 			// The document changed, so its hash did too. An operator who
 			// pinned one must say "yes, this one" by re-pinning, making a
 			// consensus rule change take two deliberate acts rather than one.
+			// genesis-hash validates the document first, which fills in an
+			// omitted total_supply from its allocations. Apply the same canonicalization.
+			if err := g.Validate(); err != nil {
+				return nil, fmt.Errorf("invalid fork extension document: %w", err)
+			}
 			if got := g.Hash(); got != *policy.DocHash {
 				return nil, fmt.Errorf("--genesis %q hashes to %x but --genesis-doc-hash pins %x — "+
 					"extending the schedule changes the document, so re-pin with "+

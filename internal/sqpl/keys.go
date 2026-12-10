@@ -13,6 +13,7 @@ import (
 )
 
 type GatewayKey struct {
+	KEM        string    `json:"kem,omitempty"`
 	ID         uint8     `json:"key_id"`
 	PrivateKey string    `json:"private_key"`
 	ExpiresAt  time.Time `json:"expires_at"`
@@ -24,10 +25,18 @@ type PublicKeyConfig struct {
 }
 
 func GenerateKey(id uint8, expiresAt time.Time) (GatewayKey, PublicKeyConfig, error) {
+	return GenerateGatewayKey(id, expiresAt, HybridKEM)
+}
+
+func GenerateGatewayKey(id uint8, expiresAt time.Time, name string) (GatewayKey, PublicKeyConfig, error) {
+	k, err := gatewayKEM(name)
+	if err != nil || name == "" {
+		return GatewayKey{}, PublicKeyConfig{}, errors.New("choose xwing or x25519 for a new gateway key")
+	}
 	if !expiresAt.After(time.Now()) {
 		return GatewayKey{}, PublicKeyConfig{}, errors.New("key expiry must be in the future")
 	}
-	public, private, err := pilotKEM.Scheme().GenerateKeyPair()
+	public, private, err := k.Scheme().GenerateKeyPair()
 	if err != nil {
 		return GatewayKey{}, PublicKeyConfig{}, err
 	}
@@ -39,7 +48,7 @@ func GenerateKey(id uint8, expiresAt time.Time) (GatewayKey, PublicKeyConfig, er
 	if err != nil {
 		return GatewayKey{}, PublicKeyConfig{}, err
 	}
-	kem, kdf, aead := pilotSuite().Params()
+	kem, kdf, aead := gatewaySuite(k).Params()
 	// Encode one RFC 9458 key configuration followed by one symmetric suite.
 	config := []byte{id}
 	config = binary.BigEndian.AppendUint16(config, uint16(kem))
@@ -49,7 +58,7 @@ func GenerateKey(id uint8, expiresAt time.Time) (GatewayKey, PublicKeyConfig, er
 	config = binary.BigEndian.AppendUint16(config, uint16(aead))
 	collection := binary.BigEndian.AppendUint16(nil, uint16(len(config)))
 	collection = append(collection, config...)
-	return GatewayKey{ID: id, PrivateKey: hex.EncodeToString(secret), ExpiresAt: expiresAt},
+	return GatewayKey{KEM: name, ID: id, PrivateKey: hex.EncodeToString(secret), ExpiresAt: expiresAt},
 		PublicKeyConfig{Keys: hex.EncodeToString(collection), ExpiresAt: expiresAt}, nil
 }
 
@@ -100,16 +109,20 @@ func receiversFor(keys []GatewayKey) (map[uint8]keyReceiver, error) {
 		if _, exists := receivers[key.ID]; exists || key.ExpiresAt.IsZero() {
 			return nil, errors.New("gateway keys require unique IDs and expiry times")
 		}
+		k, err := gatewayKEM(key.KEM)
+		if err != nil {
+			return nil, err
+		}
 		raw, err := hex.DecodeString(key.PrivateKey)
-		if err != nil || len(raw) != pilotKEM.Scheme().PrivateKeySize() {
+		if err != nil || len(raw) != k.Scheme().PrivateKeySize() {
 			return nil, errors.New("invalid gateway private key")
 		}
-		private, err := pilotKey(raw)
+		private, err := k.Scheme().UnmarshalBinaryPrivateKey(raw)
 		clear(raw)
 		if err != nil {
 			return nil, errors.New("invalid gateway private key")
 		}
-		receiver, err := twoway.NewRequestReceiver(pilotSuite(), key.ID, private, nil)
+		receiver, err := twoway.NewRequestReceiver(gatewaySuite(k), key.ID, private, nil)
 		if err != nil {
 			return nil, err
 		}

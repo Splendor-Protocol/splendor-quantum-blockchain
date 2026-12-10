@@ -88,9 +88,13 @@ func testTLSServer(t *testing.T, h http.Handler, cert tls.Certificate, clientRoo
 
 func sealRequest(t *testing.T, key GatewayKey, method, target string, content []byte, headers http.Header) ([]byte, *twoway.RequestSealer) {
 	t.Helper()
-	private, err := pilotKey(fromHex(t, key.PrivateKey))
+	k, err := gatewayKEM(key.KEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := k.Scheme().UnmarshalBinaryPrivateKey(fromHex(t, key.PrivateKey))
 	private = must(t, private, err)
-	sender, err := twoway.NewRequestSender(pilotSuite(), key.ID, private.Public(), nil)
+	sender, err := twoway.NewRequestSender(gatewaySuite(k), key.ID, private.Public(), nil)
 	sender = must(t, sender, err)
 	req, err := http.NewRequestWithContext(t.Context(), method, target, bytes.NewReader(content))
 	req = must(t, req, err)

@@ -22,15 +22,22 @@ func TestSnapshotMarkerWriteReadDelete(t *testing.T) {
 		t.Fatalf("fresh executor: readSnapshotMarker = (%v, %v), want (nil, nil)", got, err)
 	}
 
+	votes := [32]byte{0xcc}
 	marker := &snapshotImportMarker{
 		Height:    7,
 		BlockHash: [32]byte{0xaa},
 		StateRoot: [32]byte{0xbb},
+		VotesHash: &votes,
 		ChainID:   "test-chain",
 		Phase:     phaseStarted,
 	}
 	if err := ex.writeSnapshotMarker(marker); err != nil {
 		t.Fatalf("writeSnapshotMarker: %v", err)
+	}
+	anchor, err := ex.PendingSnapshotAnchor()
+	if err != nil || anchor == nil || anchor.Height != marker.Height || anchor.ChainID != marker.ChainID ||
+		anchor.BlockHash != marker.BlockHash || anchor.VotesHash == nil || *anchor.VotesHash != votes {
+		t.Fatalf("pending recovery anchor = %+v, error = %v", anchor, err)
 	}
 	if _, err := os.Stat(ex.snapshotMarkerPath()); err != nil {
 		t.Fatalf("marker file missing after write: %v", err)

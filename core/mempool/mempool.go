@@ -205,19 +205,21 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 	// A nonce below the committed nonce can never execute: the executor demands
 	// tx.Nonce == account.Nonce and an account nonce only advances. Admitting it
 	// would spend a signature verification and a pool slot (until PruneStale)
-	// on a tx the producer will only ever skip, while /tx/submit reports it
-	// accepted. One cheap state read, before the expensive verify. Best-effort
-	// like the balance check below: a state read error defers to the executor.
-	var committed uint64
+	// on a transaction the producer will skip. Use one committed account for
+	// nonce, key and funds so proposed writes cannot affect admission.
+	var account *types.Account
 	protected := policy != nil && policy.account != nil
 	if protected {
-		committed = policy.account.Nonce
+		account = policy.account
 	} else {
-		committed, err = m.state.GetNonce(tx.From)
+		account, err = m.state.CommittedAccount(tx.From)
+		if err != nil {
+			return fmt.Errorf("reading committed sender: %w", err)
+		}
 	}
-	if err == nil && tx.Nonce < committed {
+	if tx.Nonce < account.Nonce {
 		return fmt.Errorf("%w: committed nonce for %s is %d, got %d",
-			ErrNonceTooLow, tx.From.String(), committed, tx.Nonce)
+			ErrNonceTooLow, tx.From.String(), account.Nonce, tx.Nonce)
 	}
 
 	// Reject a duplicate pending (from, nonce): a wallet that reads only the
@@ -269,19 +271,8 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 	}
 
 	// Verify signature
-	var pubKey []byte
-	if protected {
-		pubKey = policy.account.PublicKey
-		if !policy.account.HasPublicKey() {
-			err = types.ErrNoPublicKey
-		}
-	} else {
-		pubKey, err = m.state.GetPublicKey(tx.From)
-	}
-	if err != nil && err != types.ErrNoPublicKey {
-		return fmt.Errorf("state error: %w", err)
-	}
-	if err == types.ErrNoPublicKey {
+	pubKey := account.PublicKey
+	if !account.HasPublicKey() {
 		// First transaction: public key must be in the tx itself
 		if len(tx.PublicKey) != qcrypto.PublicKeySize {
 			return types.ErrNoPublicKey
@@ -295,7 +286,6 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 			return fmt.Errorf("embedded public key does not match from address")
 		}
 		pubKey = tx.PublicKey
-		err = nil
 	}
 
 	if err := tx.VerifySignature(pubKey); err != nil {
@@ -308,18 +298,8 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 		}
 	}
 
-	// Check sender has enough balance (best-effort — definitive check is in executor)
-	var balance *big.Int
-	if protected {
-		balance = policy.account.Balance
-	} else {
-		balance, err = m.state.GetBalance(tx.From)
-	}
-	if err == nil {
-		total := new(big.Int).Add(tx.Amount, tx.Fee)
-		if balance.Cmp(total) < 0 {
-			return types.ErrInsufficientBalance
-		}
+	if account.Balance.Cmp(new(big.Int).Add(tx.Amount, tx.Fee)) < 0 {
+		return types.ErrInsufficientBalance
 	}
 	if policy != nil && (m.state.CommittedView() != policy.state ||
 		vm.RequiresAuthPolicy(policy.call, m.chain.Forks(), policy.context.Height) != protected) {
@@ -598,7 +578,7 @@ func (m *Mempool) PruneStale() int {
 
 	removed := 0
 	for hash, e := range m.txs {
-		if committed, err := m.state.GetNonce(e.tx.From); err == nil && e.tx.Nonce < committed {
+		if committed, err := m.state.CommittedNonce(e.tx.From); err == nil && e.tx.Nonce < committed {
 			m.removeLocked(hash)
 			removed++
 		}

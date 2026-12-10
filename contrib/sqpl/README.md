@@ -74,8 +74,7 @@ Distribute the public artifact through the pilot client's authenticated
 configuration channel. Pin the relay URL, gateway key-config bytes and expiry,
 inner target authority, and expected devnet chain ID in that channel. The
 `ohttp_keys_hex` field encodes the RFC 9458 `application/ohttp-keys` collection.
-Use X25519, HKDF-SHA256 and AES-128-GCM for this pilot. Maintain the existing
-direct SDK and bridge endpoints alongside this opt-in service.
+New keys default to X-Wing, which combines X25519 and ML-KEM-768. The gateway uses HKDF-SHA256 and AES-128-GCM. Set `--require-hybrid` to accept only X-Wing gateway keys. Older records without a KEM field select X25519. Use `keygen --kem x25519` for clients that require that suite during migration. Verify hybrid support in the client before switching its pinned configuration. The regular SDK and bridge endpoints remain available.
 
 For rotation, generate a fresh private key under a different key ID, then add
 its record to the private JSON array. Restart the gateway with both records and

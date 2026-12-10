@@ -272,7 +272,7 @@ describe('waitForConfirmation resilience', () => {
       rpc.waitForConfirmation({
         from,
         nonceBefore: 0,
-        hash: 'deadbeef',
+        hash: 'de'.repeat(32),
         timeoutMs: 5_000,
         pollMs: 10,
       }),
@@ -281,7 +281,7 @@ describe('waitForConfirmation resilience', () => {
     expect(calls).toBeLessThan(30);
   });
 
-  it('falls back to nonce when receipt stays 404', async () => {
+  it('does not confirm from a nonce while the requested receipt stays missing', async () => {
     let receiptHits = 0;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
@@ -300,15 +300,13 @@ describe('waitForConfirmation resilience', () => {
       retries: 0,
       timeoutMs: 200,
     });
-    const out = await rpc.waitForConfirmation({
+    await expect(rpc.waitForConfirmation({
       from,
       nonceBefore: 0,
-      hash: 'cafebabe',
-      timeoutMs: 10_000,
+      hash: 'ca'.repeat(32),
+      timeoutMs: 120,
       pollMs: 5,
-    });
-    expect(out.confirmed).toBe(true);
-    expect(out.nonce).toBe(2);
-    expect(receiptHits).toBeGreaterThanOrEqual(5);
+    })).rejects.toMatchObject({ code: 'TX_NOT_CONFIRMED' });
+    expect(receiptHits).toBeGreaterThan(0);
   });
 });

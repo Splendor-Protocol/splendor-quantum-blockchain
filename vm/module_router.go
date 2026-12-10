@@ -197,7 +197,15 @@ func requireToken(stateDB *state.StateDB, token qcrypto.Address) error {
 // The new v2 actions call requireFork first, so for them the guard is
 // always on.
 func qrc20Token(stateDB *state.StateDB, ctx ModuleContext, token qcrypto.Address) (*QRC20Token, error) {
-	if ctx.Forks.Active(forks.QRC20V2, ctx.Height) {
+	if ctx.Forks.Active(forks.VMNativeAssetsV1, ctx.Height) {
+		policy, err := assetPolicy(stateDB, token)
+		if err != nil {
+			return nil, err
+		}
+		if policy == 0 {
+			return nil, fmt.Errorf("qrc20: %s is not a native QRC-20", token)
+		}
+	} else if ctx.Forks.Active(forks.QRC20V2, ctx.Height) {
 		if err := requireToken(stateDB, token); err != nil {
 			return nil, err
 		}
@@ -208,7 +216,13 @@ func qrc20Token(stateDB *state.StateDB, ctx ModuleContext, token qcrypto.Address
 func dispatchQRC20(stateDB *state.StateDB, ctx ModuleContext, action string, raw json.RawMessage, receipt *types.Receipt) error {
 	caller, nonce := ctx.Caller, ctx.Nonce
 	switch action {
-	case "deploy":
+	case "deploy", "deploy_fixed":
+		fixed := action == "deploy_fixed"
+		if fixed {
+			if err := requireFork(ctx, forks.VMNativeAssetsV1); err != nil {
+				return err
+			}
+		}
 		var p qrc20DeployParams
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return fmt.Errorf("qrc20 deploy: bad params: %w", err)
@@ -231,11 +245,27 @@ func dispatchQRC20(stateDB *state.StateDB, ctx ModuleContext, action string, raw
 				return fmt.Errorf("qrc20 deploy: max_supply: %w", err)
 			}
 		}
+		if fixed {
+			if supply.Sign() == 0 || (p.MaxSupply != "" && maxSupply.Cmp(supply) != 0) {
+				return fmt.Errorf("qrc20 deploy_fixed requires a positive initial supply equal to its cap")
+			}
+			maxSupply = supply
+		}
 		addr, err := DeployQRC20Capped(stateDB, caller, p.Name, p.Symbol, p.Decimals, supply, maxSupply, nonce)
 		if err != nil {
 			return err
 		}
-		markContract(stateDB, addr)
+		if ctx.Forks.Active(forks.VMNativeAssetsV1, ctx.Height) {
+			policy := assetManaged
+			if fixed {
+				policy = assetFixed
+			}
+			if err := registerAsset(stateDB, addr, policy); err != nil {
+				return err
+			}
+		} else {
+			markContract(stateDB, addr)
+		}
 		receipt.ContractAddress = &addr
 		return nil
 
