@@ -1,10 +1,12 @@
 package consensus
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
 
 // An engine whose set is still the retired genesis key (it has not refreshed
@@ -70,5 +72,40 @@ func TestEngineAppliesTheAuthorityAmendmentPerHeight(t *testing.T) {
 	}
 	if k := eng.keyAt(checkpoint+1, retired.Address); k != nil {
 		t.Fatal("keyAt resolved the retired key above the checkpoint")
+	}
+}
+
+// A journal locked above the checkpoint on a block the retired key sealed
+// (a data directory copied from the retired validator) is refused, and so is
+// a lock whose body is missing; the replacement's own lock passes.
+func TestVoteJournalAboveTheCheckpointMustBeTheReplacementSets(t *testing.T) {
+	const checkpoint = 5
+	set, _ := testSet(t, 2)
+	retired, replacement := set[0].Address, set[1].Address
+	authorized := func(h uint64, a qcrypto.Address) bool { return h <= checkpoint || a == replacement }
+	lockOn := func(producer qcrypto.Address, withBody bool) *VoteJournal {
+		j, err := OpenVoteJournal(filepath.Join(t.TempDir(), "vote-journal.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := &types.Block{Header: types.BlockHeader{Height: checkpoint + 1, ValidatorAddr: producer}, Hash: [32]byte{7}}
+		if err := j.Record(b.Header.Height, 0, b.Hash); err != nil {
+			t.Fatal(err)
+		}
+		if withBody {
+			if err := j.SaveProposal(b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return j
+	}
+	if err := lockOn(replacement, true).CheckAuthority(checkpoint, authorized); err != nil {
+		t.Fatalf("the replacement's own lock: %v", err)
+	}
+	if err := lockOn(retired, true).CheckAuthority(checkpoint, authorized); err == nil {
+		t.Fatal("a lock on the retired key's block was accepted")
+	}
+	if err := lockOn(replacement, false).CheckAuthority(checkpoint, authorized); err == nil {
+		t.Fatal("a lock whose body is missing was accepted")
 	}
 }

@@ -12,6 +12,10 @@ import (
 	genesiscfg "github.com/splendor-protocol/splendor-quantum-blockchain/genesis"
 )
 
+// labAuthorityEnv names the lab amendment file. Only a -tags authoritylab
+// binary reads it; any other refuses to start when it is set.
+const labAuthorityEnv = "SQC_AUTHORITY_LAB_FILE"
+
 // authoritySpecs is every amendment this binary may apply: the compiled
 // records, plus a lab profile in a binary built with -tags authoritylab.
 func authoritySpecs() ([]authority.Spec, error) {

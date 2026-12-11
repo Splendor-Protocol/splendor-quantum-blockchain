@@ -1,24 +1,9 @@
 // Package authority holds validator authority amendments: compiled-in,
-// network-specific records that move a running chain from the key that sealed
-// its block 0 to a replacement validator set at a pinned checkpoint height H.
-//
-// The genesis document, block 0 and every block up to and including H stay
-// exactly as they are; nothing in the chain's history is rewritten. The
-// amendment only changes who may seal, vote for and certify the blocks above H:
-//
-//   - heights 1..H follow the chain's historical rules, and the node must hold
-//     exactly the pinned block hash and state root at H;
-//   - from H+1 only the replacement set may propose, vote, certify or be
-//     selected as producer, block H+1 must name the pinned block H as its
-//     parent, and every block needs a quorum certificate even when the set
-//     has a single member;
-//   - the original genesis validator is excluded for good, whatever the
-//     on-chain registry says.
-//
-// An amendment is selected by the chain's identity (its genesis hash, or the
-// original genesis validator key while the genesis hash is not yet known).
-// A matching record with a missing or inconsistent value is a reason to refuse
-// to start, never a reason to fall back to the historical rules.
+// per-network records that move a running chain from the key that sealed its
+// block 0 to a replacement set at a pinned checkpoint height H, without
+// rewriting any history. Up to H the historical rules apply and block H must
+// be the pinned block; above H only the replacement set seals and certifies.
+// A matching record with a missing or inconsistent value stops the node.
 package authority
 
 import (
@@ -384,31 +369,4 @@ func (a *Amendment) Fingerprint() [32]byte {
 		write(m.PublicKey)
 	}
 	return qcrypto.Hash32(buf.Bytes())
-}
-
-// Equal reports whether two amendments carry the same values.
-func (a *Amendment) Equal(b *Amendment) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	if a.Network != b.Network || a.ChainID != b.ChainID || a.GenesisHash != b.GenesisHash ||
-		a.GenesisValidator != b.GenesisValidator || a.Height != b.Height || a.BlockHash != b.BlockHash ||
-		a.StateRoot != b.StateRoot || a.VotesHash != b.VotesHash || len(a.members) != len(b.members) {
-		return false
-	}
-	for i := range a.members {
-		if a.members[i].Address != b.members[i].Address || !bytes.Equal(a.members[i].PublicKey, b.members[i].PublicKey) {
-			return false
-		}
-	}
-	return true
-}
-
-// String is a one-line summary for logs. It names no key material.
-func (a *Amendment) String() string {
-	if a == nil {
-		return "none"
-	}
-	return fmt.Sprintf("%s chain=%s genesis=%x height=%d block=%x root=%x validators=%d",
-		a.Network, a.ChainID, a.GenesisHash[:8], a.Height, a.BlockHash[:8], a.StateRoot[:8], len(a.members))
 }

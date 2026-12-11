@@ -1031,7 +1031,11 @@ func (s *Syncer) pipelineFetchAndApply(ctx context.Context, localH, target uint6
 			cands = s.peersAboveHeight(h - 1)
 		}
 		if len(cands) == 0 {
-			cands = s.pool.Addrs()
+			for _, addr := range s.pool.Addrs() {
+				if !s.isRefused(addr) {
+					cands = append(cands, addr)
+				}
+			}
 		}
 		if len(cands) == 0 {
 			return ""

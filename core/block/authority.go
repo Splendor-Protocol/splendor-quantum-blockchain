@@ -72,8 +72,8 @@ func (e *Executor) WithAuthority(a *authority.Amendment, resolve AuthorityResolv
 	}
 	e.authority.Store(st)
 	if st.amendment != nil {
-		log.Info().Str("amendment", st.amendment.String()).Bool("genesis_confirmed", st.bound).
-			Msg("Validator authority amendment installed: the replacement set alone seals blocks above the checkpoint")
+		log.Info().Str("network", st.amendment.Network).Uint64("checkpoint", st.amendment.Height).Bool("genesis_confirmed", st.bound).
+			Msg("Validator authority amendment installed")
 	}
 	return nil
 }
@@ -137,7 +137,13 @@ func (e *Executor) CheckAuthorityChain(chainID string) error {
 		return err
 	}
 	if a.ChainID != chainID {
-		return fmt.Errorf("authority amendment %s is for chain %q, the genesis document names %q", a.Network, a.ChainID, chainID)
+		err := fmt.Errorf("authority amendment %s is for chain %q, the genesis document names %q", a.Network, a.ChainID, chainID)
+		if st := e.authority.Load(); st != nil {
+			next := *st
+			next.err = err
+			e.authority.Store(&next) // latched: block apply stops and the node shuts down
+		}
+		return err
 	}
 	return nil
 }
@@ -189,7 +195,7 @@ func (e *Executor) currentAuthority() (*authority.Amendment, error) {
 	if next.err != nil {
 		log.Error().Err(next.err).Msg("validator authority amendment: refusing to apply blocks")
 	} else if next.amendment != nil && (st == nil || st.amendment == nil) {
-		log.Info().Str("amendment", next.amendment.String()).
+		log.Info().Str("network", next.amendment.Network).Uint64("checkpoint", next.amendment.Height).
 			Msg("Validator authority amendment installed on learning the genesis hash")
 	}
 	return next.amendment, next.err
@@ -220,16 +226,6 @@ func (e *Executor) ProducerKeyAt(height uint64, addr qcrypto.Address) (key []byt
 		return nil, false
 	}
 	return a.Key(addr), true
-}
-
-// RetiredValidatorAt names the genesis validator an authority amendment has
-// retired at height, or the zero address where none has.
-func (e *Executor) RetiredValidatorAt(height uint64) qcrypto.Address {
-	a, governed, err := e.governingAuthority(height)
-	if err != nil || !governed {
-		return qcrypto.Address{}
-	}
-	return a.GenesisValidator
 }
 
 // authorityVoters is the replacement set as registry records, in the order
@@ -286,18 +282,10 @@ func (e *Executor) verifyAuthorityBlock(b *types.Block, a *authority.Amendment, 
 	return need, nil
 }
 
-// checkAuthorityCheckpoint refuses a block at the checkpoint height that is
-// not the pinned block. Up to H the historical rules apply; this is the one
-// extra condition on them, so a node can never reach H+1 from a history other
-// than the pinned one.
-//
-// It also holds the chain to the record's identity before anything is stored:
-// block 0 must be the record's genesis, sealed by the key it retires, and
-// block 1 must name that genesis. A node that selected the record by the
-// genesis validator key alone can therefore never persist another chain's
-// genesis and later restart without the record. And block H+1 is applied or
-// built only on the complete pinned state: the committed state must be at H
-// with the pinned root.
+// checkAuthorityCheckpoint holds blocks to the record before anything is
+// stored: block 0 is the record's genesis sealed by the retired key, block 1
+// names it, block H is the pinned block, and H+1 is applied or built only on
+// the complete pinned state at H.
 func (e *Executor) checkAuthorityCheckpoint(b *types.Block) error {
 	a, err := e.currentAuthority()
 	if err != nil {
@@ -361,6 +349,10 @@ func (e *Executor) checkSnapshotAuthority(b *types.Block) error {
 	}
 	if a == nil {
 		return nil
+	}
+	if b.Header.Height < a.Height {
+		// Peers still below H will reach it; this is worth a retry.
+		return fmt.Errorf("authority amendment %s: snapshot at %d is below the checkpoint %d", a.Network, b.Header.Height, a.Height)
 	}
 	if votes := types.ComputeQCRoot(b.Votes); b.Header.Height == a.Height && b.Hash == a.BlockHash &&
 		b.Header.StateRoot == a.StateRoot && votes != a.VotesHash {
@@ -428,19 +420,11 @@ func (e *Executor) authorityVerifiedAfter(b *types.Block) []byte {
 	return data
 }
 
-// VerifyAuthorityCheckpoint is the start-up proof an amended chain demands of
-// the local database:
-//
-//   - head below H: nothing to prove yet; block H is checked when it is applied;
-//   - head at or above H: block H is stored, hashes to the pin and commits the
-//     pinned state root, and when the state is at H its root is the pin too;
-//   - head above H: every stored block from H+1 to the head links to its
-//     parent and was sealed and certified by the replacement set, the last one
-//     being the recorded head. Blocks a previous run of this binary already
-//     verified (keyAuthorityVerified) are not checked again. A database that
-//     applied any block above H under the old rules fails here.
-//
-// Call it after ReconcileState and before the node serves or seals.
+// VerifyAuthorityCheckpoint is the start-up proof: when the head is at or
+// above H, block H and the head match the pin, and every stored block above H
+// links to its parent and carries a replacement-set certificate (blocks this
+// binary already verified, per keyAuthorityVerified, are skipped). Call it
+// after ReconcileState and before the node serves or seals.
 func (e *Executor) VerifyAuthorityCheckpoint() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -477,6 +461,9 @@ func (e *Executor) VerifyAuthorityCheckpoint() error {
 		return fail("committed state at the checkpoint has root %x, the pin is %x", committed.Root[:8], a.StateRoot[:8])
 	}
 	if head.Height == a.Height {
+		if head.Hash != fmt.Sprintf("%x", a.BlockHash[:]) {
+			return fail("the recorded head is not the pinned block")
+		}
 		return nil
 	}
 	from, prevHash := a.Height+1, a.BlockHash

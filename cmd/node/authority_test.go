@@ -83,7 +83,7 @@ func TestAuthorityNetworkAssertion(t *testing.T) {
 // A release binary reads compiled amendments only. The lab variable is a
 // reason to refuse, not to ignore.
 func TestReleaseBuildRefusesTheLabProfileVariable(t *testing.T) {
-	t.Setenv(labAuthorityEnv, filepath.Join(t.TempDir(), "lab.json"))
+	t.Setenv(labAuthorityEnv, "") // set, even empty, is refused
 	other := [32]byte{42}
 	if _, err := installAuthority(authorityTestExecutor(t), "", &other, "", nil, ""); err == nil ||
 		!strings.Contains(err.Error(), "authoritylab") {

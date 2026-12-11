@@ -2604,13 +2604,6 @@ type HeadConsensus struct {
 	// QCValidatorSetHeight names the parent state used to verify a hardened
 	// head certificate. It is unknown when this node imported a snapshot head.
 	QCValidatorSetHeight *uint64 `json:"qc_validator_set_height,omitempty"`
-	// AuthorityAmendment and AuthorityHeight name the validator authority
-	// amendment in force and its checkpoint height H, when there is one.
-	// AuthoritySetSize is the size of its replacement set. Above H the head
-	// certificate is judged against that set, not the registry.
-	AuthorityAmendment string `json:"authority_amendment,omitempty"`
-	AuthorityHeight    uint64 `json:"authority_height,omitempty"`
-	AuthoritySetSize   int    `json:"authority_set_size,omitempty"`
 }
 
 // HeadConsensus inspects the stored head certificate. Hardened blocks use the
@@ -2659,26 +2652,24 @@ func (e *Executor) HeadConsensus() HeadConsensus {
 	if a, governed, aerr := e.governingAuthority(tip.Height); aerr != nil {
 		hc.Reason = "authority amendment: " + aerr.Error()
 		return hc
-	} else if a != nil {
-		hc.AuthorityAmendment, hc.AuthorityHeight, hc.AuthoritySetSize = a.Network, a.Height, a.Size()
-		if governed {
-			hc.QuorumRequired = a.Quorum()
-			hc.ValidatorSetHeight = committed.Height
-			if !committed.HeightKnown || committed.Height != hc.Height || committed.Root != head.Header.StateRoot {
-				hc.Reason = "head state has not committed"
-				return hc
-			}
-			if !hc.QCPresent {
-				hc.Reason = "no certificate on head"
-				return hc
-			}
+	} else if governed {
+		// Above an authority checkpoint the head certificate is judged
+		// against the replacement set, not the registry.
+		hc.QuorumRequired = a.Quorum()
+		hc.ValidatorSetHeight = committed.Height
+		switch {
+		case !committed.HeightKnown || committed.Height != hc.Height || committed.Root != head.Header.StateRoot:
+			hc.Reason = "head state has not committed"
+		case !hc.QCPresent:
+			hc.Reason = "no certificate on head"
+		default:
 			if _, err := e.verifyAuthorityBlock(head, a, true); err != nil {
 				hc.Reason = err.Error()
-				return hc
+			} else {
+				hc.QCValid = true
 			}
-			hc.QCValid = true
-			return hc
 		}
+		return hc
 	}
 	if registryErr != nil {
 		hc.Reason = "validator set unreadable: " + registryErr.Error()

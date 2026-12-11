@@ -56,7 +56,6 @@ type Server struct {
 	// the cleartext ingest route; see Config.
 	trustedProducerKey func() []byte
 	lookupProducerKey  network.ProducerKeyLookup
-	producerAuthority  network.ProducerAuthority
 	// consensusMode reports the live producer path; see Config.
 	consensusMode func() string
 	// relayTx passes a transaction this node admitted to its peers; see Config.
@@ -104,9 +103,6 @@ type Config struct {
 	// sealed by someone other than the genesis validator. nil keeps the
 	// single-key rule.
 	LookupProducerKey network.ProducerKeyLookup
-	// ProducerAuthority is the validator authority amendment's producer rule.
-	// nil = no amendment.
-	ProducerAuthority network.ProducerAuthority
 
 	// ConsensusMode reports the producer path this node is ACTUALLY on right
 	// now, read at request time: ConsensusModeSingle, ConsensusModeBFT or
@@ -212,7 +208,6 @@ func New(
 		validatorPK:        cfg.ValidatorPK,
 		trustedProducerKey: cfg.TrustedProducerKey,
 		lookupProducerKey:  cfg.LookupProducerKey,
-		producerAuthority:  cfg.ProducerAuthority,
 		consensusMode:      cfg.ConsensusMode,
 		relayTx:            cfg.RelayTx,
 		peerCount:          cfg.PeerCount,
@@ -524,7 +519,7 @@ func (s *Server) handleIncomingBlock(w http.ResponseWriter, r *http.Request) {
 	if s.trustedProducerKey != nil {
 		trusted = s.trustedProducerKey()
 	}
-	err = network.HandleIncomingBlockAt(body, trusted, s.lookupProducerKey, s.producerAuthority, func(b *types.Block) error {
+	err = network.HandleIncomingBlockAt(body, trusted, s.lookupProducerKey, s.executor.ProducerKeyAt, func(b *types.Block) error {
 		return s.executor.ExecuteBlock(b)
 	})
 	if err != nil {
@@ -601,13 +596,6 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	status["validator_set_height"] = hc.ValidatorSetHeight
 	if hc.QCValidatorSetHeight != nil {
 		status["head_qc_validator_set_height"] = *hc.QCValidatorSetHeight
-	}
-	// Present only on a chain with a validator authority amendment, so the
-	// response shape is unchanged everywhere else.
-	if hc.AuthorityAmendment != "" {
-		status["authority_amendment"] = hc.AuthorityAmendment
-		status["authority_height"] = hc.AuthorityHeight
-		status["authority_set_size"] = hc.AuthoritySetSize
 	}
 	if hc.Reason != "" {
 		status["head_qc_reason"] = hc.Reason

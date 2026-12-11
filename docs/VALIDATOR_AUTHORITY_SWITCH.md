@@ -24,8 +24,9 @@ Snapshots are accepted only at the pinned H.
 3. Fill in the record, build, release.
 4. Every follower runs the release with `--authority-network mainnet` and the
    new peer pin. Each one proves H at start-up or refuses to start.
-5. Start the new validator on a copy of the chain up to H, without the old
-   vote journal (`--clear-vote-journal`). It seals H+1.
+5. Start the new validator on a copy of the chain up to H. If that copy holds
+   the old validator's vote journal, clear it on this first start only
+   (`--clear-vote-journal`); the node refuses a copied lock above H. It seals H+1.
 6. Never run the old key as a validator again.
 
 New nodes join by full replay or from the step 2 archive (`--state-checkpoint`).

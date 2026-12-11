@@ -100,13 +100,6 @@ type AuthPolicyChain interface {
 	GenesisHash() ([32]byte, bool)
 }
 
-// retiredValidatorChain is implemented by a chain that may carry a validator
-// authority amendment: it names the genesis validator retired at height, or
-// the zero address.
-type retiredValidatorChain interface {
-	RetiredValidatorAt(height uint64) qcrypto.Address
-}
-
 type txEntry struct {
 	tx   *types.Transaction
 	hash [32]byte

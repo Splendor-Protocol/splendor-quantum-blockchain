@@ -55,10 +55,6 @@ func (m *MultiValidator) Subscribe(ch chan<- *types.Block) {
 	m.subscribers = append(m.subscribers, ch)
 }
 
-// RefreshSet loads the set for the next height. genesisOnly marks a set the
-// executor fixed exactly (the hardened genesis fallback, or a validator
-// authority amendment's replacement set above its checkpoint): it is used as
-// returned, and never replaced by this node's own key or a lone registrant.
 func (m *MultiValidator) RefreshSet() {
 	active, genesisOnly, err := m.executor.NextVotingValidators()
 	if err != nil {

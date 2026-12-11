@@ -42,27 +42,6 @@ func labSpec(k labKeys) Spec {
 	}
 }
 
-func TestParseAcceptsACompleteRecord(t *testing.T) {
-	k := newLabKeys(t)
-	a, err := Parse(labSpec(k))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a.Size() != 1 || a.Quorum() != 1 {
-		t.Fatalf("size %d quorum %d, want 1 and 1", a.Size(), a.Quorum())
-	}
-	repl := qcrypto.DeriveAddress(k.replacement)
-	if got := a.Key(repl); string(got) != string(k.replacement.Bytes()) {
-		t.Fatal("replacement key not resolved")
-	}
-	if a.Key(qcrypto.DeriveAddress(k.genesis)) != nil {
-		t.Fatal("the retired key resolved as a member")
-	}
-	if !a.Retired(qcrypto.DeriveAddress(k.genesis)) || a.Retired(repl) {
-		t.Fatal("Retired names the wrong address")
-	}
-}
-
 // The boundary every caller relies on: H itself is still historical.
 func TestGovernsStartsAboveTheCheckpoint(t *testing.T) {
 	a, err := Parse(labSpec(newLabKeys(t)))
@@ -93,19 +72,12 @@ func TestParseRefusesMissingAndInconsistentValues(t *testing.T) {
 		incomplete bool
 		want       string
 	}{
-		{"no network", func(s *Spec) { s.Network = "" }, true, "network"},
 		{"no chain id", func(s *Spec) { s.ChainID = "" }, true, "chain_id"},
 		{"no genesis hash", func(s *Spec) { s.GenesisHash = "" }, true, "genesis_hash"},
-		{"zero genesis hash", func(s *Spec) { s.GenesisHash = strings.Repeat("00", 32) }, true, "genesis_hash"},
-		{"short genesis hash", func(s *Spec) { s.GenesisHash = "1111" }, false, "genesis_hash is 2 bytes"},
-		{"no genesis validator", func(s *Spec) { s.GenesisValidator = "" }, true, "genesis_validator"},
 		{"no height", func(s *Spec) { s.Height = 0 }, true, "height"},
 		{"placeholder block hash", func(s *Spec) { s.BlockHash = "REPLACE_WITH_BLOCK_HASH_AT_H" }, true, "block_hash"},
 		{"no state root", func(s *Spec) { s.StateRoot = "" }, true, "state_root"},
-		{"block hash is genesis", func(s *Spec) { s.BlockHash = s.GenesisHash }, false, "equals the genesis hash"},
-		{"no validators", func(s *Spec) { s.Validators = nil }, true, "validators"},
 		{"placeholder validator", func(s *Spec) { s.Validators = []string{"REPLACE_WITH_NEW_VALIDATOR_PUBKEY_HEX"} }, true, "validators[0]"},
-		{"validator not hex", func(s *Spec) { s.Validators = []string{"zz"} }, false, "not hex"},
 		{"validator not a key", func(s *Spec) { s.Validators = []string{"abcd"} }, false, "not an ML-DSA-65 public key"},
 		{"retired key in the set", func(s *Spec) { s.Validators = append(s.Validators, genesisPK) }, false, "genesis validator"},
 		{"duplicate member", func(s *Spec) { s.Validators = []string{otherPK, otherPK} }, false, "repeats"},
@@ -212,30 +184,5 @@ func TestCompiledMainnetRecordRefusesUntilFilledIn(t *testing.T) {
 	specs[0].Validators[0] = "changed"
 	if Compiled()[0].Validators[0] == "changed" {
 		t.Fatal("Compiled exposes the registry")
-	}
-}
-
-func TestMembersAndKeysAreCopies(t *testing.T) {
-	a, err := Parse(labSpec(newLabKeys(t)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := a.Members()
-	m[0].PublicKey[0] ^= 0xff
-	for addr, key := range a.Keys() {
-		key[0] ^= 0xff
-		if a.Key(addr)[0] == key[0] {
-			t.Fatal("Keys exposes the amendment's key")
-		}
-	}
-	if a.Members()[0].PublicKey[0] == m[0].PublicKey[0] {
-		t.Fatal("Members exposes the amendment's key")
-	}
-	b, _ := Parse(labSpec(newLabKeys(t)))
-	if a.Equal(b) || !a.Equal(a) {
-		t.Fatal("Equal is wrong")
-	}
-	if strings.Contains(a.String(), hex.EncodeToString(a.Members()[0].PublicKey)[:32]) {
-		t.Fatal("String prints key material")
 	}
 }

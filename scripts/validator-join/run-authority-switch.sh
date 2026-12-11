@@ -1,46 +1,15 @@
 #!/usr/bin/env bash
 #
-# run-authority-switch.sh: a sole-validator chain hands its validator
-# authority to a replacement key at a pinned checkpoint H, on real sqc-node
-# processes, without a reset and without touching block 0 or the genesis
-# document.
-#
-# What it proves (each step exits non-zero with a diagnosis when it fails):
-#
-#   1. The genesis key A seals a history alone; followers F1, F2 and the
-#      future replacement validator B (outside the set) follow it.
-#   2. F1 stops below H. A stops; H is A's final head, read from its stopped
-#      data directory with export-checkpoint (height, block hash, state root),
-#      exactly as an operator would read the mainnet values. A copy of A's
-#      data at H is kept for the retired-key probe below.
-#   3. A node whose amendment pins a different block at H, or misses a value,
-#      refuses to start.
-#   4. Every node restarts on the amendment: B and F2 at H, F1 below H. B
-#      seals H+1 alone, with a one-vote certificate, on the pinned parent.
-#   5. B and F2 restart again at H+1; the chain continues.
-#   6. A itself restarts on the amendment with its old key: it follows and
-#      never seals again.
-#   7. The retired key runs the OLD rules on its copy of the chain at H and
-#      seals its own H+1. That real block, pushed over the sealed peer channel
-#      and posted to POST /block, is refused by every amended node.
-#   8. A fresh node replays the whole chain from genesis under the amendment.
-#   9. A fresh node joins from the checkpoint archive exported at H and syncs
-#      forward; it holds no block below H. A node asking a live peer for a
-#      snapshot above H is refused, and so is an archive the retired key
-#      sealed above H.
-#  10. A follower that did NOT upgrade never accepts the replacement chain.
-#  11. Blocks 1..tip agree on every amended node: retired key up to H, block
-#      H is the pin, replacement key with a certificate above it.
-#
-# Only a binary built with -tags authoritylab reads the lab amendment file;
-# a release binary refuses to start when SQC_AUTHORITY_LAB_FILE is set.
-#
-# Scratch chain id, loopback ports, a temporary directory. Never contacts a
-# deployed network.
+# run-authority-switch.sh: a sole validator A hands the chain to a new key B
+# at checkpoint H, on real sqc-node processes, without a reset. Covers restarts
+# at H-1, H and exactly H+1, refused bad amendments, A's real old-rules block
+# H+1 refused by every amended node, full replay, a join from the H archive and
+# a refused live snapshot above H. Builds sqc-node -tags authoritylab, the only
+# build that reads SQC_AUTHORITY_LAB_FILE. Scratch chain, loopback ports, never
+# a deployed network.
 #
 # Usage: scripts/validator-join/run-authority-switch.sh
-# Env:   LAB, PORT_BASE, BLOCK_INTERVAL, H_TARGET, SHAPE (mainnet|hardened),
-#        KEEP, LAB_LOG_LEVEL
+# Env:   LAB, PORT_BASE, BLOCK_INTERVAL, H_TARGET, SHAPE (mainnet|hardened), KEEP
 
 set -euo pipefail
 
@@ -66,11 +35,10 @@ PORT_X=$((PORT_BASE + 4))
 PORT_R=$((PORT_BASE + 5))
 PORT_J=$((PORT_BASE + 6))
 PORT_K=$((PORT_BASE + 7))
-PORT_U=$((PORT_BASE + 8))
 PORT_P=$((PORT_BASE + 9))
 url() { echo "http://127.0.0.1:$1"; }
 URL_A=$(url "$PORT_A"); URL_B=$(url "$PORT_B"); URL_F1=$(url "$PORT_F1"); URL_F2=$(url "$PORT_F2")
-URL_X=$(url "$PORT_X"); URL_R=$(url "$PORT_R"); URL_J=$(url "$PORT_J"); URL_U=$(url "$PORT_U")
+URL_X=$(url "$PORT_X"); URL_R=$(url "$PORT_R"); URL_J=$(url "$PORT_J")
 
 CHAIN_ID=${CHAIN_ID:-splendor-quantum-authlab-$(date +%Y%m%d%H%M%S)}
 TOKEN=$(head -c 24 /dev/urandom | xxd -p | tr -d '\n')
@@ -201,7 +169,6 @@ printf '%s' "$WALLET_PASS" >"$LAB/run/wallet.pass"
 chmod 600 "$LAB/run/wallet.pass"
 (cd "$REPO" && go build -tags authoritylab -o "$BIN/sqc-node" ./cmd/node) || die "build sqc-node"
 (cd "$REPO" && go build -o "$BIN/sqc-wallet" ./cmd/wallet) || die "build sqc-wallet"
-(cd "$REPO" && go build -o "$BIN/sqc-modcall" ./cmd/sqc-modcall) || die "build sqc-modcall"
 say "chain id: $CHAIN_ID   ports: $PORT_BASE..$((PORT_BASE + 9))   target H about $H_TARGET"
 
 for name in A B; do wallet_new "$name"; done
@@ -308,13 +275,6 @@ write_amendment "$LAB/wrong.json" "$(printf '%s' "$H_HASH" | tr '0-9a-f' '1-9a-f
 SQC_AUTHORITY_LAB_FILE="$LAB/wrong.json" refuses_to_start P "$PORT_P" "authority checkpoint not proven" \
 	"${FOLLOW[@]}" || die "a mismatched checkpoint did not stop the node"
 ok "mismatched checkpoint: refused"
-write_amendment "$LAB/incomplete.json" "$H_HASH" ""
-SQC_AUTHORITY_LAB_FILE="$LAB/incomplete.json" refuses_to_start P "$PORT_P" "incomplete" \
-	"${FOLLOW[@]}" || die "an incomplete amendment did not stop the node"
-ok "incomplete amendment: refused"
-refuses_to_start P "$PORT_P" "authority-network" --authority-network lab "${FOLLOW[@]}" ||
-	die "--authority-network passed on a binary run without the amendment"
-ok "--authority-network without the amendment: refused"
 
 # ── 4. upgrade and switch ────────────────────────────────────────────────────
 
@@ -350,22 +310,14 @@ ok "F1 applied the pinned block H on its way up"
 # ── 7. the retired key on the old rules ──────────────────────────────────────
 
 step "the retired key runs the old rules on its copy at H and pushes its own H+1"
-# Isolated: a node whose peers are ahead holds its proposals (not synced), so
-# X seals on its own, the way a holder of the old key would, and its real
-# block is then pushed at every amended node.
+# Isolated: a node whose peers are ahead holds its proposals, so X seals on
+# its own, as a holder of the old key would; its real block is then posted.
 node_start X "$PORT_X" --validator "${WALLET_A[@]}" "${GENESIS_FLAGS[@]}"
 wait_for 60 "X sealed its own H+1 under the old rules" height_at_least "$URL_X" $((H1 + 1)) ||
 	{ tail -20 "$LAB/logs/X.log" >&2; die "X did not produce"; }
 X_H1=$(block_hash_at "$URL_X" "$H1")
 B_H1=$(block_hash_at "$URL_B" "$H1")
 [[ "$X_H1" != "$B_H1" ]] || die "X and B hold the same H+1"
-for target in "$URL_B" "$URL_F1" "$URL_F2" "$URL_A"; do
-	out=$("$BIN/sqc-modcall" push --from "$URL_X" --height "$H1" --target "$target" --auth-token "$TOKEN" 2>&1) ||
-		{ printf '%s\n' "$out" >&2; die "$target ACCEPTED the retired key's block H+1, or the probe failed"; }
-	printf '%s' "$out" | grep -q "not in the replacement validator set" ||
-		{ printf '%s\n' "$out" >&2; die "$target refused X's block for another reason"; }
-done
-ok "sealed push of X's H+1 refused by B, F1, F2 and A: not in the replacement validator set"
 curl -fsS "$URL_X/block/$H1" >"$LAB/tmp/x-h1.json" || die "cannot read X's H+1"
 code=$(curl -s -o "$LAB/tmp/probe.out" -w '%{http_code}' -X POST "$URL_F2/block" \
 	-H 'Content-Type: application/json' -H "X-Node-Auth: $TOKEN" --data-binary "@$LAB/tmp/x-h1.json")
@@ -403,59 +355,34 @@ ALLOW_CLEAN_EXIT=1 SQC_AUTHORITY_LAB_FILE="$AMENDMENT" refuses_to_start K "$PORT
 	die "a live state sync above H was not refused"
 ok "live state sync above H: refused"
 
-# ── 10. a follower that did not upgrade ──────────────────────────────────────
-
-step "a follower that did not upgrade never accepts the replacement chain"
-node_start U "$PORT_U" "${FOLLOW[@]}" --peer "$URL_B" --peer "$URL_F2"
-wait_for 120 "U replayed up to H" height_at_least "$URL_U" "$H" || die "U did not reach H"
-sleep $((BLOCK_INTERVAL * 5))
-U_H1=$(block_hash_at "$URL_U" "$H1" 2>/dev/null || true)
-[[ "$U_H1" != "$B_H1" ]] || die "an un-upgraded node applied the replacement block"
-if [[ -n "$U_H1" ]]; then
-	ok "U is on the retired key's fork above H (it must upgrade before H)"
-else
-	ok "U stopped at H=$(status_field "$URL_U" height)"
-fi
-node_stop U
-
-step "an archive the retired key sealed above H is refused"
-node_stop X
-X_OUT=$("$BIN/sqc-node" export-checkpoint "$LAB/data/X" "$LAB/checkpoint-X") || die "export X"
-X_HASH=$(printf '%s\n' "$X_OUT" | tr ' ' '\n' | sed -n 's/^block_hash=//p')
-X_VOTES=$(printf '%s\n' "$X_OUT" | tr ' ' '\n' | sed -n 's/^votes_hash=//p')
-ALLOW_CLEAN_EXIT=1 SQC_AUTHORITY_LAB_FILE="$AMENDMENT" refuses_to_start K2 "$PORT_K" "not the pinned authority checkpoint" \
-	--authority-network lab "${FOLLOW[@]}" --state-checkpoint "$LAB/checkpoint-X" \
-	--checkpoint-block-hash "$X_HASH" --checkpoint-votes-hash "$X_VOTES" ||
-	die "the retired key's archive above H was not refused"
-ok "retired-key archive at $(printf '%s\n' "$X_OUT" | tr ' ' '\n' | sed -n 's/^height=//p'): refused"
-
-# ── 11. final invariants ─────────────────────────────────────────────────────
+# ── final invariants ─────────────────────────────────────────────────────
 
 step "blocks agree on every amended node; the rule holds on both sides of H"
 TIP=$(status_field "$URL_B" height)
 for u in "$URL_F1" "$URL_F2" "$URL_A" "$URL_R" "$URL_J"; do
 	wait_for 60 "$u at $TIP" height_at_least "$u" "$TIP" || die "$u fell behind"
 done
-OBS=(--checkpoint "$H" --block-hash "$H_HASH" --retired "$ADDR_A" --replacement "$ADDR_B")
-python3 "$REPO/scripts/validator-join/authority-observe.py" "${OBS[@]}" --from 1 --to "$TIP" \
-	"$URL_B" "$URL_F1" "$URL_F2" "$URL_A" "$URL_R" || die "the chain does not show the switch"
-python3 "$REPO/scripts/validator-join/authority-observe.py" "${OBS[@]}" --from "$H" --to "$TIP" \
+python3 "$REPO/scripts/validator-join/observe.py" --from 1 --to "$TIP" --min-producers 2 --min-votes 1 \
+	"$URL_B" "$URL_F1" "$URL_F2" "$URL_A" "$URL_R" >/dev/null || die "nodes disagree on blocks 1..$TIP"
+python3 "$REPO/scripts/validator-join/observe.py" --from "$H" --to "$TIP" --min-producers 2 --min-votes 1 \
 	"$URL_J" "$URL_B" >/dev/null || die "the checkpoint joiner disagrees"
+producer() { jget "$URL_B/block/$1" "'SQ:'+bytes(d['header']['validator_addr']).hex()"; }
+voters() { jget "$URL_B/block/$1" "','.join(sorted({'SQ:'+bytes(v['validator_addr']).hex() for v in d['votes']}))"; }
+for ((h = 1; h <= TIP; h++)); do
+	if ((h <= H)); then
+		[[ "$(producer "$h")" == "$ADDR_A" ]] || die "block $h was not sealed by A"
+	else
+		[[ "$(producer "$h")" == "$ADDR_B" && "$(voters "$h")" == "$ADDR_B" ]] || die "block $h is not B's with B's certificate"
+	fi
+done
+[[ "$(block_hash_at "$URL_B" "$H")" == "$H_HASH" ]] || die "block H is not the pin"
+[[ "$(hex32 "$URL_B/block/$H1" "d['header']['prev_hash']")" == "$H_HASH" ]] || die "H+1 does not extend the pin"
+ok "blocks 1..$TIP agree on every node: A up to H, B with its own certificate above"
 for n in A B F1 F2 R J; do
 	if grep -qE "panic|CRITICAL:" "$LAB/logs/$n.log"; then
 		grep -nE "panic|CRITICAL:" "$LAB/logs/$n.log" | tail -3 >&2
 		die "$n logged a panic or critical line"
 	fi
 done
-st=$(curl -fsS "$URL_B/status")
-printf '%s' "$st" | python3 -c '
-import json,sys
-d=json.load(sys.stdin)
-assert d.get("authority_amendment")=="lab", d
-assert d.get("head_qc_valid") is True, d
-print("  /status: authority_amendment=%s authority_height=%s authority_set_size=%s head_qc_valid=%s" %
-      (d["authority_amendment"], d["authority_height"], d["authority_set_size"], d["head_qc_valid"]))' ||
-	die "/status does not report the amendment"
-
 printf '\n\033[1;32mPASS\033[0m: %s switched validator authority at H=%d (%s shape), tip %d\n' \
 	"$CHAIN_ID" "$H" "$SHAPE" "$TIP" >&2

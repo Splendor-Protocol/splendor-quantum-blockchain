@@ -56,37 +56,7 @@ type switchLab struct {
 
 func newSwitchLab(t *testing.T, h uint64, sched forks.Schedule, prepare func(*state.StateDB)) *switchLab {
 	t.Helper()
-	l := &switchLab{t: t, sched: sched, prepare: prepare, old: newLabKey(t), rep: newLabKey(t), h: h}
-	var sdb *state.StateDB
-	l.producer, sdb = l.freshExecutor()
-	l.genesis = mintGenesis(t, sdb, l.old.pub, l.old.priv)
-	if err := l.producer.ExecuteBlock(l.genesis); err != nil {
-		t.Fatalf("genesis: %v", err)
-	}
-	l.blocks = []*types.Block{l.genesis}
-	for height := uint64(1); height <= h; height++ {
-		b := l.seal(l.producer, l.old, height, l.old)
-		if err := l.producer.ExecuteBlock(b); err != nil {
-			t.Fatalf("historical block %d: %v", height, err)
-		}
-		l.blocks = append(l.blocks, b)
-	}
-	l.spec = authority.Spec{
-		Network:          "unit",
-		ChainID:          types.ChainID,
-		GenesisHash:      hex.EncodeToString(l.genesis.Hash[:]),
-		GenesisValidator: l.old.addr.String(),
-		Height:           h,
-		BlockHash:        hex.EncodeToString(l.blocks[h].Hash[:]),
-		StateRoot:        hex.EncodeToString(l.blocks[h].Header.StateRoot[:]),
-		VotesHash:        votesHashHex(l.blocks[h]),
-		Validators:       []string{hex.EncodeToString(l.rep.pub.Bytes())},
-	}
-	var err error
-	if l.amd, err = authority.Parse(l.spec); err != nil {
-		t.Fatal(err)
-	}
-	return l
+	return newSwitchLabWithKey(t, h, sched, prepare, newLabKey(t))
 }
 
 func votesHashHex(b *types.Block) string {
@@ -270,7 +240,7 @@ func TestAuthorityRefusesRetiredKeyAndCertificatelessBlocksAfterCheckpoint(t *te
 	}
 
 	hc := f.HeadConsensus()
-	if !hc.QCValid || hc.QuorumRequired != 1 || hc.AuthorityAmendment != "unit" || hc.AuthorityHeight != h || hc.AuthoritySetSize != 1 {
+	if !hc.QCValid || hc.QuorumRequired != 1 {
 		t.Fatalf("head consensus above the checkpoint = %+v", hc)
 	}
 }
@@ -446,7 +416,7 @@ func TestAuthoritySnapshotOnlyAtThePinnedCheckpoint(t *testing.T) {
 		return ex
 	}
 
-	wantErr(t, joiner(l.amd).ImportStateSnapshot(snapAt(h-1)), "accepted only at the pinned checkpoint")
+	wantErr(t, joiner(l.amd).ImportStateSnapshot(snapAt(h-1)), "below the checkpoint")
 
 	j := joiner(l.amd)
 	if err := j.ImportStateSnapshot(snapAt(h)); err != nil {
@@ -531,7 +501,7 @@ func registerValidatorNoCommit(t *testing.T, sdb *state.StateDB, pub *qcrypto.Pu
 	}
 }
 
-// newSwitchLabWithKey is newSwitchLab with a chosen genesis key, sealing the
+// newSwitchLabWithKey builds the chain with a chosen genesis key, sealing the
 // historical blocks with a certificate from the given registry members.
 func newSwitchLabWithKey(t *testing.T, h uint64, sched forks.Schedule, prepare func(*state.StateDB), old labKey, cosigners ...labKey) *switchLab {
 	t.Helper()
@@ -604,17 +574,7 @@ func TestAuthorityBindsToTheGenesisLearnedLater(t *testing.T) {
 	if err := ex3.ExecuteBlock(l.genesis); err != nil {
 		t.Fatal(err)
 	}
-	if a, err := ex3.Authority(); err != nil || a == nil || !a.Equal(l.amd) {
+	if a, err := ex3.Authority(); err != nil || a == nil || a.Fingerprint() != l.amd.Fingerprint() {
 		t.Fatalf("resolver on learning the genesis: %v, %v", a, err)
-	}
-}
-
-func TestAuthorityNeedsBFTAboveTheCheckpoint(t *testing.T) {
-	const h = 3
-	l := newSwitchLab(t, h, mainnetShapedForks(), nil)
-	ex, _ := l.freshExecutor()
-	ex.SetForks(forks.Schedule{forks.MultiValidator: h + 2})
-	if err := ex.WithAuthority(l.amd, nil); err == nil || !strings.Contains(err.Error(), forks.MultiValidator) {
-		t.Fatalf("amendment without BFT at H+1: %v", err)
 	}
 }

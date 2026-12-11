@@ -160,12 +160,3 @@ Set `SQC_SDK_SETTLEMENT=1` after building `sdk/sqc-sdk` to exercise issuance, si
 At the scheduled `qc_round_v1` height, followers and validators require the signatures in each quorum certificate to belong to one voting round and phase. Two-phase chains require precommits. This upgrade requires `multi_validator` at or before activation.
 
 For portable recovery, stop a fully synchronized source node and run `sqc-node export-checkpoint DATA_DIR NEW_ARCHIVE_DIR`. Verify the block hash and the attached certificate at that height with an independently validated copy of the same block. For certified blocks, the hexadecimal form of the header's `qc_root` is the certificate pin. For a block with no votes, confirm the independent copy also has no certificate and use SHA3-256 of the four ASCII bytes `null`. Start a fresh follower with its usual chain identity and peer settings plus `--state-checkpoint NEW_ARCHIVE_DIR --checkpoint-block-hash HEX --checkpoint-votes-hash HEX`. The node retains recovery evidence until import commits and verifies subsequent blocks. An archival follower can also replay from genesis.
-
-## Validator authority switch at a pinned checkpoint
-
-`scripts/validator-join/run-authority-switch.sh` (`SHAPE=mainnet` or
-`hardened`): a sole validator A hands the chain to B at H. Covers restarts at
-H-1, H and H+1, refused bad amendments, A's real old-rules block H+1 pushed to
-every amended node and refused, full replay, a join from the H archive, and
-refused snapshots above H. Builds `sqc-node -tags authoritylab`, the only build
-that reads `SQC_AUTHORITY_LAB_FILE`.

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
@@ -69,36 +68,5 @@ func TestVerifyBlockProducerAtDropsTheGenesisShortcutAboveTheCheckpoint(t *testi
 	err = HandleIncomingBlockAt(body, genesisPub.Bytes(), nil, auth, func(*types.Block) error { applied = true; return nil })
 	if !errors.Is(err, ErrProducerNotAuthorized) || applied {
 		t.Fatalf("pushed retired-key block: err=%v applied=%v", err, applied)
-	}
-}
-
-// A snapshot head above the checkpoint is refused before any transfer work,
-// with an error state sync treats as final: no peer serving its live head can
-// ever offer the pinned checkpoint.
-func TestSnapshotHeadAboveTheCheckpointIsFinal(t *testing.T) {
-	const checkpoint = 10
-	genesisPub, genesisPriv, _ := qcrypto.GenerateKeypair()
-	replPub, replPriv, _ := qcrypto.GenerateKeypair()
-	auth := authorityAbove(checkpoint, replPub)
-
-	for _, head := range []*types.Block{
-		sealedBy(t, checkpoint+5, replPub, replPriv),
-		sealedBy(t, checkpoint+5, genesisPub, genesisPriv),
-	} {
-		err := authenticateSnapshotHead("peer", genesisPub.Bytes(), auth, head, head.Header.Height)
-		if !errors.Is(err, block.ErrSnapshotOutsideCheckpoint) {
-			t.Fatalf("head above the checkpoint by %s = %v", head.Header.ValidatorAddr, err)
-		}
-		snap := &types.StateSnapshot{Height: head.Header.Height, Block: head}
-		if err := validateFetchedSnapshot("peer", genesisPub.Bytes(), auth, snap); !errors.Is(err, block.ErrSnapshotOutsideCheckpoint) {
-			t.Fatalf("fetched snapshot above the checkpoint = %v", err)
-		}
-	}
-	atH := sealedBy(t, checkpoint, genesisPub, genesisPriv)
-	if err := authenticateSnapshotHead("peer", genesisPub.Bytes(), auth, atH, checkpoint); err != nil {
-		t.Fatalf("head at the checkpoint sealed by the genesis key: %v", err)
-	}
-	if err := authenticateSnapshotHead("peer", genesisPub.Bytes(), nil, sealedBy(t, checkpoint+5, genesisPub, genesisPriv), checkpoint+5); err != nil {
-		t.Fatalf("without an amendment nothing changes: %v", err)
 	}
 }

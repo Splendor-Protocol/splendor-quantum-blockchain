@@ -1299,7 +1299,6 @@ func runNode(cmd *cobra.Command, args []string) error {
 			ValidatorPK:        validatorPKBytes,
 			TrustedProducerKey: syncer.TrustedPubKey,
 			LookupProducerKey:  executor.ActiveValidatorKey,
-			ProducerAuthority:  executor.ProducerKeyAt,
 			ConsensusMode:      consensusMode,
 			// Only the leader of a height puts transactions into a block, and
 			// nothing carried one mempool to another: a transaction submitted

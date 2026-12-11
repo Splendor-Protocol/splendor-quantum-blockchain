@@ -39,11 +39,6 @@ func (m *Mempool) authPolicyAdmission(tx *types.Transaction) (*authPolicyAdmissi
 		return nil, nil
 	}
 	ctx := vm.ModuleContext{Caller: tx.From, Nonce: tx.Nonce, Height: nextHeight, Forks: schedule, ChainID: tx.ChainID}
-	// The admission preflight applies the same retired-key rule execution
-	// will, so the pool does not admit and relay what the next block refuses.
-	if r, ok := m.chain.(retiredValidatorChain); ok {
-		ctx.RetiredValidator = r.RetiredValidatorAt(nextHeight)
-	}
 	if !vm.RequiresAuthPolicy(call, schedule, nextHeight) {
 		if vm.IsValidatorAdmissionAction(call) {
 			// Recheck the head even when the candidate was initially evaluated
