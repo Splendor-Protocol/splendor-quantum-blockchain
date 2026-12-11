@@ -702,6 +702,7 @@ func (e *BFTEngine) castVote(b *types.Block, round uint32) (*Vote, error) {
 			return nil, fmt.Errorf("vote journal: stage proposal body: %w", err)
 		}
 		if err := e.journal.Record(b.Header.Height, round, b.Hash); err != nil {
+			e.journal.DropStaged(b.Hash)
 			return nil, err
 		}
 	}
@@ -718,6 +719,16 @@ func (e *BFTEngine) castVote(b *types.Block, round uint32) (*Vote, error) {
 	e.signedHeight, e.signedRound, e.hasSigned = b.Header.Height, round, true
 	e.votedHash, e.votedHeight, e.votedRound, e.hasVoted = b.Hash, b.Header.Height, round, true
 	e.lockedProposal = b
+	if e.journal != nil {
+		// Promote the staged body to the lock's body; the staged copy stays
+		// readable until then.
+		if err := e.journal.SaveProposal(b); err != nil {
+			log.Warn().Err(err).Uint64("height", b.Header.Height).
+				Msg("BFT: failed to promote locked proposal body; the staged copy remains")
+		} else {
+			e.journal.DropStaged(b.Hash)
+		}
+	}
 	return vote, nil
 }
 

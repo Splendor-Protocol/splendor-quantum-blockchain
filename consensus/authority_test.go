@@ -123,3 +123,49 @@ func TestVoteJournalAboveTheCheckpointMustBeTheReplacementSets(t *testing.T) {
 		t.Fatal("a lock on the retired key's block was accepted")
 	}
 }
+
+// The body is staged under its own hash before the lock: a refused
+// conflicting vote leaves the lock's body intact, and a crash between the
+// lock and the promotion still finds the body.
+func TestStagedBodyNeverReplacesTheLockedOne(t *testing.T) {
+	j, err := OpenVoteJournal(filepath.Join(t.TempDir(), "vote-journal.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := func(h uint64, tag byte) *types.Block {
+		return &types.Block{Header: types.BlockHeader{Height: h}, Hash: [32]byte{tag}}
+	}
+	vote := func(b *types.Block, promote bool) error {
+		if err := j.StageProposal(b); err != nil {
+			return err
+		}
+		if err := j.Record(b.Header.Height, 0, b.Hash); err != nil {
+			j.DropStaged(b.Hash)
+			return err
+		}
+		if promote {
+			if err := j.SaveProposal(b); err != nil {
+				return err
+			}
+			j.DropStaged(b.Hash)
+		}
+		return nil
+	}
+	a := block(7, 1)
+	if err := vote(a, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := vote(block(7, 2), true); err == nil {
+		t.Fatal("a conflicting lock at the same height and round was recorded")
+	}
+	if got, ok := j.LoadProposal(); !ok || got.Hash != a.Hash {
+		t.Fatal("the refused vote replaced the locked body")
+	}
+	c := block(8, 3)
+	if err := vote(c, false); err != nil { // crash before promotion
+		t.Fatal(err)
+	}
+	if got, ok := j.LoadProposal(); !ok || got.Hash != c.Hash {
+		t.Fatal("the staged body of the recorded lock was not found")
+	}
+}

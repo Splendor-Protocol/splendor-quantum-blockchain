@@ -466,21 +466,30 @@ func (j *VoteJournal) proposalPath() string { return j.path + ".proposal" }
 // restart (or a round timeout that dropped the in-memory proposal) can
 // rebroadcast the SAME hash instead of minting a conflicting one.
 // StageProposal durably writes the body of the block this node is about to
-// lock on, BEFORE the lock itself is recorded, so a lock found after a crash
-// always has its body. A body left behind by a vote never signed is ignored:
-// LoadProposal returns a body only when it matches the recorded lock.
+// lock on, under its own hash and BEFORE the lock is recorded, so a lock found
+// after a crash always has its body. It never touches the current lock's
+// body: if the lock is then refused, the staged copy is dropped and nothing
+// else changed. LoadProposal falls back to the staged copy of the locked hash.
 func (j *VoteJournal) StageProposal(b *types.Block) error {
 	if j == nil || b == nil {
 		return nil
 	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
 	raw, err := json.Marshal(b)
 	if err != nil {
 		return err
 	}
-	return persist.WriteFileAtomic(j.proposalPath(), raw, 0o600)
+	return persist.WriteFileAtomic(j.stagedPath(hex.EncodeToString(b.Hash[:])), raw, 0o600)
 }
+
+// DropStaged removes the staged body for hash, once it was promoted by
+// SaveProposal or its lock was refused.
+func (j *VoteJournal) DropStaged(hash [32]byte) {
+	if j != nil {
+		_ = os.Remove(j.stagedPath(hex.EncodeToString(hash[:])))
+	}
+}
+
+func (j *VoteJournal) stagedPath(hashHex string) string { return j.proposalPath() + "." + hashHex }
 
 func (j *VoteJournal) SaveProposal(b *types.Block) error {
 	if j == nil || b == nil {
@@ -508,18 +517,17 @@ func (j *VoteJournal) LoadProposal() (*types.Block, bool) {
 	if j.last == nil {
 		return nil, false
 	}
-	raw, err := os.ReadFile(j.proposalPath())
-	if err != nil {
-		return nil, false
+	for _, path := range []string{j.proposalPath(), j.stagedPath(j.last.BlockHash)} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var b types.Block
+		if json.Unmarshal(raw, &b) == nil && hex.EncodeToString(b.Hash[:]) == j.last.BlockHash {
+			return &b, true
+		}
 	}
-	var b types.Block
-	if err := json.Unmarshal(raw, &b); err != nil {
-		return nil, false
-	}
-	if hex.EncodeToString(b.Hash[:]) != j.last.BlockHash {
-		return nil, false
-	}
-	return &b, true
+	return nil, false
 }
 
 func (j *VoteJournal) removeProposalFile() {
