@@ -326,6 +326,9 @@ func newExportAllocationsCmd() *cobra.Command {
 }
 
 func runNode(cmd *cobra.Command, args []string) error {
+	if cmd.Flags().Changed("authority-network") && strings.TrimSpace(flagAuthorityNetwork) == "" {
+		return errors.New("--authority-network is set but empty: name the network this node is switching")
+	}
 	nodeStartTime := time.Now()
 	setupLogging(flagLogLevel)
 
@@ -1087,9 +1090,9 @@ func runNode(cmd *cobra.Command, args []string) error {
 		if a, aerr := executor.Authority(); aerr != nil {
 			return aerr
 		} else if a != nil {
-			if err := voteJournal.CheckAuthority(a.Height, func(h uint64, addr qcrypto.Address) bool {
-				key, governed := executor.ProducerKeyAt(h, addr)
-				return !governed || len(key) > 0
+			if err := voteJournal.CheckAuthority(a.Height, func(h uint64, addr qcrypto.Address) []byte {
+				key, _ := executor.ProducerKeyAt(h, addr)
+				return key
 			}); err != nil {
 				return err
 			}

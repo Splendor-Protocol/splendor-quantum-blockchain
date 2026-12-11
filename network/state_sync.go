@@ -133,6 +133,9 @@ func validateFetchedSnapshot(peerAddr string, trusted []byte, authority Producer
 	if err := snap.Block.Validate(); err != nil {
 		return fmt.Errorf("state snapshot head from %s: %w", peerAddr, err)
 	}
+	if atAuthorityCheckpoint(authority, snap.Height) {
+		return verifyCarriedSeal(peerAddr, snap.Block)
+	}
 	pub, err := qcrypto.PublicKeyFromBytes(trusted)
 	if err != nil {
 		return fmt.Errorf("trusted validator pubkey: %w", err)
@@ -166,6 +169,9 @@ func authenticateSnapshotHead(peerAddr string, trusted []byte, authority Produce
 	if err := head.Validate(); err != nil {
 		return fmt.Errorf("state snapshot head from %s: %w", peerAddr, err)
 	}
+	if atAuthorityCheckpoint(authority, height) {
+		return verifyCarriedSeal(peerAddr, head)
+	}
 	pub, err := qcrypto.PublicKeyFromBytes(trusted)
 	if err != nil {
 		return fmt.Errorf("trusted validator pubkey: %w", err)
@@ -192,6 +198,31 @@ func snapshotHeadBelowAuthority(peerAddr string, authority ProducerAuthority, he
 	if _, governed := authority(head.Header.Height, head.Header.ValidatorAddr); governed {
 		return fmt.Errorf("%w: head %d from %s is above the authority checkpoint; import the checkpoint archive and sync forward from it",
 			block.ErrSnapshotOutsideCheckpoint, head.Header.Height, peerAddr)
+	}
+	return nil
+}
+
+// atAuthorityCheckpoint reports whether height is an authority amendment's
+// checkpoint H: the last height it does not govern.
+func atAuthorityCheckpoint(authority ProducerAuthority, height uint64) bool {
+	if authority == nil {
+		return false
+	}
+	_, here := authority(height, qcrypto.Address{})
+	_, next := authority(height+1, qcrypto.Address{})
+	return !here && next
+}
+
+// verifyCarriedSeal authenticates a checkpoint head sealed by any historical
+// validator: the key it carries must derive to its producer and sign it. The
+// executor then admits only the pinned block with its pinned certificate.
+func verifyCarriedSeal(peerAddr string, head *types.Block) error {
+	pub, err := qcrypto.PublicKeyFromBytes(head.ValidatorPubKey)
+	if err != nil || qcrypto.DeriveAddress(pub) != head.Header.ValidatorAddr {
+		return fmt.Errorf("state snapshot head from %s: carried key does not match its producer", peerAddr)
+	}
+	if err := head.VerifySignature(head.ValidatorPubKey); err != nil {
+		return fmt.Errorf("state snapshot head from %s: %w", peerAddr, err)
 	}
 	return nil
 }

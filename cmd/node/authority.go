@@ -57,7 +57,14 @@ func installAuthority(executor *block.Executor, chainID string, genesisPin *[32]
 		}
 	}
 	id := authority.Identity{ChainID: chainID, GenesisHash: genesisPin, GenesisHashPinned: genesisPin != nil,
-		GenesisValidatorKey: key, CandidateKeys: candidates}
+		GenesisValidatorKey: key, CandidateKeys: candidates,
+		StoredBlock: func(h uint64) ([32]byte, bool) {
+			b, err := executor.GetBlockByHeight(h)
+			if err != nil || b == nil {
+				return [32]byte{}, false
+			}
+			return b.Hash, true
+		}}
 	if g, ok := executor.GenesisHash(); ok {
 		if genesisPin != nil && *genesisPin != g {
 			return nil, fmt.Errorf("--genesis-hash %x differs from this database's genesis %x", genesisPin[:8], g[:8])

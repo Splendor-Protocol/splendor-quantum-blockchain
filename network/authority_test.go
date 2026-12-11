@@ -5,6 +5,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
@@ -68,5 +69,30 @@ func TestVerifyBlockProducerAtDropsTheGenesisShortcutAboveTheCheckpoint(t *testi
 	err = HandleIncomingBlockAt(body, genesisPub.Bytes(), nil, auth, func(*types.Block) error { applied = true; return nil })
 	if !errors.Is(err, ErrProducerNotAuthorized) || applied {
 		t.Fatalf("pushed retired-key block: err=%v applied=%v", err, applied)
+	}
+}
+
+// At the checkpoint H a snapshot head sealed by any historical validator is
+// authenticated by its own seal (the executor admits only the pinned block);
+// below H the genesis-key rule stays; above H the refusal is final.
+func TestSnapshotHeadAroundTheCheckpoint(t *testing.T) {
+	const checkpoint = 10
+	genesisPub, _, _ := qcrypto.GenerateKeypair()
+	otherPub, otherPriv, _ := qcrypto.GenerateKeypair()
+	replPub, _, _ := qcrypto.GenerateKeypair()
+	auth := authorityAbove(checkpoint, replPub)
+	at := func(h uint64) error {
+		b := sealedBy(t, h, otherPub, otherPriv)
+		b.ValidatorPubKey = otherPub.Bytes()
+		return authenticateSnapshotHead("peer", genesisPub.Bytes(), auth, b, h)
+	}
+	if err := at(checkpoint); err != nil {
+		t.Fatalf("checkpoint head sealed by a historical validator: %v", err)
+	}
+	if err := at(checkpoint - 1); !errors.Is(err, ErrSnapshotNotAnchored) {
+		t.Fatalf("head below the checkpoint: %v", err)
+	}
+	if err := at(checkpoint + 1); !errors.Is(err, block.ErrSnapshotOutsideCheckpoint) {
+		t.Fatalf("head above the checkpoint: %v", err)
 	}
 }

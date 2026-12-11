@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/authority"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/forks"
@@ -42,6 +43,9 @@ var mainnetGenesis = func() *[32]byte {
 // historical rules, unless it is configured for the switch, in which case it
 // refuses to start without the complete record.
 func TestOrdinaryBuildRunsMainnetUnlessConfiguredForTheSwitch(t *testing.T) {
+	if len(authority.Compiled()) > 0 {
+		t.Skip("this is a cutover build: it carries a record")
+	}
 	if a, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", mainnetGenesis, "", nil, ""); err != nil || a != nil {
 		t.Fatalf("ordinary start on mainnet = %v, %v; want the historical rules", a, err)
 	}

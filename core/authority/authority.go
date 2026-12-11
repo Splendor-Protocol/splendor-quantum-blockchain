@@ -249,6 +249,11 @@ type Identity struct {
 	// genesis document names). They select a record while the genesis hash is
 	// unknown, and refuse a database whose genesis is not that record's.
 	CandidateKeys [][]byte
+	// StoredBlock returns the hash of the block this node stores at a height.
+	// While the genesis hash is unknown (a node that joined from a snapshot
+	// and restarted without pins), a stored block equal to a record's pinned
+	// checkpoint selects that record: its hash commits to the whole history.
+	StoredBlock func(height uint64) ([32]byte, bool)
 }
 
 // Resolve selects the amendment for id among specs.
@@ -312,6 +317,12 @@ func Resolve(id Identity, specs []Spec) (*Amendment, error) {
 			}
 		} else {
 			hit = keyIs(v)
+			if !hit && id.StoredBlock != nil {
+				if pin, err := parseHash32("block_hash", s.BlockHash); err == nil && s.Height > 0 {
+					stored, ok := id.StoredBlock(s.Height)
+					hit = ok && stored == pin
+				}
+			}
 		}
 		if !hit {
 			continue

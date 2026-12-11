@@ -540,8 +540,8 @@ func (j *VoteJournal) clearPOLLocked() {
 // replacement would restore that lock as its own, rebroadcast a block no
 // node accepts and stall, or, on two-phase chains, vote for it. A journal the
 // replacement wrote itself only ever locks blocks the replacement set sealed.
-func (j *VoteJournal) CheckAuthority(checkpoint uint64, authorized func(height uint64, addr qcrypto.Address) bool) error {
-	if j == nil || authorized == nil {
+func (j *VoteJournal) CheckAuthority(checkpoint uint64, keyAt func(height uint64, addr qcrypto.Address) []byte) error {
+	if j == nil || keyAt == nil {
 		return nil
 	}
 	refuse := func(h uint64, what string) error {
@@ -550,21 +550,29 @@ func (j *VoteJournal) CheckAuthority(checkpoint uint64, authorized func(height u
 			"Start once with --clear-vote-journal-at-height %d if this validator never signed at that height",
 			j.path, h, checkpoint, what, h)
 	}
+	// A body is trusted only when its hash binds its header and the
+	// replacement key for its producer signed it.
+	sealed := func(h uint64, b *types.Block) bool {
+		key := keyAt(h, b.Header.ValidatorAddr)
+		return len(key) > 0 && b.Validate() == nil && b.VerifySignature(key) == nil
+	}
 	// A lock without its body is left alone: an honest node stopped between
 	// writing the lock and the body has one, and the engine holds on it until
 	// the body arrives from peers.
 	if h, _, hash, ok := j.Last(); ok && h > checkpoint {
-		if body, has := j.LoadProposal(); has && body.Header.Height == h && body.Hash == hash &&
-			!authorized(h, body.Header.ValidatorAddr) {
-			return refuse(h, fmt.Sprintf("on a block sealed by %s", body.Header.ValidatorAddr))
+		if body, has := j.LoadProposal(); has && body.Header.Height == h && body.Hash == hash && !sealed(h, body) {
+			return refuse(h, fmt.Sprintf("on a block not sealed by the replacement set (producer %s)", body.Header.ValidatorAddr))
 		}
 	}
 	if h, _, hash, votes, body, ok := j.loadPOLWithProposal(); ok && h > checkpoint {
-		if body != nil && body.Hash == hash && !authorized(h, body.Header.ValidatorAddr) {
-			return refuse(h, fmt.Sprintf("with a proof-of-lock for a block sealed by %s", body.Header.ValidatorAddr))
+		if body != nil && body.Hash == hash && !sealed(h, body) {
+			return refuse(h, fmt.Sprintf("with a proof-of-lock for a block not sealed by the replacement set (producer %s)", body.Header.ValidatorAddr))
 		}
 		for _, v := range votes {
-			if v != nil && !authorized(h, v.ValidatorAddr) {
+			if v == nil {
+				continue
+			}
+			if key := keyAt(h, v.ValidatorAddr); len(key) == 0 || v.Verify(key) != nil {
 				return refuse(h, fmt.Sprintf("with a proof-of-lock vote from %s", v.ValidatorAddr))
 			}
 		}

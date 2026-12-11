@@ -373,6 +373,10 @@ func checkpointVerdict(a *authority.Amendment, b *types.Block) error {
 			"%d (hash %x, state root %x, certificate %x)", a.Network, b.Header.Height, b.Hash[:8], b.Header.StateRoot[:8], votes[:8],
 			a.Height, a.BlockHash[:8], a.StateRoot[:8], a.VotesHash[:8])
 	}
+	// The same certificate-root and producer-seal check archive import uses.
+	if err := verifyCheckpointProof(b, a.VotesHash); err != nil {
+		return fmt.Errorf("authority amendment %s: block %d is not the pinned checkpoint: %w", a.Network, b.Header.Height, err)
+	}
 	return nil
 }
 

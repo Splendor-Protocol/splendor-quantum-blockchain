@@ -177,9 +177,9 @@ say "chain id: $CHAIN_ID   ports: $PORT_BASE..$((PORT_BASE + 9))   target H abou
 
 EXTRA=()
 ((VOTERS == 4)) && EXTRA=(C D E)
-for name in A B "${EXTRA[@]}"; do wallet_new "$name"; done
+for name in A B ${EXTRA[@]+"${EXTRA[@]}"}; do wallet_new "$name"; done
 REPL="$(wallet_addr B)"; KEYS="\"$(wallet_pubkey B)\""
-for name in "${EXTRA[@]}"; do REPL="$REPL,$(wallet_addr "$name")"; KEYS="$KEYS, \"$(wallet_pubkey "$name")\""; done
+for name in ${EXTRA[@]+"${EXTRA[@]}"}; do REPL="$REPL,$(wallet_addr "$name")"; KEYS="$KEYS, \"$(wallet_pubkey "$name")\""; done
 QUORUM=$((VOTERS * 2 / 3 + 1))
 ADDR_A=$(wallet_addr A); PK_A=$(wallet_pubkey A)
 ADDR_B=$(wallet_addr B); PK_B=$(wallet_pubkey B)
@@ -275,7 +275,7 @@ for u in "$URL_F2" "$URL_B"; do
 done
 ok "the chain is halted at H=$H on every node"
 node_stop A; node_stop F2; node_stop B
-for name in "${EXTRA[@]}"; do cp -R "$LAB/data/F2" "$LAB/data/$name"; done
+for name in ${EXTRA[@]+"${EXTRA[@]}"}; do cp -R "$LAB/data/F2" "$LAB/data/$name"; done
 
 # ── 3. a wrong or incomplete amendment refuses to start ──────────────────────
 
@@ -290,10 +290,10 @@ ok "mismatched checkpoint: refused"
 
 step "B and F2 restart at H on the amendment; the $VOTERS-member replacement set seals H+1"
 VPEERS=(--peer "$URL_F2" --peer "$URL_B")
-for name in "${EXTRA[@]}"; do VPEERS+=(--peer "$(url "$(eval echo \$PORT_$name)")"); done
+for name in ${EXTRA[@]+"${EXTRA[@]}"}; do VPEERS+=(--peer "$(url "$(eval echo \$PORT_$name)")"); done
 amended F2 "$PORT_F2" "${FOLLOW[@]}" --allow-plaintext-p2p --peer "$URL_B"
 amended B "$PORT_B" --validator "${WALLET_B[@]}" "${FOLLOW[@]}" "${VPEERS[@]}"
-for name in "${EXTRA[@]}"; do
+for name in ${EXTRA[@]+"${EXTRA[@]}"}; do
 	amended "$name" "$(eval echo \$PORT_$name)" --validator --wallet "$LAB/keys/$name.sqwallet" \
 		--wallet-pass-file "$LAB/run/wallet.pass" "${FOLLOW[@]}" "${VPEERS[@]}"
 done
@@ -318,6 +318,9 @@ if ((VOTERS == 4)); then
 	h0=$(status_field "$URL_B" height)
 	wait_for 90 "3 of 4 voters finalize with E offline" height_at_least "$URL_B" $((h0 + 4)) ||
 		die "the set stalled with one voter offline"
+	amended E "$PORT_E" --validator --wallet "$LAB/keys/E.sqwallet" \
+		--wallet-pass-file "$LAB/run/wallet.pass" "${FOLLOW[@]}" "${VPEERS[@]}"
+	wait_for 90 "E is back and caught up" tracks_tip "$(url "$PORT_E")" "$URL_B" 2 || die "E did not catch up"
 fi
 
 # ── 6. F1 from below H, and A on its old key ─────────────────────────────────
@@ -383,27 +386,31 @@ ok "live state sync above H: refused"
 
 step "blocks agree on every amended node; the rule holds on both sides of H"
 TIP=$(status_field "$URL_B" height)
-for u in "$URL_F1" "$URL_F2" "$URL_A" "$URL_R" "$URL_J"; do
+NODES=("$URL_B" "$URL_F1" "$URL_F2" "$URL_A" "$URL_R")
+for name in ${EXTRA[@]+"${EXTRA[@]}"}; do NODES+=("$(url "$(eval echo \$PORT_$name)")"); done
+for u in "${NODES[@]}" "$URL_J"; do
 	wait_for 60 "$u at $TIP" height_at_least "$u" "$TIP" || die "$u fell behind"
 done
 OBS=(--min-producers 2 --min-votes 1)
 ((VOTERS == 4)) && OBS+=(--allow-qc-root-divergence) # several valid certificates per block
 python3 "$REPO/scripts/validator-join/observe.py" --from 1 --to "$TIP" "${OBS[@]}" \
-	"$URL_B" "$URL_F1" "$URL_F2" "$URL_A" "$URL_R" >/dev/null || die "nodes disagree on blocks 1..$TIP"
+	"${NODES[@]}" >/dev/null || die "nodes disagree on blocks 1..$TIP"
 python3 "$REPO/scripts/validator-join/observe.py" --from "$H" --to "$TIP" "${OBS[@]}" \
 	"$URL_J" "$URL_B" >/dev/null || die "the checkpoint joiner disagrees"
-producer() { jget "$URL_B/block/$1" "'SQ:'+bytes(d['header']['validator_addr']).hex()"; }
-voters() { jget "$URL_B/block/$1" "','.join(sorted({'SQ:'+bytes(v['validator_addr']).hex() for v in d['votes']}))"; }
-for ((h = 1; h <= TIP; h++)); do
+producer() { jget "$1/block/$2" "'SQ:'+bytes(d['header']['validator_addr']).hex()"; }
+voters() { jget "$1/block/$2" "','.join(sorted({'SQ:'+bytes(v['validator_addr']).hex() for v in d['votes']}))"; }
+for u in "${NODES[@]}"; do for ((h = 1; h <= TIP; h++)); do
 	if ((h <= H)); then
-		[[ "$(producer "$h")" == "$ADDR_A" ]] || die "block $h was not sealed by A"
+		[[ "$(producer "$u" "$h")" == "$ADDR_A" ]] || die "$u: block $h was not sealed by A"
 	else
-		[[ ",$REPL," == *",$(producer "$h"),"* ]] || die "block $h was not sealed by the replacement set"
-		IFS=, read -ra vs <<<"$(voters "$h")"
-		((${#vs[@]} >= QUORUM)) || die "block $h carries ${#vs[@]} votes, quorum is $QUORUM"
-		for v in "${vs[@]}"; do [[ ",$REPL," == *",$v,"* ]] || die "block $h has a vote from $v"; done
+		[[ ",$REPL," == *",$(producer "$u" "$h"),"* ]] || die "$u: block $h was not sealed by the replacement set"
+		IFS=, read -ra vs <<<"$(voters "$u" "$h")"
+		((${#vs[@]} >= QUORUM)) || die "$u: block $h carries ${#vs[@]} votes, quorum is $QUORUM"
+		for v in "${vs[@]}"; do [[ ",$REPL," == *",$v,"* ]] || die "$u: block $h has a vote from $v"; done
 	fi
-done
+done; done
+[[ "$(status_field "$URL_B" validator_set_source)" == authority_amendment &&
+	"$(status_field "$URL_B" validator_set_size)" == "$VOTERS" ]] || die "/status does not report the replacement set"
 [[ "$(block_hash_at "$URL_B" "$H")" == "$H_HASH" ]] || die "block H is not the pin"
 [[ "$(hex32 "$URL_B/block/$H1" "d['header']['prev_hash']")" == "$H_HASH" ]] || die "H+1 does not extend the pin"
 ok "blocks 1..$TIP agree on every node: A up to H, the $VOTERS-member set with its quorum above"

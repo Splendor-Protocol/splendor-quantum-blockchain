@@ -75,20 +75,34 @@ func TestEngineAppliesTheAuthorityAmendmentPerHeight(t *testing.T) {
 	}
 }
 
-// A journal locked above the checkpoint on a block the retired key sealed
-// (a data directory copied from the retired validator) is refused; the
-// replacement's own lock passes, with or without its saved body.
+// A journal locked above the checkpoint on a block the replacement set did not
+// seal (a data directory copied from the retired validator, or a body whose
+// signature does not verify) is refused; the replacement's own signed lock
+// passes, with or without its saved body.
 func TestVoteJournalAboveTheCheckpointMustBeTheReplacementSets(t *testing.T) {
 	const checkpoint = 5
-	set, _ := testSet(t, 2)
-	retired, replacement := set[0].Address, set[1].Address
-	authorized := func(h uint64, a qcrypto.Address) bool { return h <= checkpoint || a == replacement }
-	lockOn := func(producer qcrypto.Address, withBody bool) *VoteJournal {
+	set, keys := testSet(t, 2)
+	replacement := set[1]
+	keyAt := func(h uint64, a qcrypto.Address) []byte {
+		if a == replacement.Address {
+			return replacement.PublicKey
+		}
+		return nil
+	}
+	lockOn := func(signer int, withBody bool) *VoteJournal {
 		j, err := OpenVoteJournal(filepath.Join(t.TempDir(), "vote-journal.json"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		b := &types.Block{Header: types.BlockHeader{Height: checkpoint + 1, ValidatorAddr: producer}, Hash: [32]byte{7}}
+		merkle, _ := types.ComputeTxMerkleRoot(nil)
+		b := &types.Block{Header: types.BlockHeader{Height: checkpoint + 1, ValidatorAddr: set[signer].Address,
+			TxMerkleRoot: merkle, AlgID: qcrypto.AlgMLDSA65}}
+		if b.Hash, err = b.ComputeHash(); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.SignBlock(keys[signer]); err != nil {
+			t.Fatal(err)
+		}
 		if err := j.Record(b.Header.Height, 0, b.Hash); err != nil {
 			t.Fatal(err)
 		}
@@ -99,14 +113,13 @@ func TestVoteJournalAboveTheCheckpointMustBeTheReplacementSets(t *testing.T) {
 		}
 		return j
 	}
-	if err := lockOn(replacement, true).CheckAuthority(checkpoint, authorized); err != nil {
+	if err := lockOn(1, true).CheckAuthority(checkpoint, keyAt); err != nil {
 		t.Fatalf("the replacement's own lock: %v", err)
 	}
-	if err := lockOn(retired, true).CheckAuthority(checkpoint, authorized); err == nil {
-		t.Fatal("a lock on the retired key's block was accepted")
-	}
-	// An honest node stopped between the lock and its body must restart.
-	if err := lockOn(replacement, false).CheckAuthority(checkpoint, authorized); err != nil {
+	if err := lockOn(1, false).CheckAuthority(checkpoint, keyAt); err != nil {
 		t.Fatalf("a lock whose body is missing: %v", err)
+	}
+	if err := lockOn(0, true).CheckAuthority(checkpoint, keyAt); err == nil {
+		t.Fatal("a lock on the retired key's block was accepted")
 	}
 }

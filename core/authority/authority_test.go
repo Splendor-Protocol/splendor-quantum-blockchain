@@ -142,6 +142,18 @@ func TestResolveSelectsByGenesisThenByKey(t *testing.T) {
 	if _, err = Resolve(Identity{GenesisHash: &genesis}, []Spec{spec, dup}); err == nil || !strings.Contains(err.Error(), "both match") {
 		t.Fatalf("double match accepted: %v", err)
 	}
+	// No genesis and no key known: a stored block equal to the pinned
+	// checkpoint selects the record (a snapshot joiner restarted bare).
+	pinned, _ := parseHash32("block_hash", spec.BlockHash)
+	stored := func(want [32]byte) func(uint64) ([32]byte, bool) {
+		return func(h uint64) ([32]byte, bool) { return want, h == spec.Height }
+	}
+	if a, err = Resolve(Identity{StoredBlock: stored(pinned)}, specs); err != nil || a == nil {
+		t.Fatalf("by stored checkpoint: %v, %v", a, err)
+	}
+	if a, err = Resolve(Identity{StoredBlock: stored(other)}, specs); err != nil || a != nil {
+		t.Fatalf("another stored block matched: %v, %v", a, err)
+	}
 	broken := spec
 	broken.StateRoot = ""
 	if _, err = Resolve(Identity{GenesisHash: &genesis}, []Spec{broken}); !errors.Is(err, ErrIncomplete) {

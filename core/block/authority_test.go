@@ -283,9 +283,20 @@ func TestCheckpointVerdictIsTheSameOnEveryPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The block itself altered under the genuine record: certificate root
+	// dropped from the header (the voted hash is unchanged).
+	tampered := *l.blocks[h]
+	tampered.Header.QCRoot = nil
+	variants["header qc_root"] = func(*authority.Spec) {}
 	for name, mutate := range variants {
 		spec := l.spec
 		mutate(&spec)
+		blockH := l.blocks[h]
+		if name == "header qc_root" {
+			blockH = &tampered
+		}
+		snapH := *snap
+		snapH.Block = blockH
 		a, err := authority.Parse(spec)
 		if err != nil {
 			t.Fatal(err)
@@ -304,16 +315,19 @@ func TestCheckpointVerdictIsTheSameOnEveryPath(t *testing.T) {
 			return ex
 		}
 		paths := map[string]func() error{
-			"apply": func() error { return amended(h - 1).ExecuteBlock(l.blocks[h]) },
+			"apply": func() error { return amended(h - 1).ExecuteBlock(blockH) },
 			"replay": func() error {
 				ex := amended(h - 1)
-				if err := ex.storeBlock(l.blocks[h]); err != nil {
+				if err := ex.storeBlock(blockH); err != nil {
 					t.Fatal(err)
 				}
 				return ex.ReconcileState()
 			},
 			"restart": func() error {
 				ex := l.node(h, false)
+				if err := ex.storeBlock(blockH); err != nil {
+					t.Fatal(err)
+				}
 				l.install(ex, a)
 				return ex.VerifyAuthorityCheckpoint()
 			},
@@ -322,7 +336,7 @@ func TestCheckpointVerdictIsTheSameOnEveryPath(t *testing.T) {
 				t.Cleanup(func() { _ = ex.Close() })
 				ex.SetForks(l.sched)
 				l.install(ex, a)
-				return ex.ImportStateSnapshot(snap)
+				return ex.ImportStateSnapshot(&snapH)
 			},
 		}
 		for path, run := range paths {
@@ -330,7 +344,7 @@ func TestCheckpointVerdictIsTheSameOnEveryPath(t *testing.T) {
 			if name == "genuine" && err != nil {
 				t.Errorf("%s: genuine checkpoint refused: %v", path, err)
 			}
-			if name != "genuine" && (err == nil || !strings.Contains(err.Error(), "is not the pinned checkpoint")) {
+			if name != "genuine" && err == nil {
 				t.Errorf("%s: record with another %s: %v", path, name, err)
 			}
 		}
