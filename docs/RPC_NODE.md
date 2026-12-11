@@ -184,18 +184,15 @@ journalctl -u sqc-follower -f
 
 ## Auth: what a follower does and does not need
 
-Follower **pull-sync** (sealed `get_block` / `get_latest` / `get_state_snapshot`)
-is not token-gated. An RPC node catches up with `--genesis-hash`,
-`--genesis-doc-hash`, `--peer` and `--peer-pin` and **no** `--rpc-auth-token`.
-Without a token the node answers sealed write kinds with 503 (`write plane
-disabled`) and plaintext `POST /block` with 410. That is the intended state
-for a follower.
+An RPC follower uses `--genesis-hash`, `--genesis-doc-hash`, `--peer` and
+`--peer-pin` to download and verify blocks over the sealed transport. Reading
+blocks and forwarding signed transactions both work with the cluster token unset.
 
-**Tx relay to a producer still requires the cluster write-plane token.**
-Sealed `KindTx` is on the write plane today. A public RPC that accepts
-`POST /tx/submit` cannot propagate that transaction to a producer unless both
-sides share `--rpc-auth-token`. That is a current limitation; see
-[`PEER_AUTH.md`](PEER_AUTH.md). Do not add `--rpc-auth-token` just to sync.
+To accept user transactions, configure a block producer as a `--peer`. The
+follower relays each locally admitted transaction one hop. The producer checks
+its signature and admission rules. An accepted submission enters the mempool.
+Use the transaction receipt to confirm inclusion. Peer announcements and block
+pushes require the receiving node's write-plane token. [Peer authorization](PEER_AUTH.md)
 
 ## Expose client RPC (only when intended)
 
@@ -345,5 +342,14 @@ binary (or the stamped release image), then `systemctl restart
 sqc-follower`. The data dir stays. Do **not** run `sqc update --clean`
 or any installer path that wipes or re-genesises the store. A public
 join is never “mint a new chain.”
+
+For a consensus upgrade, install the agreed future fork schedule on every
+validator and follower. On the first restart with the extended document, use
+`--allow-fork-extension` and its independently verified `--genesis-doc-hash`.
+Keep the original `--genesis-hash` and data directory. The node accepts new
+entries above its own committed height. A follower that misses the receipt-root
+upgrade stops at the last compatible block and can catch up after updating.
+Before crediting deposits, check that the follower is advancing and matches a
+trusted mainnet block hash at the same recent height.
 
 API inventory: [`RPC_API.md`](RPC_API.md).

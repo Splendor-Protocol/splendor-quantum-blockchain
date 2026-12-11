@@ -1,6 +1,7 @@
 package block
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 
+	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
@@ -47,10 +49,12 @@ const (
 // are committed. A marker present at startup means import was interrupted and
 // must be completed or rolled back.
 type snapshotImportMarker struct {
-	Height    uint64   `json:"height"`
-	BlockHash [32]byte `json:"block_hash"`
-	StateRoot [32]byte `json:"state_root"`
-	ChainID   string   `json:"chain_id"`
+	Height       uint64    `json:"height"`
+	BlockHash    [32]byte  `json:"block_hash"`
+	StateRoot    [32]byte  `json:"state_root"`
+	ChainID      string    `json:"chain_id"`
+	ArchiveLimit int64     `json:"archive_limit,omitempty"`
+	VotesHash    *[32]byte `json:"votes_hash,omitempty"`
 	// Phase tracks how far import progressed before interruption
 	// "started" = marker written, nothing stored yet
 	// "block_stored" = block is in blockstore, state import pending
@@ -894,7 +898,29 @@ func (e *Executor) classifySnapshotBlock(marker *snapshotImportMarker) (snapClas
 	if block.Hash != marker.BlockHash {
 		return snapConflict, block, nil
 	}
+	if err := e.verifyRecoveryHead(block, marker); err != nil {
+		return snapConflict, block, fmt.Errorf("recovery: stored head: %w", err)
+	}
 	return snapMatch, block, nil
+}
+
+func (e *Executor) verifyRecoveryHead(b *types.Block, marker *snapshotImportMarker) error {
+	if b.Hash != marker.BlockHash || b.Header.Height != marker.Height || b.Header.StateRoot != marker.StateRoot ||
+		(marker.ChainID != "" && b.Header.ChainID != marker.ChainID) {
+		return errors.New("snapshot head differs from the recovery marker")
+	}
+	if b.Header.Height == 0 {
+		if genesis, ok := e.GenesisHash(); ok && b.Hash != genesis {
+			return errors.New("snapshot genesis differs from the established chain")
+		}
+	}
+	if marker.VotesHash != nil {
+		return e.verifyCheckpointHead(b, *marker.VotesHash)
+	}
+	if err := b.Validate(); err != nil {
+		return err
+	}
+	return e.verifyChainIdentity(b)
 }
 
 func (e *Executor) classifySnapshotState(marker *snapshotImportMarker) snapClass {
@@ -962,7 +988,7 @@ func (e *Executor) restoreSnapshotBlockFromEvidence(marker *snapshotImportMarker
 	if d, err := e.openSnapshotDownload(); err != nil {
 		log.Warn().Err(err).Msg("recovery: download staging unreadable; trying legacy staging")
 	} else if d != nil && d.Head() != nil && d.Head().Hash == marker.BlockHash {
-		if err := e.verifyChainIdentity(d.Head()); err != nil {
+		if err := e.verifyRecoveryHead(d.Head(), marker); err != nil {
 			return fmt.Errorf("recovery: snapshot head identity: %w", err)
 		}
 		if err := e.storeBlock(d.Head()); err != nil {
@@ -982,7 +1008,7 @@ func (e *Executor) restoreSnapshotBlockFromEvidence(marker *snapshotImportMarker
 		return fmt.Errorf("recovery: staged block hash %x != marker %x — evidence kept",
 			staged.Block.Hash[:8], marker.BlockHash[:8])
 	}
-	if err := e.verifyChainIdentity(staged.Block); err != nil {
+	if err := e.verifyRecoveryHead(staged.Block, marker); err != nil {
 		return fmt.Errorf("recovery: snapshot head identity: %w", err)
 	}
 	if err := e.storeBlock(staged.Block); err != nil {
@@ -1009,6 +1035,24 @@ func (e *Executor) HasIncompleteSnapshotImport() bool {
 	return err == nil && m != nil
 }
 
+// SnapshotRecoveryAnchor describes the verified import recorded by this node
+// before it started writing either store. It never reads an external archive.
+type SnapshotRecoveryAnchor struct {
+	Height    uint64
+	ChainID   string
+	BlockHash [32]byte
+	VotesHash *[32]byte
+}
+
+// PendingSnapshotAnchor returns nil when no interrupted import needs recovery.
+func (e *Executor) PendingSnapshotAnchor() (*SnapshotRecoveryAnchor, error) {
+	m, err := e.readSnapshotMarker()
+	if err != nil || m == nil {
+		return nil, err
+	}
+	return &SnapshotRecoveryAnchor{Height: m.Height, ChainID: m.ChainID, BlockHash: m.BlockHash, VotesHash: m.VotesHash}, nil
+}
+
 func (e *Executor) snapshotDownloadPath() string {
 	if e.dataDir == "" {
 		return ""
@@ -1027,7 +1071,13 @@ func (e *Executor) openSnapshotDownload() (*state.SnapshotDownload, error) {
 	if _, err := os.Stat(filepath.Join(path, "progress.json")); os.IsNotExist(err) {
 		return nil, nil
 	}
-	return state.OpenSnapshotDownload(path, 0)
+	var limit int64
+	if marker, err := e.readSnapshotMarker(); err != nil {
+		return nil, err
+	} else if marker != nil {
+		limit = marker.ArchiveLimit
+	}
+	return state.OpenSnapshotDownload(path, limit)
 }
 
 func (e *Executor) deleteSnapshotDownload() error {
@@ -1054,17 +1104,64 @@ func (e *Executor) deleteSnapshotEvidence() error {
 // ImportSnapshotDownload adopts a completed on-disk chunked download. Used by
 // StateSync so a large snapshot is never assembled into a second RAM copy.
 func (e *Executor) ImportSnapshotDownload(dir string) error {
-	d, err := state.OpenSnapshotDownload(dir, 0)
+	return e.importSnapshotDownload(dir, nil, nil, 0)
+}
+
+// ImportPinnedCheckpoint uses independently finalized commitments to both the
+// voted block and its certificate. A checkpoint may follow a validator rotation.
+func (e *Executor) ImportPinnedCheckpoint(dir string, expected, votesHash [32]byte, maxBytes int64) error {
+	if expected == ([32]byte{}) || votesHash == ([32]byte{}) || maxBytes <= 0 {
+		return errors.New("checkpoint requires block and certificate pins and a positive size limit")
+	}
+	return e.importSnapshotDownload(dir, &expected, &votesHash, maxBytes)
+}
+
+// The voted hash omits the certificate. Its pin comes from a fully validating
+// source that knows the parent validator set, which can differ from this state.
+func (e *Executor) verifyCheckpointHead(b *types.Block, votesHash [32]byte) error {
+	if err := b.Validate(); err != nil {
+		return err
+	}
+	if err := e.verifyChainIdentity(b); err != nil {
+		return err
+	}
+	root := types.ComputeQCRoot(b.Votes)
+	if root != votesHash || (len(b.Votes) > 0 && !bytes.Equal(b.Header.QCRoot, root[:])) {
+		return errors.New("checkpoint certificate differs from the trusted pin")
+	}
+	pk, err := qcrypto.PublicKeyFromBytes(b.ValidatorPubKey)
+	if err != nil || qcrypto.DeriveAddress(pk) != b.Header.ValidatorAddr {
+		return errors.New("checkpoint producer key differs from header")
+	}
+	return b.VerifySignature(b.ValidatorPubKey)
+}
+
+func (e *Executor) importSnapshotDownload(dir string, expected, votesHash *[32]byte, maxBytes int64) error {
+	var d *state.SnapshotDownload
+	var err error
+	if expected != nil {
+		d, err = state.OpenSnapshotArchive(dir, maxBytes)
+	} else {
+		d, err = state.OpenSnapshotDownload(dir, maxBytes)
+	}
 	if err != nil {
 		return err
 	}
 	if !d.Done() || d.Head() == nil {
 		return state.ErrSnapshotDownloadIncomplete
 	}
+	b := d.Head()
+	if expected != nil {
+		if b.Hash != *expected {
+			return errors.New("checkpoint block hash differs from the trusted pin")
+		}
+		if err := e.verifyCheckpointHead(b, *votesHash); err != nil {
+			return err
+		}
+	}
 	if err := d.VerifyRoot(); err != nil {
 		return err
 	}
-	b := d.Head()
 	if b.Header.Height != d.Height() {
 		return fmt.Errorf("state snapshot says height %d but its block is at %d", d.Height(), b.Header.Height)
 	}
@@ -1084,8 +1181,15 @@ func (e *Executor) ImportSnapshotDownload(dir string) error {
 	if err != nil {
 		return fmt.Errorf("read chain head: %w", err)
 	}
+	if votesHash != nil && latest != nil && latest.Hash == b.Hash {
+		if err := e.verifyCheckpointHead(latest, *votesHash); err != nil {
+			return fmt.Errorf("stored checkpoint: %w", err)
+		}
+	}
 	if latest != nil && e.snapshotAlreadyAppliedLocked(latest, d.Height(), b) {
-		_ = d.Remove()
+		if expected == nil {
+			_ = d.Remove()
+		}
 		_ = e.deleteSnapshotMarker()
 		_ = e.deleteSnapshotStaging()
 		return nil
@@ -1104,13 +1208,21 @@ func (e *Executor) ImportSnapshotDownload(dir string) error {
 	if b.Header.Height == 0 && e.genesisHash != nil && b.Hash != *e.genesisHash {
 		return fmt.Errorf("state snapshot's block 0 hashes to %x, pinned --genesis-hash is %x", b.Hash[:8], e.genesisHash[:8])
 	}
+	if expected != nil {
+		d, err = d.StageArchive(e.snapshotDownloadPath())
+		if err != nil {
+			return fmt.Errorf("stage checkpoint for recovery: %w", err)
+		}
+	}
 
 	marker := &snapshotImportMarker{
-		Height:    d.Height(),
-		BlockHash: b.Hash,
-		StateRoot: b.Header.StateRoot,
-		ChainID:   b.Header.ChainID,
-		Phase:     phaseStarted,
+		ArchiveLimit: maxBytes,
+		VotesHash:    votesHash,
+		Height:       d.Height(),
+		BlockHash:    b.Hash,
+		StateRoot:    b.Header.StateRoot,
+		ChainID:      b.Header.ChainID,
+		Phase:        phaseStarted,
 	}
 	if err := e.writeSnapshotMarker(marker); err != nil {
 		return fmt.Errorf("write recovery marker: %w", err)

@@ -94,7 +94,7 @@ describe('security-errors SQDP-1 codes', () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes('/receipt')) {
-        return new Response(JSON.stringify({ status: 0, error: 'module reverted' }), {
+        return new Response(JSON.stringify({ tx_hash: 'aa'.repeat(32), status: 0, error: 'module reverted' }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });

@@ -197,6 +197,12 @@ func TestSealedBlockRelayIsStillTokenGated(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	cache := network.NewIdentityCache()
+	if err := cache.SendSealed(srv.URL, "write-secret", network.KindBlock, []byte(`{}`)); err == nil {
+		t.Fatal("an unpinned peer received a privileged relay")
+	}
+	if err := cache.Pin(srv.URL, pub.Bytes()); err != nil {
+		t.Fatal(err)
+	}
 	if err := cache.SendSealed(srv.URL, "write-secret", network.KindBlock, []byte(`{"hello":1}`)); err != nil {
 		t.Fatalf("sealed block relay with the token: %v", err)
 	}

@@ -1,0 +1,4 @@
+contract LegacyConstant {
+    function qrc20Balance() internal pure returns (uint256) { return 7; }
+    function get() public pure returns (uint256) { return qrc20Balance(); }
+}

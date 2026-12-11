@@ -231,6 +231,10 @@ func OpName(op byte) string {
 		return "SELFDESTRUCT"
 	case OpCREATE2:
 		return "CREATE2"
+	case OpQRC20Balance:
+		return "QRC20BALANCE"
+	case OpQRC20Transfer:
+		return "QRC20TRANSFER"
 	case OpTRANSFER:
 		return "TRANSFER"
 	case OpBALANCE:

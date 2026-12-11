@@ -73,6 +73,7 @@ export class MockTransport implements Transport {
     submit: object[];
   } = { get: [], post: [], moduleCall: [], submit: [] };
 
+  private submitted = new Set<string>();
   private nonces = new Map<string, number>();
   private balances = new Map<string, string>();
 
@@ -227,7 +228,9 @@ export class MockTransport implements Transport {
       const n = this.nonces.get(from) ?? 0;
       this.nonces.set(from, n + 1);
     }
-    return { status: 'ok', hash: '0x' + 'ab'.repeat(32) };
+    const hash = this.calls.submit.length.toString(16).padStart(64, '0');
+    this.submitted.add(hash);
+    return { status: 'ok', hash: '0x' + hash };
   }
 
   async x402Verify(requirements: object, payload: object) {
@@ -244,8 +247,10 @@ export class MockTransport implements Transport {
 
   async waitForConfirmation(opts: ConfirmationOpts): Promise<ConfirmationResult> {
     if (this.handlers.waitForConfirmation) return this.handlers.waitForConfirmation(opts);
+    const hash = opts.hash?.replace(/^0x/i, '').toLowerCase();
+    if (!hash || !this.submitted.has(hash)) throw BridgeError.txNotConfirmed('No simulated receipt for this transaction');
     const { nonce } = await this.getNonce(opts.from);
-    return { confirmed: true, nonce: Math.max(nonce, opts.nonceBefore + 1) };
+    return { confirmed: true, nonce, receipt: { tx_hash: hash, status: 1 } };
   }
 
   subscribe(

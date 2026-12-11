@@ -6,7 +6,7 @@ writes later is their code; these modules are ours.
 
 | Standard | What it is | Who may mint |
 | --- | --- | --- |
-| **QRC-20** | Fungible token (routed) | Collection **owner** (the deployer), unless they transfer ownership |
+| **QRC-20** | Fungible tokens with decimal precision | Managed issues have an owner. Fixed issues have no mint authority after creation. |
 | **QRC-721** | NFT (routed, `qrc721_v1`) | Collection **owner** only |
 | **QRC-1155** | Multi-token / editions (routed, `qrc1155_v1`) | Collection **owner** only |
 | **QRC-4626** | Vault shares — **not routed** | Not a live native module in this revision |

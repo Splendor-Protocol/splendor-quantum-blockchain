@@ -27,14 +27,14 @@ var rootWorkers = func() int {
 // mutates a tree once it is built — a commit installs a new one — so a reader
 // holding a tree can walk it without the StateDB lock.
 //
-// Keys sit back to back in one arena indexed by offsets instead of in a slice
-// of strings, so a tree holds no pointers for the garbage collector to trace;
-// at a million leaves that is the difference between one object and a million.
+// Keys and digests use immutable pages shared between successive roots.
 type leafTree struct {
-	arena []byte
-	offs  []uint32   // key i is arena[offs[i]:offs[i+1]]; len(offs) == size()+1
-	dig   [][32]byte // dig[i] is leafDigest(key i, value hash i)
-	root  [32]byte
+	keys    []keyPage
+	keySize uint64
+	count   int
+	chunks  [][][32]byte // leaf digests in aligned, immutable pages
+	upper   [][][32]byte // upper[0] contains one root per page
+	root    [32]byte
 }
 
 // size is the number of leaves. A nil tree (a simulation sandbox) has none.
@@ -42,7 +42,7 @@ func (t *leafTree) size() int {
 	if t == nil {
 		return 0
 	}
-	return len(t.dig)
+	return t.count
 }
 
 // rootOrEmpty is the tree's root, or the empty-state root for a nil tree.
@@ -53,23 +53,76 @@ func (t *leafTree) rootOrEmpty() [32]byte {
 	return t.root
 }
 
-func (t *leafTree) keyBytes(i int) []byte { return t.arena[t.offs[i]:t.offs[i+1]] }
+// Fixed page width is local indexing metadata. Every committed root uses the original pairing rule.
+const digestPage = 1024
+
+func (t *leafTree) digest(i int) [32]byte { return t.chunks[i/digestPage][i%digestPage] }
+
+func indexedTree(arena []byte, offs []uint64, leaves [][32]byte) *leafTree {
+	t := &leafTree{keys: packKeyPages(arena, offs), keySize: uint64(len(arena)), count: len(leaves), root: stateEmptyRoot}
+	if len(leaves) == 0 {
+		return t
+	}
+	count := (len(leaves)-1)/digestPage + 1
+	t.chunks = make([][][32]byte, count)
+	roots := make([][32]byte, count)
+	for i := range roots {
+		lo := i * digestPage
+		t.chunks[i] = leaves[lo:min(lo+digestPage, len(leaves))]
+	}
+	t.buildUpper(roots, nil)
+	return t
+}
+
+// Reuse the root of every aligned digest page shared with the previous view.
+func (t *leafTree) buildUpper(roots [][32]byte, reused []bool) {
+	count := len(roots)
+	var next atomic.Int64
+	var workers sync.WaitGroup
+	for range max(1, min(rootWorkers(), count)) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			scratch := make([][32]byte, digestPage/2)
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= count {
+					return
+				}
+				if len(reused) == 0 || !reused[i] {
+					roots[i] = reduceInto(t.chunks[i], scratch)
+				}
+			}
+		}()
+	}
+	workers.Wait()
+	t.upper = append(t.upper, roots)
+	for len(roots) > 1 {
+		up := make([][32]byte, (len(roots)+1)/2)
+		for i := range up {
+			up[i] = parentDigest(roots, i)
+		}
+		t.upper = append(t.upper, up)
+		roots = up
+	}
+	t.root = roots[0]
+}
+
+func parentDigest(level [][32]byte, parent int) [32]byte {
+	left := 2 * parent
+	if left+1 == len(level) {
+		return level[left]
+	}
+	return internalHash(level[left], level[left+1])
+}
 
 func (t *leafTree) key(i int) string { return string(t.keyBytes(i)) }
-
-// find returns the index of key, or the index it would be inserted at and
-// false when the tree does not hold it.
-func (t *leafTree) find(key string) (int, bool) {
-	n := t.size()
-	i := sort.Search(n, func(i int) bool { return string(t.keyBytes(i)) >= key })
-	return i, i < n && string(t.keyBytes(i)) == key
-}
 
 // leafTreeBuilder assembles a tree from leaves supplied in strictly increasing
 // key order, which is the order LevelDB iterates in.
 type leafTreeBuilder struct {
 	arena []byte
-	offs  []uint32
+	offs  []uint64
 	dig   [][32]byte
 }
 
@@ -82,24 +135,21 @@ func (b *leafTreeBuilder) add(key []byte, d [32]byte) error {
 			return fmt.Errorf("state: leaf key %q does not sort after %q", key, prev)
 		}
 	}
-	// Offsets are uint32, so all keys together are capped at 4 GiB — some 60
-	// million account leaves. Every node reaches the cap at the same block and
-	// stops there, which is a halt rather than a fork; widen the offsets long
-	// before the state gets near it.
-	if uint64(len(b.arena))+uint64(len(key)) > math.MaxUint32 {
-		return errors.New("state: leaf keys exceed the 4 GiB index arena")
+	// Guard the host slice capacity before allocating. Offsets are local metadata.
+	if len(key) > math.MaxInt-len(b.arena) {
+		return errors.New("state: leaf keys exceed the host address space")
 	}
 	b.arena = append(b.arena, key...)
-	b.offs = append(b.offs, uint32(len(b.arena)))
+	b.offs = append(b.offs, uint64(len(b.arena)))
 	b.dig = append(b.dig, d)
 	return nil
 }
 
 func (b *leafTreeBuilder) build() *leafTree {
 	if len(b.offs) == 0 {
-		b.offs = []uint32{0}
+		b.offs = []uint64{0}
 	}
-	return &leafTree{arena: b.arena, offs: b.offs, dig: b.dig, root: reduceRoot(b.dig)}
+	return indexedTree(b.arena, b.offs, b.dig)
 }
 
 // leafTreeFromIndex builds the tree over a leaf index (key -> value hash), as
@@ -109,12 +159,15 @@ func leafTreeFromIndex(index map[string][32]byte) (*leafTree, error) {
 	size := 0
 	for k := range index {
 		keys = append(keys, k)
+		if len(k) > math.MaxInt-size {
+			return nil, errors.New("state: leaf keys exceed the host address space")
+		}
 		size += len(k)
 	}
 	sort.Strings(keys)
 	b := leafTreeBuilder{
 		arena: make([]byte, 0, size),
-		offs:  make([]uint32, 0, len(keys)+1),
+		offs:  make([]uint64, 0, len(keys)+1),
 		dig:   make([][32]byte, 0, len(keys)),
 	}
 	for _, k := range keys {
@@ -189,6 +242,9 @@ func (t *leafTree) apply(delta []leafChange) (*leafTree, error) {
 		pos[i], found[i] = t.find(c.key)
 		if !found[i] {
 			inserts++
+			if len(c.key) > math.MaxInt-insertBytes {
+				return nil, errors.New("state: leaf keys exceed the host address space")
+			}
 			insertBytes += len(c.key)
 		}
 	}
@@ -196,7 +252,7 @@ func (t *leafTree) apply(delta []leafChange) (*leafTree, error) {
 	if inserts == 0 {
 		unchanged := true
 		for i, c := range delta {
-			if t.dig[pos[i]] != c.dig {
+			if t.digest(pos[i]) != c.dig {
 				unchanged = false
 				break
 			}
@@ -204,66 +260,116 @@ func (t *leafTree) apply(delta []leafChange) (*leafTree, error) {
 		if unchanged {
 			return t, nil
 		}
-		// Same keys: share the key arena, replace digests in a copy.
-		dig := make([][32]byte, n)
-		copy(dig, t.dig)
-		for i, c := range delta {
-			dig[pos[i]] = c.dig
+		// Rehash only pages containing changed balances and their ancestors.
+		copyTree := *t
+		copyTree.chunks = append([][][32]byte(nil), t.chunks...)
+		copyTree.upper = make([][][32]byte, len(t.upper))
+		for i, level := range t.upper {
+			copyTree.upper[i] = append([][32]byte(nil), level...)
 		}
-		return &leafTree{arena: t.arena, offs: t.offs, dig: dig, root: reduceRoot(dig)}, nil
+		var changed []int
+		for i, c := range delta {
+			page := pos[i] / digestPage
+			if len(changed) == 0 || changed[len(changed)-1] != page {
+				copyTree.chunks[page] = append([][32]byte(nil), t.chunks[page]...)
+				changed = append(changed, page)
+			}
+			copyTree.chunks[page][pos[i]%digestPage] = c.dig
+		}
+		scratch := make([][32]byte, digestPage/2)
+		for _, page := range changed {
+			copyTree.upper[0][page] = reduceInto(copyTree.chunks[page], scratch)
+		}
+		for depth := 1; depth < len(t.upper); depth++ {
+			parents := changed[:0]
+			for _, i := range changed {
+				p := i / 2
+				if len(parents) > 0 && parents[len(parents)-1] == p {
+					continue
+				}
+				parents = append(parents, p)
+				copyTree.upper[depth][p] = parentDigest(copyTree.upper[depth-1], p)
+			}
+			changed = parents
+		}
+		copyTree.root = copyTree.upper[len(t.upper)-1][0]
+		return &copyTree, nil
 	}
 
-	baseArena := 0
-	if t != nil {
-		baseArena = len(t.arena)
-	}
-	if uint64(baseArena)+uint64(insertBytes) > math.MaxUint32 { // see leafTreeBuilder.add
-		return nil, errors.New("state: leaf keys exceed the 4 GiB index arena")
+	if inserts > math.MaxInt-n {
+		return nil, errors.New("state: too many leaves")
 	}
 	m := n + inserts
-	arena := make([]byte, 0, baseArena+insertBytes)
-	offs := make([]uint32, 1, m+1)
-	dig := make([][32]byte, 0, m)
-
-	// copyBase appends base leaves [a, b) unchanged.
-	copyBase := func(a, b int) {
-		if a >= b {
-			return
-		}
-		start := uint32(len(arena))
-		arena = append(arena, t.arena[t.offs[a]:t.offs[b]]...)
-		for i := a; i < b; i++ {
-			offs = append(offs, t.offs[i+1]-t.offs[a]+start)
-		}
-		dig = append(dig, t.dig[a:b]...)
+	result := &leafTree{count: m, keySize: uint64(insertBytes)}
+	var keys []keyPage
+	if t != nil {
+		keys = t.keys
+		result.keySize += t.keySize
 	}
-	addLeaf := func(key []byte, d [32]byte) {
-		arena = append(arena, key...)
-		offs = append(offs, uint32(len(arena)))
-		dig = append(dig, d)
+	additions := make([]keyInsertion, 0, inserts)
+	for i, c := range delta {
+		if !found[i] {
+			additions = append(additions, keyInsertion{pos[i], c.key})
+		}
 	}
+	result.keys = insertKeys(keys, additions)
 
-	next := 0 // the first base leaf not yet copied
+	count := (m-1)/digestPage + 1
+	result.chunks = make([][][32]byte, count)
+	roots := make([][32]byte, count)
+	reused := make([]bool, count)
+	out := 0
+	appendDigests := func(digests [][32]byte) {
+		for len(digests) > 0 {
+			page := out / digestPage
+			if result.chunks[page] == nil {
+				result.chunks[page] = make([][32]byte, 0, min(digestPage, m-out))
+			}
+			take := min(len(digests), cap(result.chunks[page])-len(result.chunks[page]))
+			result.chunks[page] = append(result.chunks[page], digests[:take]...)
+			out += take
+			digests = digests[take:]
+		}
+	}
+	copyBase := func(lo, hi int) {
+		for lo < hi {
+			page, offset := lo/digestPage, lo%digestPage
+			take := min(hi-lo, len(t.chunks[page])-offset)
+			if out%digestPage == 0 && offset == 0 && take == digestPage {
+				target := out / digestPage
+				result.chunks[target] = t.chunks[page]
+				roots[target] = t.upper[0][page]
+				reused[target] = true
+				out += take
+			} else {
+				appendDigests(t.chunks[page][offset : offset+take])
+			}
+			lo += take
+		}
+	}
+	next := 0
 	for i, c := range delta {
 		copyBase(next, pos[i])
+		appendDigests([][32]byte{c.dig})
+		next = pos[i]
 		if found[i] {
-			addLeaf(t.keyBytes(pos[i]), c.dig)
-			next = pos[i] + 1
-		} else {
-			addLeaf([]byte(c.key), c.dig)
-			next = pos[i]
+			next++
 		}
 	}
 	copyBase(next, n)
-	return &leafTree{arena: arena, offs: offs, dig: dig, root: reduceRoot(dig)}, nil
+	result.buildUpper(roots, reused)
+	return result, nil
 }
 
 // proofSteps walks leaf i up to the root, recording each sibling and the side
 // it sits on. A carried odd node has no sibling and adds no step.
 func (t *leafTree) proofSteps(ctx context.Context, i int) ([]MerkleStep, error) {
-	level := t.dig
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	level := t.chunks[i/digestPage]
 	var steps []MerkleStep
-	idx := i
+	idx := i % digestPage
 	for len(level) > 1 {
 		next := make([][32]byte, 0, (len(level)+1)/2)
 		for j := 0; j < len(level); j += 2 {
@@ -287,7 +393,15 @@ func (t *leafTree) proofSteps(ctx context.Context, i int) ([]MerkleStep, error) 
 		idx /= 2
 		level = next
 	}
-	return steps, nil
+	idx = i / digestPage
+	for _, level := range t.upper {
+		sibling := idx ^ 1
+		if sibling < len(level) {
+			steps = append(steps, MerkleStep{Sibling: level[sibling], Left: sibling < idx})
+		}
+		idx /= 2
+	}
+	return steps, ctx.Err()
 }
 
 // reduceRoot is the Merkle root over leaf digests already in key order: pairs

@@ -396,31 +396,30 @@ export class SqRpc {
   }
 
   /**
-   * Confirmation: prefer receipt index when `hash` is set; fall back to nonce advance.
+   * Confirmation requires an indexed receipt for the submitted transaction.
    * Receipt path requires status === 1 (success); status === 0 throws TX_FAILED.
    * Transport failures (NETWORK/TIMEOUT/RPC_UNAVAILABLE) fail fast after a few consecutive polls —
    * they are not treated as “not indexed yet”.
-   * Caveat (nonce-only path): another tx from the same account can advance the nonce.
+   * An account nonce cannot identify a transaction or its execution result.
    */
   async waitForConfirmation(opts: {
     from: string;
     nonceBefore: number;
     timeoutMs?: number;
     pollMs?: number;
-    /** When set, poll GET /tx/{hash}/receipt first. */
+    /** The hash returned when the transaction was submitted. */
     hash?: string;
   }): Promise<{ confirmed: true; nonce: number; receipt?: Record<string, unknown> }> {
     const from = assertAddress(opts.from);
     const timeoutMs = opts.timeoutMs ?? 60_000;
     const pollMs = opts.pollMs ?? 1_000;
     const deadline = Date.now() + timeoutMs;
-    const hash = opts.hash?.replace(/^0x/i, '');
+    const hash = opts.hash?.replace(/^0x/i, '').toLowerCase();
+    if (!hash || !/^[0-9a-f]{64}$/.test(hash)) throw BridgeError.txNotConfirmed('A 32-byte transaction hash is required to confirm execution.');
     /** Cap each poll RPC so confirm wall-clock stays near timeoutMs. */
     const pollRequestTimeoutMs = Math.min(5_000, Math.max(1_500, Math.floor(timeoutMs / 12)));
     const MAX_INFRA = 3;
-    const NONCE_FALLBACK_AFTER = 5;
     let consecutiveInfra = 0;
-    let receiptMissingStreak = 0;
 
     const isInfra = (e: unknown): boolean => {
       if (!(e instanceof BridgeError)) return false;
@@ -432,107 +431,54 @@ export class SqRpc {
       );
     };
 
-    const isNotFound = (e: unknown): boolean => {
-      if (!(e instanceof BridgeError) || e.code !== 'RPC') return false;
-      const status = rpcHttpStatus(e);
-      return status === 404;
-    };
-
     while (Date.now() < deadline) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
       const attemptTimeout = Math.min(pollRequestTimeoutMs, remaining);
 
-      if (hash) {
-        try {
-          const receipt = await this.getTxReceipt(hash, attemptTimeout);
-          consecutiveInfra = 0;
-          const statusRaw = receipt.status;
-          let status: number | undefined;
-          if (typeof statusRaw === 'number') {
-            status = statusRaw;
-          } else if (typeof statusRaw === 'string' && statusRaw !== '') {
-            const lower = statusRaw.toLowerCase();
-            if (lower === 'failed' || lower === 'failure' || lower === 'error' || lower === 'reverted') {
-              status = 0;
-            } else if (lower === 'success' || lower === 'ok' || lower === 'confirmed') {
-              status = 1;
-            } else {
-              const n = Number(statusRaw);
-              status = Number.isFinite(n) ? n : undefined;
-            }
-          }
-
-          if (status === 0) {
-            const errMsg =
-              typeof receipt.error === 'string' && receipt.error
-                ? receipt.error
-                : 'transaction execution failed';
-            throw BridgeError.txFailed(errMsg, receipt);
-          }
-          if (status === 1) {
-            const { nonce } = await this.getNonce(from, attemptTimeout);
-            return { confirmed: true, nonce, receipt };
-          }
-          receiptMissingStreak += 1;
-        } catch (e) {
-          if (e instanceof BridgeError && e.code === 'TX_FAILED') throw e;
-          if (isInfra(e)) {
-            consecutiveInfra += 1;
-            if (consecutiveInfra >= MAX_INFRA) {
-              throw BridgeError.rpcUnavailable(
-                `RPC unavailable while confirming ${hash}: ${e instanceof Error ? e.message : String(e)}`,
-                { cause: e, hash },
-              );
-            }
-          } else if (isNotFound(e)) {
-            consecutiveInfra = 0;
-            receiptMissingStreak += 1;
+      try {
+        const receipt = await this.getTxReceipt(hash, attemptTimeout);
+        const receiptHash = typeof receipt.tx_hash === 'string' ? receipt.tx_hash.replace(/^0x/i, '').toLowerCase() : '';
+        const statusRaw = receiptHash === hash ? receipt.status : undefined;
+        let status: number | undefined;
+        if (typeof statusRaw === 'number') {
+          status = statusRaw;
+        } else if (typeof statusRaw === 'string' && statusRaw !== '') {
+          const lower = statusRaw.toLowerCase();
+          if (lower === 'failed' || lower === 'failure' || lower === 'error' || lower === 'reverted') {
+            status = 0;
+          } else if (lower === 'success' || lower === 'ok' || lower === 'confirmed') {
+            status = 1;
           } else {
-            // Other RPC (e.g. malformed) — treat as not indexed yet.
-            consecutiveInfra = 0;
-            receiptMissingStreak += 1;
+            const n = Number(statusRaw);
+            status = Number.isFinite(n) ? n : undefined;
           }
         }
 
-        if (receiptMissingStreak >= NONCE_FALLBACK_AFTER) {
-          try {
-            const { nonce } = await this.getNonce(from, attemptTimeout);
-            consecutiveInfra = 0;
-            if (nonce > opts.nonceBefore) {
-              return { confirmed: true, nonce };
-            }
-          } catch (e) {
-            if (isInfra(e)) {
-              consecutiveInfra += 1;
-              if (consecutiveInfra >= MAX_INFRA) {
-                throw BridgeError.rpcUnavailable(
-                  `RPC unavailable while confirming (nonce fallback): ${e instanceof Error ? e.message : String(e)}`,
-                  { cause: e, hash },
-                );
-              }
-            }
-          }
+        if (status === 0) {
+          const errMsg =
+            typeof receipt.error === 'string' && receipt.error
+              ? receipt.error
+              : 'transaction execution failed';
+          throw BridgeError.txFailed(errMsg, receipt);
         }
-      } else {
-        try {
+        if (status === 1) {
           const { nonce } = await this.getNonce(from, attemptTimeout);
+          return { confirmed: true, nonce, receipt };
+        }
+        consecutiveInfra = 0;
+      } catch (e) {
+        if (e instanceof BridgeError && e.code === 'TX_FAILED') throw e;
+        if (isInfra(e)) {
+          consecutiveInfra += 1;
+          if (consecutiveInfra >= MAX_INFRA) {
+            throw BridgeError.rpcUnavailable(
+              `RPC unavailable while confirming ${hash}: ${e instanceof Error ? e.message : String(e)}`,
+              { cause: e, hash },
+            );
+          }
+        } else {
           consecutiveInfra = 0;
-          if (nonce > opts.nonceBefore) {
-            return { confirmed: true, nonce };
-          }
-        } catch (e) {
-          if (isInfra(e)) {
-            consecutiveInfra += 1;
-            if (consecutiveInfra >= MAX_INFRA) {
-              throw BridgeError.rpcUnavailable(
-                `RPC unavailable while confirming: ${e instanceof Error ? e.message : String(e)}`,
-                { cause: e },
-              );
-            }
-          } else {
-            throw wrapUnknown(e, 'RPC');
-          }
         }
       }
 
@@ -541,8 +487,7 @@ export class SqRpc {
       await new Promise((r) => setTimeout(r, sleepMs));
     }
     throw BridgeError.txNotConfirmed(
-      `confirmation for ${from} did not complete within ${timeoutMs}ms` +
-        (hash ? ` (hash ${hash})` : ` (nonce still <= ${opts.nonceBefore})`),
+      `No matching receipt for ${hash} within ${timeoutMs}ms`,
     );
   }
 

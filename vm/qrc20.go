@@ -222,6 +222,15 @@ func (t *QRC20Token) requireOwner(caller qcrypto.Address) error {
 	if err != nil {
 		return err
 	}
+	if owner.IsZero() && caller.IsZero() {
+		policy, err := assetPolicy(t.stateDB, t.contract)
+		if err != nil {
+			return err
+		}
+		if policy == assetFixed {
+			return fmt.Errorf("QRC20: fixed issuance has no administrator")
+		}
+	}
 	if caller != owner {
 		return fmt.Errorf("QRC20: caller %s is not owner", caller)
 	}

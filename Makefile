@@ -161,8 +161,8 @@ vulncheck:
 
 # Install the toolchain declared in go.mod.
 install-go:
-	@echo "Installing Go 1.26.11..."
-	wget -q https://go.dev/dl/go1.26.11.linux-amd64.tar.gz -O /tmp/go.tar.gz
+	@echo "Installing Go 1.26.12..."
+	wget -q https://go.dev/dl/go1.26.12.linux-amd64.tar.gz -O /tmp/go.tar.gz
 	sudo rm -rf /usr/local/go
 	sudo tar -C /usr/local -xzf /tmp/go.tar.gz
 	rm /tmp/go.tar.gz

@@ -634,9 +634,16 @@ func (s *Syncer) TrustedPubKey() []byte {
 // that serves a different hash at the height is skipped, and every block is
 // authenticated exactly like FetchBlock (pinned key / active producer set).
 func (s *Syncer) FetchBlockByHash(height uint64, hash [32]byte) (*types.Block, error) {
+	return s.FetchBlockByHashContext(context.Background(), height, hash)
+}
+
+func (s *Syncer) FetchBlockByHashContext(ctx context.Context, height uint64, hash [32]byte) (*types.Block, error) {
 	var lastErr error
 	for _, peer := range s.pool.Addrs() {
-		b, err := s.fetcher.FetchBlock(peer, height)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		b, err := s.fetcher.FetchBlockContext(ctx, peer, height)
 		if err != nil {
 			lastErr = err
 			continue

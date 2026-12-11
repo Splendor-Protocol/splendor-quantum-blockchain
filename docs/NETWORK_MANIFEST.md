@@ -17,7 +17,7 @@ copying whatever an untrusted peer says.
 | Field | Value | Source |
 | --- | --- | --- |
 | Chain id | `splendor-quantum-1` | `/status.chain_id`; readme §20 |
-| Genesis block hash (`--genesis-hash`) | `ba748263713642d619abb7c4b4d596cddc0d9429f296c438beacf3e656510949` | `/status.genesis_hash` on a node that stores block 0; readme §20 |
+| Genesis block hash (`--genesis-hash`) | `d865193d3bd88fb4446626940e63b5658275342a0153638079cf9e962332a257` | `/status.genesis_hash` on a node that stores block 0; readme §20 |
 
 Genesis **document** hashing and block-zero hashing are different
 operations. This table pins block 0's header only.

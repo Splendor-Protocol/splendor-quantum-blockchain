@@ -211,6 +211,10 @@ func fetchPeerGenesis(peerURL string, policy genesisPolicy) (*genesiscfg.Genesis
 
 // stateSyncDeps is what runStateSync needs from the node.
 type stateSyncDeps struct {
+	checkpointDir   string
+	checkpoint      *[32]byte
+	checkpointVotes *[32]byte
+	checkpointLimit int64
 	// genesisPrepared is true when main already ran prepareStateSyncGenesis
 	// from a local --genesis; otherwise the document is fetched from peers.
 	genesisPrepared bool
@@ -261,6 +265,12 @@ func runStateSync(ctx context.Context, d stateSyncDeps) error {
 		}
 	}
 
+	if d.checkpoint != nil {
+		if d.checkpointVotes == nil {
+			return errors.New("missing checkpoint certificate pin")
+		}
+		return d.executor.ImportPinnedCheckpoint(d.checkpointDir, *d.checkpoint, *d.checkpointVotes, d.checkpointLimit)
+	}
 	for {
 		err := d.syncer.StateSync(ctx, d.executor.ImportStateSnapshot)
 		if err == nil {

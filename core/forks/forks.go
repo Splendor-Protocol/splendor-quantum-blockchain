@@ -144,6 +144,13 @@ const (
 	// AuthPolicyAdmissionV1 requires dual signatures on validator approve
 	// and revoke, after enrollment and validator admission are in force.
 	AuthPolicyAdmissionV1 = "auth_policy_admission_v1"
+	// VMNativeAssetsV1 enables contract-owned QRC-20 payments and fixed issuance.
+	VMNativeAssetsV1 = "vm_native_assets_v1"
+
+	// ReceiptRootV1 commits transaction outcomes and logs to the voted header.
+	ReceiptRootV1 = "receipt_root_v1"
+	// QCRoundV1 requires every signature on a block certificate to vote in the same round and phase.
+	QCRoundV1 = "qc_round_v1"
 )
 
 // Known lists every upgrade name this build understands.
@@ -156,7 +163,7 @@ var Known = []string{
 	MultiValidator, ModuleRevertV1, QRC20V2, QRC1155V1, ExchangeV1, VMRevertV1, BridgeV1,
 	VerifyV1, ValidatorsV1, LendingV1, OracleV1, MultisigV1, GovernanceV1, QRC721V1, QRC4626V1, MinFeeV1,
 	ModulesV2, ValidatorsAdmissionV1, BFTRoundsV1, VMGasV1, VerifyIdentityV1, VMCallV1, GenesisHashV1,
-	AuthPolicyEnrollV1, AuthPolicyAdmissionV1,
+	AuthPolicyEnrollV1, AuthPolicyAdmissionV1, VMNativeAssetsV1, ReceiptRootV1, QCRoundV1,
 }
 
 // Schedule maps an upgrade name to the height at which it takes effect.
@@ -254,6 +261,19 @@ func (s Schedule) Validate() error {
 			return fmt.Errorf("genesis schedules %s at height %d but %s only at height %d: "+
 				"the dependency must be in force no later than the upgrade that needs it",
 				ValidatorsAdmissionV1, at, ValidatorsV1, vAt)
+		}
+	}
+	if at, ok := s.At(VMNativeAssetsV1); ok {
+		for _, dependency := range []string{QRC20V2, VMRevertV1, VMGasV1, VMCallV1} {
+			h, scheduled := s.At(dependency)
+			if !scheduled || h > at {
+				return fmt.Errorf("%s requires %s at or before height %d", VMNativeAssetsV1, dependency, at)
+			}
+		}
+	}
+	if at, ok := s.At(QCRoundV1); ok {
+		if h, scheduled := s.At(MultiValidator); !scheduled || h > at {
+			return fmt.Errorf("%s requires %s at or before height %d", QCRoundV1, MultiValidator, at)
 		}
 	}
 	if at, ok := s.At(AuthPolicyAdmissionV1); ok {

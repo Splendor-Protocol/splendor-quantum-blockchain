@@ -216,6 +216,9 @@ func (tx *Transaction) FullHash() ([32]byte, error) {
 // Validate performs basic structural validation of a transaction.
 // It does NOT verify the signature (use VerifySignature for that).
 func (tx *Transaction) Validate() error {
+	if tx == nil {
+		return fmt.Errorf("missing transaction")
+	}
 	if tx.Version == 0 {
 		return fmt.Errorf("invalid version 0")
 	}

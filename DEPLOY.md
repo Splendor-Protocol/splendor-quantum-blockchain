@@ -165,13 +165,13 @@ sudo apt update && sudo apt upgrade -y
 sudo apt install -y curl wget git build-essential jq ufw
 ```
 
-### Install Go 1.25
+### Install Go 1.26.12
 
-`go.mod` declares `go 1.25.0`. An older toolchain will not build this repository.
+`go.mod` requires Go 1.26.12 or later.
 
 ```bash
 # Download Go
-wget -q https://go.dev/dl/go1.26.11.linux-amd64.tar.gz -O /tmp/go.tar.gz
+wget -q https://go.dev/dl/go1.26.12.linux-amd64.tar.gz -O /tmp/go.tar.gz
 
 # Install
 sudo rm -rf /usr/local/go
@@ -185,7 +185,7 @@ source ~/.bashrc
 
 # Verify
 go version
-# Expected: go version go1.26.11 linux/amd64
+# Expected: go version go1.26.12 linux/amd64
 ```
 
 ### Install Docker (optional — for containerised deployment)

@@ -21,6 +21,7 @@ import (
 )
 
 type GatewayConfig struct {
+	RequireHybrid   bool
 	RPCOrigin       string
 	TargetAuthority string
 	RelayName       string
@@ -55,6 +56,13 @@ func NewGateway(cfg GatewayConfig) (http.Handler, error) {
 	}
 	if err := cfg.Limits.validate(); err != nil {
 		return nil, err
+	}
+	if cfg.RequireHybrid {
+		for _, key := range cfg.Keys {
+			if key.KEM != HybridKEM {
+				return nil, errors.New("hybrid-only gateway requires xwing for every configured key")
+			}
+		}
 	}
 	keys, err := receiversFor(cfg.Keys)
 	if err != nil {

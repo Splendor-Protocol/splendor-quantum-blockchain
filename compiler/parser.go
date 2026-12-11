@@ -3,11 +3,14 @@ package compiler
 import "fmt"
 
 type parser struct {
-	toks []token
-	pos  int
+	toks    []token
+	pos     int
+	profile compileProfile
 }
 
-func newParser(toks []token) *parser { return &parser{toks: toks} }
+func newParser(toks []token, profile compileProfile) *parser {
+	return &parser{toks: toks, profile: profile}
+}
 
 func (p *parser) cur() token  { return p.toks[p.pos] }
 func (p *parser) next() token { t := p.toks[p.pos]; p.pos++; return t }
@@ -43,10 +46,8 @@ func (p *parser) isOp(s string) bool {
 	return t.kind == tOp && t.text == s
 }
 
-// skipModifiers consumes any run of the listed modifier keywords. They are
-// parsed and IGNORED: the subset dispatches every function externally and has
-// no inheritance, so visibility/mutability gate nothing — but real-world
-// sources are full of them.
+// State-variable visibility is accepted as a declaration annotation.
+// Function visibility and mutability are parsed separately and enforced by code generation.
 func (p *parser) skipModifiers(names ...string) {
 	for {
 		t := p.cur()
@@ -234,7 +235,8 @@ func (p *parser) parseFunc() (*funcNode, error) {
 	if err := p.expectPunct(")"); err != nil {
 		return nil, err
 	}
-	// Optional modifiers: consume and record visibility for isInternal.
+	// Record the public interface and the permitted effects of the implementation.
+	visibility := ""
 	for {
 		t := p.cur()
 		if t.kind != tKeyword {
@@ -250,8 +252,23 @@ func (p *parser) parseFunc() (*funcNode, error) {
 		if !matched {
 			break
 		}
-		if t.text == "internal" || t.text == "private" {
-			fn.isInternal = true
+		if p.profile == legacyProfile {
+			fn.isInternal = fn.isInternal || t.text == "internal" || t.text == "private"
+			p.next()
+			continue
+		}
+		switch t.text {
+		case "internal", "private", "public", "external":
+			if visibility != "" {
+				return nil, fmt.Errorf("line %d: conflicting visibility", t.line)
+			}
+			visibility = t.text
+			fn.isInternal = t.text == "internal" || t.text == "private"
+		case "pure", "view", "payable":
+			if fn.mutability != "" {
+				return nil, fmt.Errorf("line %d: conflicting mutability", t.line)
+			}
+			fn.mutability = t.text
 		}
 		p.next()
 	}

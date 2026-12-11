@@ -1,6 +1,7 @@
 package types
 
 import (
+	"fmt"
 	"math/big"
 
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
@@ -83,6 +84,9 @@ type Receipt struct {
 
 // NewReceipt creates a basic receipt from a transaction, to be filled in by the executor.
 func NewReceipt(tx *Transaction, txIndex uint32, blockHeight uint64, blockHash [32]byte) (*Receipt, error) {
+	if tx == nil || tx.Amount == nil || tx.Fee == nil {
+		return nil, fmt.Errorf("receipt requires a transaction with amount and fee")
+	}
 	hash, err := tx.FullHash()
 	if err != nil {
 		return nil, err

@@ -444,6 +444,18 @@ func divideAll(t *GasTable, divisor uint64) {
 	}
 }
 
+// nativeAssetGas returns the active native-asset cost, or the table cost for other instructions.
+func nativeAssetGas(op byte, fallback uint64) uint64 {
+	switch op {
+	case OpQRC20Balance:
+		return 1000
+	case OpQRC20Transfer:
+		return 50000 // registry reads, two balance writes, and the transfer log
+	default:
+		return fallback
+	}
+}
+
 // GasEstimate performs a static scan of bytecode and returns an estimated total gas.
 // Dynamic costs (SSTORE, EXP, LOG*) use their base values only.
 // This is useful for pre-flight checks before executing a contract call.
@@ -452,7 +464,7 @@ func GasEstimate(bytecode []byte, table GasTable) uint64 {
 	i := 0
 	for i < len(bytecode) {
 		op := bytecode[i]
-		total += table.GasOf(op)
+		total += nativeAssetGas(op, table.GasOf(op))
 		// Skip immediate bytes for PUSH opcodes
 		if op >= OpPUSH1 && op <= OpPUSH32 {
 			i += 1 + int(op-OpPUSH1) + 1

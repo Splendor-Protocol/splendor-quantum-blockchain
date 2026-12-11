@@ -174,6 +174,17 @@ node_start() {
 	local name="$1" port="$2"
 	shift 2
 	local log="$LAB/logs/$name.log"
+	# Every validator wallet in this disposable lab was generated here. Pin
+	# those identities before sending privileged cluster announcements.
+	local label var pk
+	local -a pins=()
+	for label in A B C D; do
+		var="PORT_$label"
+		if [[ "$label" != "$name" && -n "${!var:-}" && -f "$LAB/keys/$label.sqwallet" ]]; then
+			pk=$(wallet_pubkey "$label") || return 1
+			pins+=(--peer-pin "http://127.0.0.1:${!var}=$pk")
+		fi
+	done
 	mkdir -p "$LAB/data/$name" "$LAB/logs"
 	"$BIN/sqc-node" \
 		--data-dir "$LAB/data/$name" \
@@ -182,7 +193,7 @@ node_start() {
 		--public-url "http://127.0.0.1:$port" \
 		--chain-id "$CHAIN_ID" \
 		--rpc-auth-token "$TOKEN" \
-		--allow-private-peers \
+		--allow-private-peers "${pins[@]}" \
 		--block-interval "$BLOCK_INTERVAL" \
 		--log-level "${LAB_LOG_LEVEL:-info}" \
 		"$@" >"$log" 2>&1 &

@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -35,6 +36,17 @@ type Contract struct {
 	Events    []ABIEvent
 }
 
+type compileProfile uint8
+
+const (
+	currentProfile compileProfile = iota
+	legacyProfile
+)
+
+func (p compileProfile) dispatches(fn *funcNode) bool {
+	return p == legacyProfile || !fn.isInternal
+}
+
 // Compile turns QSol-subset source into deployable SQC-VM v4 bytecode plus an
 // ABI describing how to call it. It is a pure function of the source text —
 // deterministic, no I/O — so the same source always yields identical bytecode.
@@ -47,36 +59,76 @@ func CompileContext(ctx context.Context, src string) (*Contract, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	tokens, err := tokenizeContext(ctx, src)
+	if err != nil {
+		return nil, err
+	}
+	return compileTokens(ctx, tokens, currentProfile)
+}
+
+// MatchDeployedSource compares source with deployed bytecode under the current
+// and pre-visibility compiler rules. A historical result is returned only on
+// an exact match. On a mismatch the result or error is from the current compiler.
+func MatchDeployedSource(ctx context.Context, src string, deployed []byte) (*Contract, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tokens, err := tokenizeContext(ctx, src)
+	if err != nil {
+		return nil, false, err
+	}
+	current, currentErr := compileTokens(ctx, tokens, currentProfile)
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if currentErr == nil && bytes.Equal(current.Bytecode, deployed) {
+		return current, true, nil
+	}
+
+	legacy, legacyErr := compileTokens(ctx, tokens, legacyProfile)
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if legacyErr == nil && bytes.Equal(legacy.Bytecode, deployed) {
+		return legacy, true, nil
+	}
+	return current, false, currentErr
+}
+
+func tokenizeContext(ctx context.Context, src string) ([]token, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	toks, err := newLexer(src).tokenize()
+	return newLexer(src).tokenize()
+}
+
+func compileTokens(ctx context.Context, tokens []token, profile compileProfile) (*Contract, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	node, err := newParser(tokens, profile).parseContract()
 	if err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	node, err := newParser(toks).parseContract()
-	if err != nil {
+	if err := check(node, profile); err != nil {
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := check(node); err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	code, err := newCodegen(node, ctx).generate()
+	code, err := newCodegen(node, ctx, profile).generate()
 	if err != nil {
 		return nil, err
 	}
 
 	out := &Contract{Name: node.name, Bytecode: code}
 	for _, fn := range node.funcs {
+		if !profile.dispatches(fn) {
+			continue
+		}
 		sig := signature(fn)
 		f := ABIFunction{Name: fn.name, Signature: sig, Selector: FunctionSelector(sig)}
 		for _, p := range fn.params {
@@ -157,7 +209,7 @@ func checkSelectorCollisions(fns []ABIFunction) error {
 // check is a small semantic pass: duplicate names, every referenced
 // identifier resolving to a parameter or a state variable, and acyclic
 // internal-call graphs.
-func check(c *contractNode) error {
+func check(c *contractNode, profile compileProfile) error {
 	states := map[string]*stateVar{}
 	for _, s := range c.states {
 		if states[s.name] != nil {
@@ -167,6 +219,9 @@ func check(c *contractNode) error {
 	}
 	funcs := map[string]bool{}
 	for _, fn := range c.funcs {
+		if profile == currentProfile && (fn.name == "qrc20Transfer" || fn.name == "qrc20Balance") {
+			return fmt.Errorf("%s is a reserved native asset operation", fn.name)
+		}
 		if funcs[signature(fn)] {
 			return fmt.Errorf("duplicate function %q", signature(fn))
 		}

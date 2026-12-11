@@ -11,11 +11,8 @@ ORANGE='\033[0;33m'
 RED='\033[0;31m'
 NC='\033[0m'
 
-# Must satisfy the `go` directive in go.mod. circl v1.6.5 (FIPS-204 ML-DSA-65)
-# declares go 1.25.0, so anything older cannot build the node at all — this
-# script used to install 1.23.0 and every fresh server failed at `make build`.
-GO_MIN_VERSION="1.25.0"
-GO_VERSION="1.26.11"
+# Keep the installer minimum in sync with the go directive in go.mod.
+GO_VERSION="1.26.12"
 GO_ARCH="linux-amd64"
 SQC_DIR="$HOME/splendor-quantum-blockchain"
 
@@ -167,13 +164,13 @@ install_go() {
   # string would downgrade a server that already has something newer.
   if command -v go &>/dev/null; then
     local have
-    have="$(go env GOVERSION 2>/dev/null | sed 's/^go//')"
+    have="$(GOTOOLCHAIN=local go env GOVERSION 2>/dev/null | sed 's/^go//')"
     if [ -n "$have" ] && \
-       [ "$(printf '%s\n%s\n' "$GO_MIN_VERSION" "$have" | sort -V | head -1)" = "$GO_MIN_VERSION" ]; then
-      log "Go ${have} already installed (>= ${GO_MIN_VERSION} required)"
+       [ "$(printf '%s\n%s\n' "$GO_VERSION" "$have" | sort -V | head -1)" = "$GO_VERSION" ]; then
+      log "Go ${have} already installed (>= ${GO_VERSION} required)"
       return
     fi
-    warn "Go ${have:-unknown} is older than the required ${GO_MIN_VERSION}; upgrading"
+    warn "Go ${have:-unknown} is older than the required ${GO_VERSION}; upgrading"
   fi
 
   log "Installing Go ${GO_VERSION}..."

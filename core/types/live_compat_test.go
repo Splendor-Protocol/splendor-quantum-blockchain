@@ -1,8 +1,11 @@
 package types
 
 import (
+	"encoding/hex"
 	"encoding/json"
+
 	"fmt"
+	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -64,6 +67,26 @@ func TestLiveChainBlocksValidate(t *testing.T) {
 		}
 		rpc := p.RPCURLs[0]
 		t.Run(tier, func(t *testing.T) {
+			voterKey := func(addr qcrypto.Address) ([]byte, error) {
+				var account struct {
+					PublicKey string `json:"public_key_hex"`
+				}
+				if err := get(rpc+"/state/account/"+addr.String(), &account); err != nil {
+					return nil, err
+				}
+				key, err := hex.DecodeString(account.PublicKey)
+				if err != nil {
+					return nil, err
+				}
+				pub, err := qcrypto.PublicKeyFromBytes(key)
+				if err != nil {
+					return nil, err
+				}
+				if qcrypto.DeriveAddress(pub) != addr {
+					return nil, fmt.Errorf("vote key differs from its address")
+				}
+				return key, nil
+			}
 			var head Block
 			if err := get(rpc+"/block/latest", &head); err != nil {
 				t.Fatalf("head: %v", err)
@@ -78,14 +101,14 @@ func TestLiveChainBlocksValidate(t *testing.T) {
 				if err := get(fmt.Sprintf("%s/block/%d", rpc, h), &b); err != nil {
 					t.Fatalf("block %d: %v", h, err)
 				}
-				checkLiveBlock(t, p.ChainID, &b)
+				checkLiveBlock(t, p.ChainID, &b, voterKey)
 			}
-			checkLiveBlock(t, p.ChainID, &head)
+			checkLiveBlock(t, p.ChainID, &head, voterKey)
 		})
 	}
 }
 
-func checkLiveBlock(t *testing.T, chainID string, b *Block) {
+func checkLiveBlock(t *testing.T, chainID string, b *Block, voterKey func(qcrypto.Address) ([]byte, error)) {
 	t.Helper()
 	if b.Header.ChainID != chainID {
 		t.Errorf("height %d: chain id %q, profile says %q", b.Header.Height, b.Header.ChainID, chainID)
@@ -98,7 +121,18 @@ func checkLiveBlock(t *testing.T, chainID string, b *Block) {
 		if err != nil {
 			break
 		}
-		err = v.Verify(b.ValidatorPubKey)
+		if v.Height != b.Header.Height || v.BlockHash != b.Hash {
+			err = fmt.Errorf("vote identifies another block")
+			break
+		}
+		key := b.ValidatorPubKey
+		if v.ValidatorAddr != b.Header.ValidatorAddr {
+			key, err = voterKey(v.ValidatorAddr)
+			if err != nil {
+				break
+			}
+		}
+		err = v.Verify(key)
 	}
 	t.Logf("%s height=%d hash=%x votes=%d txs=%d: %v",
 		chainID, b.Header.Height, b.Hash, len(b.Votes), len(b.Transactions), err)

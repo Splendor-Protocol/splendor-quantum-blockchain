@@ -164,9 +164,8 @@ func (b *Broadcaster) postAuthed(url string, body []byte) (*http.Response, error
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if b.authToken != "" {
-		req.Header.Set("X-Node-Auth", b.authToken)
-	}
+	// Only the sealed transport can authenticate an operator-pinned node
+	// identity. A legacy HTTP fallback must never carry a cluster credential.
 	return b.client.Do(req)
 }
 
@@ -268,7 +267,7 @@ func (b *Broadcaster) sendBlock(peerURL string, blockData []byte) error {
 	}
 
 	log.Warn().Err(sealErr).Str("peer", peerURL).
-		Msg("broadcaster: falling back to PLAINTEXT block push — token and block body are exposed on the wire")
+		Msg("broadcaster: attempting legacy block push without credentials")
 
 	resp, err := b.postAuthed(peerURL+"/block", blockData)
 	if err != nil {
@@ -294,7 +293,7 @@ func (b *Broadcaster) BroadcastSealed(kind string, data []byte) {
 	b.mu.RUnlock()
 	for _, peer := range peers {
 		go func(peerURL string) {
-			if err := b.identities.SendSealed(peerURL, b.authToken, kind, data); err != nil {
+			if err := b.identities.SendSealed(peerURL, "", kind, data); err != nil {
 				log.Debug().Err(err).Str("peer", peerURL).Str("kind", kind).Msg("sealed push failed")
 			}
 		}(peer)

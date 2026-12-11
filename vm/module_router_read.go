@@ -51,7 +51,7 @@ type ModuleActions struct {
 var KnownModuleActions = map[string]ModuleActions{
 	"qrc20": {
 		Writes: map[string]string{
-			"deploy": "", "mint": "", "transfer": "", "approve": "", "burn": "",
+			"deploy": "", "deploy_fixed": forks.VMNativeAssetsV1, "mint": "", "transfer": "", "approve": "", "burn": "",
 			// qrc20_v2: the permit/allowance surface and the owner controls.
 			"permit": forks.QRC20V2, "transfer_from": forks.QRC20V2,
 			"increase_allowance": forks.QRC20V2, "decrease_allowance": forks.QRC20V2,
@@ -386,10 +386,11 @@ func dispatchQRC20Read(stateDB *state.StateDB, action string, raw json.RawMessag
 		return nil, fmt.Errorf("qrc20 read: token: %w", err)
 	}
 	tok := NewQRC20Token(stateDB, token)
-	exists := false
-	if acc, aerr := stateDB.GetAccount(token); aerr == nil {
-		exists = acc.IsContract
+	policy, err := assetPolicy(stateDB, token)
+	if err != nil {
+		return nil, err
 	}
+	exists := policy != 0
 
 	switch action {
 	case "balance_of":
@@ -451,7 +452,7 @@ func dispatchQRC20Read(stateDB *state.StateDB, action string, raw json.RawMessag
 			"module": "qrc20", "action": "token_info",
 			"token": token.String(), "name": name, "symbol": symbol, "decimals": decimals,
 			"total_supply": supply.String(), "max_supply": maxSupply.String(),
-			"owner": owner.String(), "exists": exists,
+			"owner": owner.String(), "exists": exists, "fixed_supply": policy == assetFixed,
 		}, nil
 
 	case "permit_nonce":

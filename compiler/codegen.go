@@ -38,6 +38,7 @@ func localAddr(i int) int64 { return localsBase + int64(i)*32 }
 type codegen struct {
 	a        *asm
 	c        *contractNode
+	profile  compileProfile
 	states   map[string]*stateVar
 	fn       *funcNode      // function currently being compiled
 	params   map[string]int // param name → calldata word index
@@ -348,7 +349,7 @@ func (g *codegen) spend() error {
 	return nil
 }
 
-func newCodegen(c *contractNode, ctx context.Context) *codegen {
+func newCodegen(c *contractNode, ctx context.Context, profile compileProfile) *codegen {
 	states := map[string]*stateVar{}
 	for _, s := range c.states {
 		states[s.name] = s
@@ -356,7 +357,7 @@ func newCodegen(c *contractNode, ctx context.Context) *codegen {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return &codegen{a: newAsm(), c: c, states: states, ctx: ctx, emittedItemBudget: MaxEmittedItems}
+	return &codegen{a: newAsm(), c: c, profile: profile, states: states, ctx: ctx, emittedItemBudget: MaxEmittedItems}
 }
 
 // FunctionSelector is the 4-byte selector of a function signature, computed the
@@ -417,6 +418,9 @@ func (g *codegen) generate() ([]byte, error) {
 	g.a.op(vm.OpSHR) // selector now in the low 4 bytes
 
 	for i, fn := range g.c.funcs {
+		if !g.profile.dispatches(fn) {
+			continue
+		}
 		sel := FunctionSelector(signature(fn))
 		selInt := new(big.Int).SetBytes(sel[:])
 		// stack: [selector]
@@ -432,12 +436,51 @@ func (g *codegen) generate() ([]byte, error) {
 	g.a.op(vm.OpREVERT)
 
 	for i, fn := range g.c.funcs {
-		g.a.label(fnLabel(i))
+		start := len(g.a.items)
+		dispatched := g.profile.dispatches(fn)
+		if dispatched {
+			g.a.label(fnLabel(i))
+		}
+		if g.profile == currentProfile && dispatched && fn.mutability != "payable" {
+			g.a.op(vm.OpCALLVALUE)
+			g.a.op(vm.OpISZERO)
+			g.a.pushInt(0)
+			g.a.op(vm.OpREQUIRE)
+		}
+		bodyStart := len(g.a.items)
 		if err := g.genFunc(fn); err != nil {
 			return nil, fmt.Errorf("function %s: %w", fn.name, err)
 		}
+		if g.profile == currentProfile {
+			if err := checkFunctionEffects(fn, g.a.items[bodyStart:]); err != nil {
+				return nil, err
+			}
+		}
+		if !dispatched {
+			g.a.items = g.a.items[:start]
+		}
 	}
 	return g.a.assemble()
+}
+
+// Inspect emitted instructions, including inlined helpers, once for each declared
+// function. Constant bytes and jump operands are represented separately by the assembler.
+func checkFunctionEffects(fn *funcNode, body []item) error {
+	if fn.mutability != "view" && fn.mutability != "pure" {
+		return nil
+	}
+	for _, instr := range body {
+		if instr.kind != kindOp {
+			continue
+		}
+		op := instr.op
+		writes := op == vm.OpSSTORE || op == vm.OpQRC20Transfer || (op >= vm.OpLOG0 && op <= vm.OpLOG4)
+		reads := op == vm.OpSLOAD || op == vm.OpQRC20Balance || op == vm.OpCALLER || op == vm.OpCALLVALUE
+		if writes || (fn.mutability == "pure" && reads) {
+			return fmt.Errorf("%s function %s uses %s", fn.mutability, fn.name, vm.OpName(op))
+		}
+	}
+	return nil
 }
 
 func fnLabel(i int) string { return fmt.Sprintf("fn%d", i) }
@@ -527,6 +570,9 @@ func (g *codegen) genStmt(s stmt) error {
 		g.a.op(vm.OpJUMP)
 		return nil
 	case *callStmt:
+		if g.profile == currentProfile && st.name == "qrc20Transfer" {
+			return g.genAssetInstruction(st.args, 3, vm.OpQRC20Transfer)
+		}
 		// Internal function call as a statement: inline the callee, discard return.
 		_, err := g.genInlineCall(st.name, st.args, false)
 		return err
@@ -947,6 +993,9 @@ func (g *codegen) genExpr(e expr) error {
 		g.a.pushBig(new(big.Int).SetBytes(padded))
 		return nil
 	case *callExpr:
+		if g.profile == currentProfile && ex.name == "qrc20Balance" {
+			return g.genAssetInstruction(ex.args, 2, vm.OpQRC20Balance)
+		}
 		// Internal function call in expression position: inline and load return.
 		retSlot, err := g.genInlineCall(ex.name, ex.args, true)
 		if err != nil {
@@ -958,6 +1007,19 @@ func (g *codegen) genExpr(e expr) error {
 	default:
 		return fmt.Errorf("unhandled expression")
 	}
+}
+
+func (g *codegen) genAssetInstruction(args []expr, arity int, op byte) error {
+	if len(args) != arity {
+		return fmt.Errorf("%s expects %d arguments", vm.OpName(op), arity)
+	}
+	for _, arg := range args {
+		if err := g.genExpr(arg); err != nil {
+			return err
+		}
+	}
+	g.a.op(op)
+	return nil
 }
 
 // genInlineCall inlines an internal (private) function call at the call site.
