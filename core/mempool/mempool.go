@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"sort"
 	"sync"
@@ -304,6 +305,21 @@ func (m *Mempool) Add(tx *types.Transaction) error {
 	if policy != nil && (m.state.CommittedView() != policy.state ||
 		vm.RequiresAuthPolicy(policy.call, m.chain.Forks(), policy.context.Height) != protected) {
 		return fmt.Errorf("chain state changed during auth policy validation")
+	}
+
+	// HTTP and sealed-peer ingress both land here. A chain-backed node rejects
+	// module envelopes that cannot execute at the next height, so a relayed
+	// call cannot occupy the sender's pending nonce when /tx/submit would
+	// have refused it. This runs after the auth-policy recheck so a schedule
+	// change during admission is still observed by that recheck.
+	if m.chain != nil && tx.Type == types.TxCall && tx.To == vm.ModuleRouterAddress {
+		head := m.state.CommittedView()
+		if head.Height == math.MaxUint64 {
+			return fmt.Errorf("cannot admit a module call past the maximum block height")
+		}
+		if _, err := vm.PreflightModuleCall(tx.Data, m.chain.Forks(), head.Height+1); err != nil {
+			return err
+		}
 	}
 
 	// Make room only now that the transaction is known to be valid, so a bad

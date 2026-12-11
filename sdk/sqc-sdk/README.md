@@ -328,7 +328,9 @@ Env:
 | `SQC_RPC` | from network config | Chain node RPC |
 | `MODE` | `proxy` | `proxy` or `service-wallet` |
 | `ALLOW_CUSTODIAL_PROXY` | unset | Set `1` only on private backends to allow seed unlock (refused with CORS `*`); prefer `signedTx` |
-| `GATEWAY_API_KEY` | — | Required for service-wallet mutating routes when set |
+| `GATEWAY_API_KEY` | — | Required for service-wallet and custodial proxy unless `ALLOW_INSECURE=1` on a loopback bind |
+| `ALLOW_INSECURE` | unset | Development only. Keyless custody is refused unless `GATEWAY_HOST` is loopback and `TRUST_PROXY` is off. Do not forward or publish that listener. Authenticated TLS termination requires `GATEWAY_API_KEY`. |
+| `GATEWAY_HOST` | `127.0.0.1` | Bind address. Non-loopback custody requires `GATEWAY_API_KEY`. |
 | `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated allowlist (not `*` by default) |
 | `PUBLIC_HEALTH` | `1` on local, else unset/`0` | Set `1` to expose `sqc_rpc` on `/health` |
 | `TRUST_PROXY` | unset/`false` | Set `1` only behind a known LB |

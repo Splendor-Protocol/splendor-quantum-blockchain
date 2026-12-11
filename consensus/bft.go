@@ -528,11 +528,9 @@ func (e *BFTEngine) wake() {
 	}
 }
 
-// ValidatorCount returns the number of active validators.
+// ValidatorCount returns the number of validators eligible to lead and vote.
 func (e *BFTEngine) ValidatorCount() int {
-	e.validatorsMu.RLock()
-	defer e.validatorsMu.RUnlock()
-	return len(e.validators)
+	return e.activeCount()
 }
 
 // LeaderAddress returns the scheduled leader for height and round.
@@ -561,9 +559,6 @@ func (e *BFTEngine) activeLocked() []ValidatorInfo {
 		if v.IsActive {
 			out = append(out, v)
 		}
-	}
-	if len(out) == 0 {
-		return e.validators
 	}
 	return out
 }
@@ -1678,7 +1673,7 @@ func (e *BFTEngine) findValidatorPubKey(addr qcrypto.Address) []byte {
 	e.validatorsMu.RLock()
 	defer e.validatorsMu.RUnlock()
 	for _, v := range e.validators {
-		if v.Address == addr {
+		if v.Address == addr && v.IsActive {
 			pk := make([]byte, len(v.PublicKey))
 			copy(pk, v.PublicKey)
 			return pk

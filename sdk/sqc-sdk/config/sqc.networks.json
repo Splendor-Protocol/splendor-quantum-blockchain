@@ -36,6 +36,7 @@
       "name": "Splendor Quantum Devnet",
       "networkId": "splendor-devnet",
       "chainId": "splendor-quantum-devnet-1",
+      "genesisHash": "7eebab40716e1f884a331b8902ee99d447ff4f98c8479d56a7e0f1a94c7ac04c",
       "rpcUrls": [
         "https://quantum-rpc-devnet.splendor.org"
       ],
@@ -55,6 +56,7 @@
       "name": "Splendor Quantum Testnet",
       "networkId": "splendor-testnet",
       "chainId": "splendor-quantum-testnet-1",
+      "genesisHash": "324d7f561493ae6d08062288cb99adfbb3f83297d352b783f611171251a1289f",
       "rpcUrls": [
         "https://quantum-rpc-testnet.splendor.org"
       ],
@@ -74,6 +76,7 @@
       "name": "Splendor Quantum Mainnet",
       "networkId": "splendor-mainnet",
       "chainId": "splendor-quantum-1",
+      "genesisHash": "d865193d3bd88fb4446626940e63b5658275342a0153638079cf9e962332a257",
       "rpcUrls": [
         "https://quantum-rpc.splendor.org"
       ],

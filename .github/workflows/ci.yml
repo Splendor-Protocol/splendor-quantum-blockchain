@@ -42,6 +42,8 @@ jobs:
           cache: true
       - name: Check formatting guardrails
         run: make test-lint
+      - name: Check follower genesis pin
+        run: go test ./core/types -run TestFollowerUnitPinsLiveMainnetGenesis -count=1
       - name: Formatting and static analysis
         run: make lint
 

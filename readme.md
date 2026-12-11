@@ -107,7 +107,7 @@ move funds. The chain is the only place the ledger lives.
 | **Products** | **Splendor QC** — the L1. **SPLD** — the native asset and fee token. **SQVL** — native verification and settlement layer (dual-sig ML-DSA-65 + SLH-DSA). See [§9a](#9a-sqvl--settlement-layer) and [`docs/modules/verify.md`](docs/modules/verify.md). |
 | **Validators** | One bond: **2,500 SPLD**. No tiers. After `validators_v1` the bond is required; after `validators_admission_v1` only the block producer or an approved address may `register`. Not unconditional permissionless entry. BFT quorum after `multi_validator`. |
 | **Fees** | Floor **0.001 SPLD** after `min_fee_v1`, plus the existing mempool congestion multiplier. |
-| **Run a node** | [`DEPLOY.md`](DEPLOY.md). Local multi-validator: [`docs/multi-validator-local.md`](docs/multi-validator-local.md). Fresh genesis template: `genesis-production.json`. |
+| **Run a node** | [`DEPLOY.md`](DEPLOY.md). Local multi-validator: [`docs/multi-validator-local.md`](docs/multi-validator-local.md). `genesis-production.json` is a local template, not mainnet's document; do not derive a mainnet pin from it. |
 | **Ship a release** | `npm run deploy:devnet` then promote (§21). A running chain adds new forks with `--allow-fork-extension`; a reset uses the full schedule in genesis. |
 
 If you want to…

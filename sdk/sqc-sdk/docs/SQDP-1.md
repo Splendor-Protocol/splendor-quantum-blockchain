@@ -163,7 +163,7 @@ Gateway HTTP errors SHOULD return JSON `{ "code": "<CODE>", "message": "..." }` 
 1. Public gateways MUST run `proxy` mode for end users.
 2. Public proxy MUST reject `seed`, `evmPrivateKey`, and `evmSignature`. Prefer client-side WASM signing + `POST /v1/tx/submit`. Custodial EVM unlock / derive endpoints are removed for public hosts.
 3. Posting an ML-DSA-65 `seed` to a gateway is **custodial** for that request. `ALLOW_CUSTODIAL_PROXY=1` is for private backends only (seed / signedTx automation — not end-user EVM derive).
-4. `service-wallet` MUST NOT be used to hold end-user keys. Production service-wallet SHOULD require `GATEWAY_API_KEY`.
+4. `service-wallet` MUST NOT be used to hold end-user keys. Production service-wallet SHOULD require `GATEWAY_API_KEY`. Keyless `ALLOW_INSECURE` custody MUST stay on a loopback bind with proxy trust disabled, and MUST NOT be forwarded.
 5. Gateways SHOULD enable rate limiting, CORS allowlists, and body size limits.
 
 ---

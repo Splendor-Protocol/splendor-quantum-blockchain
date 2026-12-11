@@ -178,6 +178,27 @@ func TestPreviousBinaryAgreesOnUnboundHeadersOnly(t *testing.T) {
 	}
 }
 
+func TestFollowerUnitPinsLiveMainnetGenesis(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "contrib", "systemd", "sqc-follower.service"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := liveGenesisHashes["splendor-quantum-1"]
+	if want == "" {
+		t.Fatal("mainnet genesis fixture is missing")
+	}
+	if !strings.Contains(string(raw), "--genesis-hash "+want) {
+		t.Fatalf("follower unit does not pin the live mainnet genesis hash %s", want)
+	}
+	manifest, err := os.ReadFile(filepath.Join("..", "..", "docs", "NETWORK_MANIFEST.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(manifest), want) {
+		t.Fatalf("network manifest does not publish the live mainnet genesis hash %s", want)
+	}
+}
+
 // liveGenesisHashes are the block 0 hashes the three public networks report in
 // /status — the values operators pin with --genesis-hash. A header change that
 // moves any of them strands every node pinned to it.

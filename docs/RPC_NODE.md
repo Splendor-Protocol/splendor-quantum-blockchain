@@ -167,6 +167,12 @@ users on the box must not read or write it.
 [`contrib/systemd/sqc-follower.service`](../contrib/systemd/sqc-follower.service) is
 the existing mainnet unit. Fill its `REPLACE_*` placeholders from your own
 derivation; do not embed secrets in the unit. It needs `curl`.
+Probe follower readiness with `GET /readyz`. `GET /healthz` reports process liveness only and stays successful while genesis is still missing.
+
+`GET /status` reports `consensus_mode` (the engine this process runs), `validator_set_size` (the active registry), `head_qc_votes` and `head_quorum_required` (the head certificate), and `snapshot_trust` (`genesis-validator`: an ordinary peer snapshot is accepted only when its head is sealed by the pinned genesis validator). A head sealed by a later rotating producer is refused. Join that chain with `--state-checkpoint`, `--checkpoint-block-hash`, and `--checkpoint-votes-hash`, together with `--genesis-hash` and `--genesis-doc-hash`, or replay from a pinned archive. The imported state is not used to authorize its own certificate.
+
+Validator rollout stays independent of these status fields. Rehearse bootstrap, membership growth from one registered validator to four, three-of-four finality with one validator unavailable, and a follower restart across that membership change. Do not raise the bootstrap threshold as part of this procedure: below two active validators the unregistered genesis signer remains the bootstrap producer.
+
 `install.sh` writes its own `sqc-rpc.service` for validators; that is a
 different contract, hence the different name.
 

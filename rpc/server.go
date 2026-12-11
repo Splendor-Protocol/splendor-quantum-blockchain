@@ -588,6 +588,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		mode = s.consensusMode()
 	}
 	status["consensus_mode"] = mode
+	status["snapshot_trust"] = "genesis-validator"
+	if hc.RegistryKnown {
+		status["bootstrap_registry"] = hc.ValidatorSetSize < 2
+	}
 	// Report the head certificate independently of the live registry.
 	status["head_qc_present"] = hc.QCPresent
 	status["head_qc_valid"] = hc.QCValid

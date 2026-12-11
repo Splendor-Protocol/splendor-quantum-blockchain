@@ -34,7 +34,7 @@ import (
 // used — but it is not evidence of a hostile peer: under leader rotation the
 // next head may well be the genesis validator's, so callers retry rather than
 // give up.
-var ErrSnapshotNotAnchored = errors.New("state snapshot head was not sealed by the trusted genesis validator (genesis-checkpoint trust: retry until a genesis-sealed head is available; the snapshot registry is not a trust source)")
+var ErrSnapshotNotAnchored = errors.New("state snapshot head was not sealed by the trusted genesis validator (genesis-checkpoint trust: retry until a genesis-sealed head is available, or import an independently pinned checkpoint with its block hash and certificate pins; the snapshot registry is not a trust source)")
 
 const (
 	// snapshotFetchTimeout bounds one snapshot query (single-shot or one
