@@ -190,8 +190,13 @@ refuses_to_start() {
 # ── build and genesis ────────────────────────────────────────────────────────
 
 step "build the lab binaries and a $SHAPE-shaped scratch chain"
+# Only ever delete a directory this lab created.
+if [[ -e "$LAB" && ! -f "$LAB/.sqc-authority-lab" ]]; then
+	die "$LAB exists and was not created by this lab; pick another LAB"
+fi
 rm -rf "$LAB"
 mkdir -p "$LAB"/{bin,data,logs,run,keys,tmp}
+touch "$LAB/.sqc-authority-lab"
 printf '%s' "$WALLET_PASS" >"$LAB/run/wallet.pass"
 chmod 600 "$LAB/run/wallet.pass"
 (cd "$REPO" && go build -tags authoritylab -o "$BIN/sqc-node" ./cmd/node) || die "build sqc-node"
@@ -275,6 +280,7 @@ write_amendment() {
   "height": $H,
   "block_hash": "$hash",
   "state_root": "$root",
+  "votes_hash": "$H_VOTES",
   "validators": ["$PK_B"]
 }
 EOF
@@ -322,7 +328,7 @@ H1=$((H + 1))
 step "B and F2 stop the moment both hold H+1, and restart there"
 stop_all_at "$H1" B "$URL_B" F2 "$URL_F2"
 B_STOP=$(head_of B); F2_STOP=$(head_of F2)
-((B_STOP >= H1 && F2_STOP >= H1)) || die "B stopped at $B_STOP, F2 at $F2_STOP: H+1 was not sealed"
+((B_STOP == H1 && F2_STOP == H1)) || die "B stopped at $B_STOP, F2 at $F2_STOP, not both at H+1=$H1"
 ok "B sealed H+1=$H1 alone; B stopped at $B_STOP, F2 at $F2_STOP"
 amended B "$PORT_B" --validator "${WALLET_B[@]}" "${FOLLOW[@]}" --peer "$URL_F2"
 amended F2 "$PORT_F2" "${FOLLOW[@]}" --allow-plaintext-p2p --peer "$URL_B"

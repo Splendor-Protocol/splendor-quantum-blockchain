@@ -610,7 +610,11 @@ func (e *BFTEngine) admitVote(vote *Vote) error {
 }
 
 func (e *BFTEngine) voteKindAllowed(vote *Vote) bool {
-	if e.hardeningActive == nil || !e.hardeningActive(vote.Height) {
+	// Above an authority amendment's checkpoint the executor judges every
+	// certificate strictly, so the engine admits only the vote kinds it will
+	// accept there: one that counted a tagged single vote could finish a
+	// quorum no commit can use.
+	if (e.hardeningActive == nil || !e.hardeningActive(vote.Height)) && !e.authorityGoverns(vote.Height) {
 		return true
 	}
 	if e.roundsV1(vote.Height) {
@@ -621,6 +625,16 @@ func (e *BFTEngine) voteKindAllowed(vote *Vote) bool {
 
 func (e *BFTEngine) roundChangeAllowed(height uint64) bool {
 	return e.hardeningActive == nil || !e.hardeningActive(height) || e.roundsV1(height)
+}
+
+// authorityGoverns reports whether an authority amendment decides who may
+// sign at height.
+func (e *BFTEngine) authorityGoverns(height uint64) bool {
+	if e.authorityKey == nil {
+		return false
+	}
+	_, governed := e.authorityKey(height, qcrypto.Address{})
+	return governed
 }
 
 // voteQueueLen is the number of admitted votes waiting on voteCh.
@@ -1492,6 +1506,14 @@ func (e *BFTEngine) commitBlock(b *types.Block) {
 	// Move to next height
 	e.currentHeight = b.Header.Height + 1
 	e.currentRound = 0
+
+	// The set for the new height is the one leader selection, quorum sizes
+	// and round-changes must use from now on. Under an authority amendment it
+	// changes exactly here, at the checkpoint, so it is loaded now rather than
+	// at the next tick or proposal.
+	if e.refreshSet != nil && e.authorityGoverns(e.currentHeight) {
+		e.refreshSet()
+	}
 
 	// Clear ALL state (including vote commitment)
 	e.voteSet = nil

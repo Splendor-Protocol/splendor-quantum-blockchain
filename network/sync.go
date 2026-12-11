@@ -441,6 +441,11 @@ func (f *BlockFetcher) FetchLatestBlock(peerAddr string) (*types.Block, error) {
 		return nil, fmt.Errorf("decode latest block: %w", err)
 	}
 
+	// Bind the served hash to the header before any authority lookup reads
+	// its fields, as FetchBlock does.
+	if err := block.Validate(); err != nil {
+		return nil, fmt.Errorf("latest block: %w", err)
+	}
 	// Same rule as FetchBlock: pinned key, then the active set; fail closed.
 	if err := VerifyBlockProducerAt(&block, f.TrustedPubKey(), f.cfg.LookupProducerKey, f.cfg.Authority); err != nil {
 		return nil, fmt.Errorf("latest block: %w", err)
@@ -572,6 +577,67 @@ type Syncer struct {
 	pool        *PeerPool
 	localHeight func() uint64            // returns current local chain height
 	applyBlock  func(*types.Block) error // applies a validated block to local chain
+
+	// refused holds peers that served a block the authority amendment refuses
+	// (ErrProducerNotAuthorized), until the time stored. Such a peer is on a
+	// fork sealed by a key the amendment retired: its height is neither a
+	// sync target nor a reason to call this node behind. Without this, one
+	// such peer reporting a higher head kept a sole replacement validator
+	// "not synced" and so from ever sealing the block after the checkpoint.
+	refusedMu sync.Mutex
+	refused   map[string]time.Time
+}
+
+// refusedForkHold is how long a peer that served a block the authority
+// amendment refuses is left out of sync targets and readiness.
+const refusedForkHold = 10 * time.Minute
+
+// noteRefusal records peer as serving a refused fork when err says the
+// authority amendment refused its block. Other errors are transient.
+func (s *Syncer) noteRefusal(peer string, err error) {
+	if peer == "" || !errors.Is(err, ErrProducerNotAuthorized) {
+		return
+	}
+	s.refusedMu.Lock()
+	defer s.refusedMu.Unlock()
+	if s.refused == nil {
+		s.refused = make(map[string]time.Time)
+	}
+	if until, ok := s.refused[peer]; !ok || time.Now().After(until) {
+		log.Warn().Str("peer", peer).Err(err).
+			Msg("sync: peer serves blocks the validator authority amendment refuses; ignoring its height")
+	}
+	s.refused[peer] = time.Now().Add(refusedForkHold)
+}
+
+func (s *Syncer) isRefused(peer string) bool {
+	s.refusedMu.Lock()
+	defer s.refusedMu.Unlock()
+	until, ok := s.refused[peer]
+	return ok && time.Now().Before(until)
+}
+
+// bestPeerHeight is the pool's best height over peers not serving a refused
+// fork.
+func (s *Syncer) bestPeerHeight() uint64 {
+	var best uint64
+	for _, p := range s.pool.All() {
+		if p.Height > best && !s.isRefused(p.Addr) {
+			best = p.Height
+		}
+	}
+	return best
+}
+
+// peersAboveHeight is PeerPool.PeersAboveHeight without refused-fork peers.
+func (s *Syncer) peersAboveHeight(h uint64) []string {
+	var out []string
+	for _, addr := range s.pool.PeersAboveHeight(h) {
+		if !s.isRefused(addr) {
+			out = append(out, addr)
+		}
+	}
+	return out
 }
 
 // NewSyncer creates a syncer.
@@ -794,7 +860,7 @@ func (s *Syncer) SyncOnceContext(ctx context.Context) (int, error) {
 		ctx = context.Background()
 	}
 	localH := s.localHeight()
-	bestH := s.pool.BestPeerHeight()
+	bestH := s.bestPeerHeight()
 
 	if bestH <= localH {
 		return 0, nil // already synced
@@ -806,7 +872,7 @@ func (s *Syncer) SyncOnceContext(ctx context.Context) (int, error) {
 		Uint64("behind_by", bestH-localH).
 		Msg("sync: starting catchup")
 
-	if len(s.pool.PeersAboveHeight(localH)) == 0 {
+	if len(s.peersAboveHeight(localH)) == 0 {
 		return 0, fmt.Errorf("sync: no peers above local height %d", localH)
 	}
 
@@ -838,7 +904,7 @@ func (s *Syncer) SyncOnceContext(ctx context.Context) (int, error) {
 		minBatch = 16
 	}
 	if s.fetcher.cfg.CodedBlockBatches && target-localH >= uint64(minBatch) {
-		if cands := s.pool.PeersAboveHeight(localH); len(cands) > 0 {
+		if cands := s.peersAboveHeight(localH); len(cands) > 0 {
 			peer := cands[0]
 			n := int(target - localH)
 			if n > batchSize {
@@ -858,6 +924,7 @@ func (s *Syncer) SyncOnceContext(ctx context.Context) (int, error) {
 					// applied. Stop here and let the pipeline surface the same
 					// refusal at this height.
 					if err := VerifyBlockProducerAt(b, s.fetcher.TrustedPubKey(), s.fetcher.cfg.LookupProducerKey, s.fetcher.cfg.Authority); err != nil {
+						s.noteRefusal(peer, err)
 						log.Warn().Err(err).Uint64("height", b.Header.Height).
 							Msg("sync: coded batch block failed producer authentication, falling back to per-block fetching")
 						break
@@ -959,9 +1026,9 @@ func (s *Syncer) pipelineFetchAndApply(ctx context.Context, localH, target uint6
 
 	var peerIdx int32 = -1
 	peerFor := func(h uint64) string {
-		cands := s.pool.PeersAboveHeight(0)
+		cands := s.peersAboveHeight(0)
 		if h > 0 {
-			cands = s.pool.PeersAboveHeight(h - 1)
+			cands = s.peersAboveHeight(h - 1)
 		}
 		if len(cands) == 0 {
 			cands = s.pool.Addrs()
@@ -989,6 +1056,7 @@ func (s *Syncer) pipelineFetchAndApply(ctx context.Context, localH, target uint6
 				}
 				peerAddr := peerFor(h)
 				block, err := s.fetcher.FetchBlockContext(ctx, peerAddr, h)
+				s.noteRefusal(peerAddr, err)
 				if err != nil {
 					log.Warn().Err(err).Uint64("height", h).Str("peer", peerAddr).
 						Msg("sync: block fetch failed, will retry")
@@ -999,6 +1067,7 @@ func (s *Syncer) pipelineFetchAndApply(ctx context.Context, localH, target uint6
 						retryPeer := peerFor(h)
 						block, err = s.fetcher.FetchBlockContext(ctx, retryPeer, h)
 						peerAddr = retryPeer
+						s.noteRefusal(peerAddr, err)
 					}
 				}
 				held := reserve
@@ -1052,6 +1121,7 @@ func (s *Syncer) pipelineFetchAndApply(ctx context.Context, localH, target uint6
 			return applied, fmt.Errorf("sync: failed to fetch block %d: %w", next, res.err)
 		}
 		if err := VerifyBlockProducerAt(res.block, s.fetcher.TrustedPubKey(), s.fetcher.cfg.LookupProducerKey, s.fetcher.cfg.Authority); err != nil {
+			s.noteRefusal(res.peer, err)
 			budget.release(res.held)
 			return applied, fmt.Errorf("sync: apply authentication failed for block %d: %w", next, err)
 		}
@@ -1082,6 +1152,6 @@ func (s *Syncer) pipelineFetchAndApply(ctx context.Context, localH, target uint6
 // IsSynced returns true if the local chain is within 1 block of the best peer.
 func (s *Syncer) IsSynced() bool {
 	localH := s.localHeight()
-	bestH := s.pool.BestPeerHeight()
+	bestH := s.bestPeerHeight()
 	return bestH <= localH+1
 }

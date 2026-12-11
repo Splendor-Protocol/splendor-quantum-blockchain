@@ -9,6 +9,7 @@ import (
 
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/authority"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
+	genesiscfg "github.com/splendor-protocol/splendor-quantum-blockchain/genesis"
 )
 
 // authoritySpecs is every amendment this binary may apply: the compiled
@@ -34,7 +35,12 @@ func authoritySpecs() ([]authority.Spec, error) {
 // expectNetwork is --authority-network: when set, the node refuses to start
 // unless this binary carries a complete amendment for exactly that network and
 // this node's chain matches it.
-func installAuthority(executor *block.Executor, chainID string, genesisPin *[32]byte, trustedKeyHex, expectNetwork string) (*authority.Amendment, error) {
+//
+// candidates are further keys this node treats as the genesis validator (a
+// validator's own wallet when it pins no trusted key, the key a local genesis
+// document names): they select a record while the genesis hash is unknown and
+// refuse a database whose genesis is another chain's.
+func installAuthority(executor *block.Executor, chainID string, genesisPin *[32]byte, trustedKeyHex string, candidates [][]byte, expectNetwork string) (*authority.Amendment, error) {
 	specs, err := authoritySpecs()
 	if err != nil {
 		return nil, err
@@ -46,7 +52,8 @@ func installAuthority(executor *block.Executor, chainID string, genesisPin *[32]
 			return nil, fmt.Errorf("--validator-pubkey-hex: %w", err)
 		}
 	}
-	id := authority.Identity{ChainID: chainID, GenesisHash: genesisPin, GenesisValidatorKey: key}
+	id := authority.Identity{ChainID: chainID, GenesisHash: genesisPin, GenesisHashPinned: genesisPin != nil,
+		GenesisValidatorKey: key, CandidateKeys: candidates}
 	if g, ok := executor.GenesisHash(); ok {
 		if genesisPin != nil && *genesisPin != g {
 			return nil, fmt.Errorf("--genesis-hash %x differs from this database's genesis %x", genesisPin[:8], g[:8])
@@ -58,7 +65,8 @@ func installAuthority(executor *block.Executor, chainID string, genesisPin *[32]
 		return nil, fmt.Errorf("validator authority amendment: %w", err)
 	}
 	resolve := func(g [32]byte) (*authority.Amendment, error) {
-		return authority.Resolve(authority.Identity{ChainID: chainID, GenesisHash: &g, GenesisValidatorKey: key}, specs)
+		return authority.Resolve(authority.Identity{ChainID: chainID, GenesisHash: &g, GenesisHashPinned: genesisPin != nil,
+			GenesisValidatorKey: key, CandidateKeys: candidates}, specs)
 	}
 	if err := executor.WithAuthority(a, resolve); err != nil {
 		return nil, fmt.Errorf("validator authority amendment: %w", err)
@@ -82,4 +90,23 @@ func installAuthority(executor *block.Executor, chainID string, genesisPin *[32]
 			Msg("Validator authority amendment in force: from the block after the checkpoint only the replacement set seals and certifies")
 	}
 	return a, nil
+}
+
+// authorityCandidateKeys lists the keys, other than --validator-pubkey-hex,
+// that name this chain's genesis validator as far as this node knows: its own
+// wallet when it runs as a validator without a trusted key (it treats itself
+// as the chain's minter), and the key of a local genesis document.
+func authorityCandidateKeys(trustedKeyHex string, ownKey []byte, genesisPath string) [][]byte {
+	var out [][]byte
+	if trustedKeyHex == "" && len(ownKey) > 0 {
+		out = append(out, ownKey)
+	}
+	if genesisPath != "" {
+		if doc, err := genesiscfg.LoadFile(genesisPath); err == nil {
+			if k, err := hex.DecodeString(strings.TrimPrefix(doc.ValidatorPubKeyHex, "0x")); err == nil && len(k) > 0 {
+				out = append(out, k)
+			}
+		}
+	}
+	return out
 }

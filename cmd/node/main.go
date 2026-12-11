@@ -629,7 +629,8 @@ func runNode(cmd *cobra.Command, args []string) error {
 	if headBlock != nil || pendingAnchor != nil {
 		authorityChainID = types.ChainID
 	}
-	if _, err := installAuthority(executor, authorityChainID, genesisHashPin, flagValidatorPKHex, flagAuthorityNetwork); err != nil {
+	if _, err := installAuthority(executor, authorityChainID, genesisHashPin, flagValidatorPKHex,
+		authorityCandidateKeys(flagValidatorPKHex, validatorPKBytes, flagGenesisPath), flagAuthorityNetwork); err != nil {
 		return err
 	}
 	for _, name := range forkSchedule.Names() {
@@ -1080,6 +1081,18 @@ func runNode(cmd *cobra.Command, args []string) error {
 		}
 		if h, r, _, ok := voteJournal.Last(); ok {
 			log.Info().Uint64("height", h).Uint32("round", r).Msg("vote journal: last signed vote restored")
+		}
+		// Above an authority amendment's checkpoint, refuse to resume a lock
+		// the replacement set could not have signed.
+		if a, aerr := executor.Authority(); aerr != nil {
+			return aerr
+		} else if a != nil {
+			if err := voteJournal.CheckAuthority(a.Height, func(h uint64, addr qcrypto.Address) bool {
+				key, governed := executor.ProducerKeyAt(h, addr)
+				return !governed || len(key) > 0
+			}); err != nil {
+				return err
+			}
 		}
 
 		// The BFT half is configured now and used whenever the producer needs
@@ -1592,6 +1605,29 @@ func runNode(cmd *cobra.Command, args []string) error {
 		httpServer.Shutdown(shutCtx)
 	}()
 
+	// A validator authority amendment can fail to bind after start-up (the
+	// genesis document or block 0 arrives later and contradicts it). The
+	// executor then refuses every block; the node stops rather than serve a
+	// chain it cannot follow.
+	var authorityFault atomic.Pointer[error]
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if _, err := executor.Authority(); err != nil {
+					log.Error().Err(err).Msg("validator authority amendment: stopping the node")
+					authorityFault.Store(&err)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
 	log.Info().
 		Str("rpc_addr", flagRPCAddr).
 		Str("metrics_addr", flagMetricsAddr).
@@ -1626,6 +1662,9 @@ func runNode(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if fault := authorityFault.Load(); fault != nil {
+		return *fault
+	}
 	log.Info().Msg("Node stopped")
 	return nil
 }
@@ -1994,6 +2033,12 @@ func persistForkSchedule(stateDB *state.StateDB, executor *block.Executor, s for
 		return err
 	}
 	executor.SetForks(s)
+	// A document adopted after start-up must agree with the validator
+	// authority amendment selected at start-up: same chain, and BFT in force
+	// above the checkpoint (SetForks halts block apply otherwise).
+	if err := executor.CheckAuthorityChain(types.ChainID); err != nil {
+		return err
+	}
 	return nil
 }
 

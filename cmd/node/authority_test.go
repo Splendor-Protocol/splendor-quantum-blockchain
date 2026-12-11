@@ -53,7 +53,7 @@ func mainnetGenesis(t *testing.T) *[32]byte {
 // A mainnet node on a build that still carries the placeholder values must
 // refuse to start, never run without the amendment.
 func TestMainnetRefusesToStartOnPlaceholderAmendment(t *testing.T) {
-	_, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", mainnetGenesis(t), "", "")
+	_, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", mainnetGenesis(t), "", nil, "")
 	if !errors.Is(err, authority.ErrIncomplete) {
 		t.Fatalf("mainnet on placeholder values = %v, want ErrIncomplete", err)
 	}
@@ -61,21 +61,21 @@ func TestMainnetRefusesToStartOnPlaceholderAmendment(t *testing.T) {
 
 func TestAuthorityNetworkAssertion(t *testing.T) {
 	other := [32]byte{42}
-	if a, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", &other, "", ""); err != nil || a != nil {
+	if a, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", &other, "", nil, ""); err != nil || a != nil {
 		t.Fatalf("a chain no record covers = %v, %v; want the historical rules", a, err)
 	}
-	if _, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", &other, "", "mainnet"); err == nil ||
+	if _, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", &other, "", nil, "mainnet"); err == nil ||
 		!strings.Contains(err.Error(), "carries no amendment") {
 		t.Fatalf("--authority-network on a chain without a record: %v", err)
 	}
 	// Neither the genesis nor the genesis validator is known: the assertion
 	// cannot be confirmed, so the node does not start.
-	if _, err := installAuthority(authorityTestExecutor(t), "", nil, "", "mainnet"); err == nil {
+	if _, err := installAuthority(authorityTestExecutor(t), "", nil, "", nil, "mainnet"); err == nil {
 		t.Fatal("--authority-network accepted with no chain identity")
 	}
 	// A trusted key that is not mainnet's selects nothing.
 	pub, _, _ := qcrypto.GenerateKeypair()
-	if a, err := installAuthority(authorityTestExecutor(t), "", nil, hex.EncodeToString(pub.Bytes()), ""); err != nil || a != nil {
+	if a, err := installAuthority(authorityTestExecutor(t), "", nil, hex.EncodeToString(pub.Bytes()), nil, ""); err != nil || a != nil {
 		t.Fatalf("unrelated trusted key = %v, %v", a, err)
 	}
 }
@@ -85,7 +85,7 @@ func TestAuthorityNetworkAssertion(t *testing.T) {
 func TestReleaseBuildRefusesTheLabProfileVariable(t *testing.T) {
 	t.Setenv(labAuthorityEnv, filepath.Join(t.TempDir(), "lab.json"))
 	other := [32]byte{42}
-	if _, err := installAuthority(authorityTestExecutor(t), "", &other, "", ""); err == nil ||
+	if _, err := installAuthority(authorityTestExecutor(t), "", &other, "", nil, ""); err == nil ||
 		!strings.Contains(err.Error(), "authoritylab") {
 		t.Fatalf("release build with %s set: %v", labAuthorityEnv, err)
 	}

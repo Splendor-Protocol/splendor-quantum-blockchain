@@ -37,6 +37,7 @@ func labSpec(k labKeys) Spec {
 		Height:           40,
 		BlockHash:        strings.Repeat("22", 32),
 		StateRoot:        strings.Repeat("33", 32),
+		VotesHash:        strings.Repeat("44", 32),
 		Validators:       []string{hex.EncodeToString(k.replacement.Bytes())},
 	}
 }
@@ -145,10 +146,13 @@ func TestResolveSelectsByGenesisThenByKey(t *testing.T) {
 	if a, err = Resolve(Identity{GenesisHash: &other}, specs); err != nil || a != nil {
 		t.Fatalf("another chain matched: %v, %v", a, err)
 	}
-	// Same key, another genesis: a reset chain of the same operator. The
-	// genesis hash decides when it is known.
-	if a, err = Resolve(Identity{GenesisHash: &other, GenesisValidatorKey: k.genesis.Bytes()}, specs); err != nil || a != nil {
-		t.Fatalf("key matched across chains: %v, %v", a, err)
+	// Same key, another genesis: allowed only when the operator pinned that
+	// other genesis on purpose; a database alone must not opt out.
+	if a, err = Resolve(Identity{GenesisHash: &other, GenesisHashPinned: true, GenesisValidatorKey: k.genesis.Bytes()}, specs); err != nil || a != nil {
+		t.Fatalf("pinned separate chain: %v, %v", a, err)
+	}
+	if _, err = Resolve(Identity{GenesisHash: &other, CandidateKeys: [][]byte{k.genesis.Bytes()}}, specs); err == nil {
+		t.Fatal("a database with another genesis escaped the record of its retired key")
 	}
 	if a, err = Resolve(Identity{GenesisValidatorKey: k.other.Bytes()}, specs); err != nil || a != nil {
 		t.Fatalf("another key matched: %v, %v", a, err)

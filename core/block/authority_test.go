@@ -79,6 +79,7 @@ func newSwitchLab(t *testing.T, h uint64, sched forks.Schedule, prepare func(*st
 		Height:           h,
 		BlockHash:        hex.EncodeToString(l.blocks[h].Hash[:]),
 		StateRoot:        hex.EncodeToString(l.blocks[h].Header.StateRoot[:]),
+		VotesHash:        votesHashHex(l.blocks[h]),
 		Validators:       []string{hex.EncodeToString(l.rep.pub.Bytes())},
 	}
 	var err error
@@ -86,6 +87,11 @@ func newSwitchLab(t *testing.T, h uint64, sched forks.Schedule, prepare func(*st
 		t.Fatal(err)
 	}
 	return l
+}
+
+func votesHashHex(b *types.Block) string {
+	root := types.ComputeQCRoot(b.Votes)
+	return hex.EncodeToString(root[:])
 }
 
 func (l *switchLab) freshExecutor() (*Executor, *state.StateDB) {
@@ -366,6 +372,19 @@ func TestVerifyAuthorityCheckpointAtStartup(t *testing.T) {
 	if err := atH.VerifyAuthorityCheckpoint(); err != nil {
 		t.Fatalf("replacement chain above the checkpoint: %v", err)
 	}
+	// An interior block without its certificate (same hash: the certificate is
+	// outside it) is caught once no verified record vouches for it.
+	stripped := *next
+	stripped.Votes, stripped.Header.QCRoot = nil, nil
+	if err := atH.storeBlock(&stripped); err != nil {
+		t.Fatal(err)
+	}
+	if err := atH.chainDB.Delete([]byte(keyAuthorityVerified), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := atH.VerifyAuthorityCheckpoint(); !errors.Is(err, ErrAuthorityCheckpoint) {
+		t.Fatalf("uncertified interior block: %v", err)
+	}
 }
 
 // Crash replay applies the same rule: a stored block above the checkpoint is
@@ -453,6 +472,12 @@ func TestAuthoritySnapshotOnlyAtThePinnedCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantErr(t, joiner(wrong).ImportStateSnapshot(snapAt(h)), "accepted only at the pinned checkpoint")
+	spec = l.spec
+	spec.VotesHash = strings.Repeat("ef", 32)
+	if wrong, err = authority.Parse(spec); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, joiner(wrong).ImportStateSnapshot(snapAt(h)), "certificate")
 }
 
 // The registry has no say above the checkpoint: two registered validators,
@@ -532,6 +557,7 @@ func newSwitchLabWithKey(t *testing.T, h uint64, sched forks.Schedule, prepare f
 		GenesisValidator: l.old.addr.String(), Height: h,
 		BlockHash:  hex.EncodeToString(l.blocks[h].Hash[:]),
 		StateRoot:  hex.EncodeToString(l.blocks[h].Header.StateRoot[:]),
+		VotesHash:  votesHashHex(l.blocks[h]),
 		Validators: []string{hex.EncodeToString(l.rep.pub.Bytes())},
 	}
 	var err error
@@ -562,15 +588,10 @@ func TestAuthorityBindsToTheGenesisLearnedLater(t *testing.T) {
 	other := newSwitchLab(t, h, mainnetShapedForks(), nil)
 	ex2, _ := other.freshExecutor()
 	l.install(ex2, l.amd) // this chain's record, another chain's node
-	if err := ex2.ExecuteBlock(other.genesis); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ex2.Authority(); err == nil || !strings.Contains(err.Error(), "is for genesis") {
-		t.Fatalf("amendment for another genesis stayed in force: %v", err)
-	}
-	wantErr(t, ex2.ExecuteBlock(other.blocks[1]), "is for genesis")
-	if key, governed := ex2.ProducerKeyAt(1, other.old.addr); !governed || key != nil {
-		t.Fatal("a misbound amendment must refuse every producer")
+	wantErr(t, ex2.ExecuteBlock(other.genesis), "is not this network's genesis")
+	wantErr(t, ex2.ExecuteBlock(other.blocks[1]), "this network's genesis is")
+	if h, err := ex2.LatestHeight(); err != nil || h != 0 {
+		t.Fatalf("another chain's blocks were stored: head %d, %v", h, err)
 	}
 
 	// A resolver selects the record when the genesis becomes known.

@@ -7,10 +7,11 @@ package authority
 // MAINNET VALUES ARE PLACEHOLDERS. The chain identity below is mainnet's own
 // (genesis_hash and the genesis validator address as /status reports them),
 // so a mainnet node on a build that still carries the placeholders refuses to
-// start rather than run without the amendment. Fill in the four values only
+// start rather than run without the amendment. Fill in the five values only
 // once the sole producer has stopped at H and they have been read from its
-// data directory (`sqc-node export-checkpoint` prints height, block_hash and
-// state_root), and cross-checked against at least one independent follower.
+// data directory (`sqc-node export-checkpoint` prints height, block_hash,
+// votes_hash and state_root), and cross-checked against at least one
+// independent follower.
 var compiled = []Spec{
 	{
 		Network:          "mainnet",
@@ -20,6 +21,7 @@ var compiled = []Spec{
 		Height:           0,                                                 // REPLACE: H, the producer's final head under the retired key
 		BlockHash:        "REPLACE_WITH_BLOCK_HASH_AT_H",                    // REPLACE: block H's hash (hex)
 		StateRoot:        "REPLACE_WITH_STATE_ROOT_AT_H",                    // REPLACE: block H's state root (hex)
+		VotesHash:        "REPLACE_WITH_VOTES_HASH_AT_H",                    // REPLACE: block H's certificate commitment (hex)
 		Validators:       []string{"REPLACE_WITH_NEW_VALIDATOR_PUBKEY_HEX"}, // REPLACE: replacement public key(s)
 	},
 }

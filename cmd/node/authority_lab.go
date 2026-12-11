@@ -20,9 +20,12 @@ import (
 // carry. A profile for a chain that a compiled record covers is refused by
 // authority.Resolve as a double match.
 func labAuthoritySpecs() ([]authority.Spec, error) {
-	path := os.Getenv(labAuthorityEnv)
-	if path == "" {
+	path, set := os.LookupEnv(labAuthorityEnv)
+	if !set {
 		return nil, nil
+	}
+	if path == "" {
+		return nil, fmt.Errorf("%s is set but empty", labAuthorityEnv)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {

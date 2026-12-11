@@ -23,6 +23,7 @@ package authority
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -52,6 +53,10 @@ type Spec struct {
 	// BlockHash and StateRoot are block H's hash and the state root it commits.
 	BlockHash string `json:"block_hash"`
 	StateRoot string `json:"state_root"`
+	// VotesHash commits to block H's certificate (types.ComputeQCRoot of its
+	// votes, the votes_hash export-checkpoint prints). The block hash does not
+	// cover the certificate, so a snapshot head at H is checked against it.
+	VotesHash string `json:"votes_hash"`
 	// Validators are the replacement ML-DSA-65 public keys, hex encoded.
 	Validators []string `json:"validators"`
 }
@@ -72,6 +77,7 @@ type Amendment struct {
 	Height           uint64
 	BlockHash        [32]byte
 	StateRoot        [32]byte
+	VotesHash        [32]byte
 
 	members []Member
 	byAddr  map[qcrypto.Address][]byte
@@ -113,6 +119,9 @@ func Parse(s Spec) (*Amendment, error) {
 		return nil, wrapField(name, err)
 	}
 	if a.StateRoot, err = parseHash32("state_root", s.StateRoot); err != nil {
+		return nil, wrapField(name, err)
+	}
+	if a.VotesHash, err = parseHash32("votes_hash", s.VotesHash); err != nil {
 		return nil, wrapField(name, err)
 	}
 	if a.BlockHash == a.GenesisHash {
@@ -239,13 +248,22 @@ func (a *Amendment) Retired(addr qcrypto.Address) bool {
 }
 
 // Identity is what a node knows about the chain it runs on when it selects an
-// amendment. GenesisHash is nil while the node has neither block 0 nor a
-// --genesis-hash pin; GenesisValidatorKey is the trusted genesis validator key
-// when one is configured.
+// amendment.
 type Identity struct {
-	ChainID             string
-	GenesisHash         *[32]byte
+	ChainID string
+	// GenesisHash is nil while the node has neither block 0 nor a
+	// --genesis-hash pin. GenesisHashPinned says it came from the operator
+	// (--genesis-hash) rather than from the database.
+	GenesisHash       *[32]byte
+	GenesisHashPinned bool
+	// GenesisValidatorKey is the trusted genesis validator key the operator
+	// configured (--validator-pubkey-hex). A record it contradicts is refused.
 	GenesisValidatorKey []byte
+	// CandidateKeys are other keys this node treats as the genesis validator
+	// (a validator's own wallet when no trusted key is configured, the key a
+	// genesis document names). They select a record while the genesis hash is
+	// unknown, and refuse a database whose genesis is not that record's.
+	CandidateKeys [][]byte
 }
 
 // Resolve selects the amendment for id among specs.
@@ -257,14 +275,28 @@ type Identity struct {
 // from a configured trusted key, a chain id that differs from the node's, or
 // more than one match all return an error, and the node must not start.
 func Resolve(id Identity, specs []Spec) (*Amendment, error) {
-	var keyAddr *qcrypto.Address
+	var explicit *qcrypto.Address
+	var keys []qcrypto.Address
 	if len(id.GenesisValidatorKey) > 0 {
-		pub, err := qcrypto.PublicKeyFromBytes(id.GenesisValidatorKey)
+		addr, err := addressOfKey(id.GenesisValidatorKey)
 		if err != nil {
 			return nil, fmt.Errorf("authority: trusted genesis validator key: %w", err)
 		}
-		addr := qcrypto.DeriveAddress(pub)
-		keyAddr = &addr
+		explicit = &addr
+		keys = append(keys, addr)
+	}
+	for _, k := range id.CandidateKeys {
+		if addr, err := addressOfKey(k); err == nil {
+			keys = append(keys, addr)
+		}
+	}
+	keyIs := func(v qcrypto.Address) bool {
+		for _, k := range keys {
+			if k == v {
+				return true
+			}
+		}
+		return false
 	}
 	var match *Spec
 	for i := range specs {
@@ -280,12 +312,21 @@ func Resolve(id Identity, specs []Spec) (*Amendment, error) {
 		var hit bool
 		if id.GenesisHash != nil {
 			hit = *id.GenesisHash == g
-			if hit && keyAddr != nil && *keyAddr != v {
+			if hit && explicit != nil && *explicit != v {
 				return nil, fmt.Errorf("authority amendment %s: this chain's genesis validator is %s, "+
-					"but the configured trusted key derives to %s", s.Network, v, *keyAddr)
+					"but the configured trusted key derives to %s", s.Network, v, *explicit)
 			}
-		} else if keyAddr != nil {
-			hit = *keyAddr == v
+			// The key this record retires vouches for this node's chain, but
+			// the database holds another genesis. Without a pin naming that
+			// other chain on purpose, running it under the historical rules
+			// would trust the retired key again.
+			if !hit && !id.GenesisHashPinned && keyIs(v) {
+				return nil, fmt.Errorf("authority amendment %s: this node's genesis %x is not the %s chain's %x, "+
+					"yet its genesis validator is the key that amendment retires; pin --genesis-hash to run a separate chain",
+					s.Network, id.GenesisHash[:8], s.Network, g[:8])
+			}
+		} else {
+			hit = keyIs(v)
 		}
 		if !hit {
 			continue
@@ -309,6 +350,42 @@ func Resolve(id Identity, specs []Spec) (*Amendment, error) {
 	return a, nil
 }
 
+func addressOfKey(key []byte) (qcrypto.Address, error) {
+	pub, err := qcrypto.PublicKeyFromBytes(key)
+	if err != nil {
+		return qcrypto.Address{}, err
+	}
+	return qcrypto.DeriveAddress(pub), nil
+}
+
+// Fingerprint commits to every value of the record. A durable note that
+// blocks were verified under an amendment is bound to it, so a different
+// record never inherits it.
+func (a *Amendment) Fingerprint() [32]byte {
+	var buf bytes.Buffer
+	write := func(b []byte) {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(b)))
+		buf.Write(n[:])
+		buf.Write(b)
+	}
+	write([]byte("SPLENDOR-AUTHORITY-AMENDMENT-v1"))
+	write([]byte(a.Network))
+	write([]byte(a.ChainID))
+	write(a.GenesisHash[:])
+	write(a.GenesisValidator[:])
+	var h [8]byte
+	binary.BigEndian.PutUint64(h[:], a.Height)
+	write(h[:])
+	write(a.BlockHash[:])
+	write(a.StateRoot[:])
+	write(a.VotesHash[:])
+	for _, m := range a.members {
+		write(m.PublicKey)
+	}
+	return qcrypto.Hash32(buf.Bytes())
+}
+
 // Equal reports whether two amendments carry the same values.
 func (a *Amendment) Equal(b *Amendment) bool {
 	if a == nil || b == nil {
@@ -316,7 +393,7 @@ func (a *Amendment) Equal(b *Amendment) bool {
 	}
 	if a.Network != b.Network || a.ChainID != b.ChainID || a.GenesisHash != b.GenesisHash ||
 		a.GenesisValidator != b.GenesisValidator || a.Height != b.Height || a.BlockHash != b.BlockHash ||
-		a.StateRoot != b.StateRoot || len(a.members) != len(b.members) {
+		a.StateRoot != b.StateRoot || a.VotesHash != b.VotesHash || len(a.members) != len(b.members) {
 		return false
 	}
 	for i := range a.members {

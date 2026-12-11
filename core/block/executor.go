@@ -665,6 +665,7 @@ func (e *Executor) SetForks(s forks.Schedule) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.installForks(s)
+	e.recheckAuthority()
 }
 
 // installForks publishes a private copy of s, so a caller that keeps mutating
@@ -835,7 +836,7 @@ func (e *Executor) ExecuteBlock(b *types.Block) error {
 			ProducerSignatureHash: qcrypto.Hash32(b.ValidatorSignature), QuorumRequired: applied.quorumRequired,
 		}
 	}
-	if err := e.storeBlockAndReceipts(b, applied.receipts, verifiedQC); err != nil {
+	if err := e.storeBlockAndReceiptsMarked(b, applied.receipts, verifiedQC, e.authorityVerifiedAfter(b)); err != nil {
 		e.state.DiscardPending()
 		return fmt.Errorf("block store failed: %w", err)
 	}
@@ -1065,6 +1066,12 @@ func (e *Executor) ReconcileState() error {
 		if a, governed, aerr := e.governingAuthority(h); aerr != nil {
 			return fmt.Errorf("reconcile: stored block %d: %w", h, aerr)
 		} else if governed {
+			if err := e.verifyReplayParent(b); err != nil {
+				return fmt.Errorf("reconcile: stored block %d: %w", h, err)
+			}
+			if err := e.verifyChainIdentity(b); err != nil {
+				return fmt.Errorf("reconcile: stored block %d: %w", h, err)
+			}
 			if _, err := e.verifyAuthorityBlock(b, a, true); err != nil {
 				return fmt.Errorf("reconcile: stored block %d certificate: %w", h, err)
 			}
@@ -1089,6 +1096,19 @@ func (e *Executor) ReconcileState() error {
 // the parent. It also supports boot recovery before a hash-pinned node that
 // does not store block 0 has relearned the genesis validator key.
 func (e *Executor) verifyReplayCertificate(b *types.Block, atHead bool) error {
+	if err := e.verifyReplayParent(b); err != nil {
+		return err
+	}
+	if !atHead {
+		_, err := e.verifyProducerAndQC(b, true)
+		return err
+	}
+	return e.verifyStoredHeadCertificate(b)
+}
+
+// verifyReplayParent checks that a stored block being replayed extends the
+// stored parent the committed state is at.
+func (e *Executor) verifyReplayParent(b *types.Block) error {
 	if h := b.Header.Height; h > 1 {
 		parent, err := e.GetBlockByHeight(h - 1)
 		if err != nil {
@@ -1100,11 +1120,7 @@ func (e *Executor) verifyReplayCertificate(b *types.Block, atHead bool) error {
 			return errors.New("stored block does not extend the committed replay parent")
 		}
 	}
-	if !atHead {
-		_, err := e.verifyProducerAndQC(b, true)
-		return err
-	}
-	return e.verifyStoredHeadCertificate(b)
+	return nil
 }
 
 func (e *Executor) verifyStoredHeadCertificate(b *types.Block) error {
@@ -1761,9 +1777,19 @@ func (e *Executor) assembleBlock(
 	}
 	if a, governed, err := e.governingAuthority(height); err != nil {
 		return nil, nil, err
+	} else if a != nil && height == a.Height {
+		// Block H exists and is pinned. A node below it fetches it; building
+		// another one could only be refused, and would cost a vote lock.
+		return nil, nil, fmt.Errorf("authority amendment %s: block %d is the pinned checkpoint; it is fetched from peers, never built",
+			a.Network, height)
 	} else if governed {
 		if err := e.verifyBlockLinkage(&types.Block{Header: header}); err != nil {
 			return nil, nil, fmt.Errorf("proposal parent: %w", err)
+		}
+		if height == a.Height+1 {
+			if err := e.requireCheckpointState(a); err != nil {
+				return nil, nil, err
+			}
 		}
 		if height == a.Height+1 && prevHash != a.BlockHash {
 			return nil, nil, fmt.Errorf("authority amendment %s: block %d must extend the pinned block %x",
@@ -2042,6 +2068,13 @@ func (e *Executor) storeBlock(b *types.Block) error {
 }
 
 func (e *Executor) storeBlockAndReceipts(b *types.Block, receipts []*types.Receipt, qc *verifiedHeadQC) error {
+	return e.storeBlockAndReceiptsMarked(b, receipts, qc, nil)
+}
+
+// storeBlockAndReceiptsMarked also advances the authority-verified record
+// (see VerifyAuthorityCheckpoint) in the same batch when authorityVerified is
+// non-nil, so the record can never claim a block that was not stored.
+func (e *Executor) storeBlockAndReceiptsMarked(b *types.Block, receipts []*types.Receipt, qc *verifiedHeadQC, authorityVerified []byte) error {
 	data, err := json.Marshal(b)
 	if err != nil {
 		return err
@@ -2071,6 +2104,9 @@ func (e *Executor) storeBlockAndReceipts(b *types.Block, receipts []*types.Recei
 			return fmt.Errorf("marshal chain head: %w", err)
 		}
 		batch.Put([]byte(keyLatest), latestData)
+		if authorityVerified != nil {
+			batch.Put([]byte(keyAuthorityVerified), authorityVerified)
+		}
 		if qc != nil {
 			verified, err := json.Marshal(qc)
 			if err != nil {
@@ -2161,8 +2197,13 @@ func (e *Executor) NextVotingValidators() (active []vm.ValidatorRecord, genesisO
 	// cannot turn into "keep the old set" there, and an empty or small one
 	// cannot turn into the genesis fallback. genesisOnly=true tells the
 	// caller to use exactly this set and never substitute its own key.
-	if head, herr := e.readChainHead(); herr == nil && head.Hash != "" {
-		if a, governed, aerr := e.governingAuthority(head.Height + 1); aerr != nil {
+	tip, herr := e.readChainHead()
+	if herr != nil {
+		if a, aerr := e.currentAuthority(); aerr != nil || a != nil {
+			return nil, true, fmt.Errorf("authority amendment: cannot read the chain head to choose the next set: %w", errors.Join(herr, aerr))
+		}
+	} else if tip.Hash != "" {
+		if a, governed, aerr := e.governingAuthority(tip.Height + 1); aerr != nil {
 			return nil, true, aerr
 		} else if governed {
 			return authorityVoters(a), true, nil
@@ -2622,6 +2663,11 @@ func (e *Executor) HeadConsensus() HeadConsensus {
 		hc.AuthorityAmendment, hc.AuthorityHeight, hc.AuthoritySetSize = a.Network, a.Height, a.Size()
 		if governed {
 			hc.QuorumRequired = a.Quorum()
+			hc.ValidatorSetHeight = committed.Height
+			if !committed.HeightKnown || committed.Height != hc.Height || committed.Root != head.Header.StateRoot {
+				hc.Reason = "head state has not committed"
+				return hc
+			}
 			if !hc.QCPresent {
 				hc.Reason = "no certificate on head"
 				return hc

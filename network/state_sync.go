@@ -394,9 +394,9 @@ func (s *Syncer) StateSync(ctx context.Context, importer func(*types.StateSnapsh
 		store = opened
 	}
 
-	// Refusals keep their error chains, so a caller can tell a refusal that
-	// no other peer can cure (a snapshot outside an authority checkpoint)
-	// from one worth retrying.
+	// Refusals keep their error chains, so the result can tell a refusal that
+	// no peer can cure (every snapshot outside an authority checkpoint) from
+	// one worth retrying.
 	var refusals []error
 	for _, peer := range peers {
 		snap, err := s.fetchSnapshotFromPeer(ctx, peer, store)
@@ -438,7 +438,19 @@ func (s *Syncer) StateSync(ctx context.Context, importer func(*types.StateSnapsh
 			Msg("state sync: snapshot imported, block sync resumes from the next height")
 		return nil
 	}
-	return fmt.Errorf("state sync: no peer served a usable snapshot: %w", errors.Join(refusals...))
+	// Final only when EVERY peer offered a snapshot outside the authority
+	// checkpoint: a single peer claiming a head above it, honest or not, must
+	// not end a join another peer could still serve.
+	allOutside := len(refusals) > 0
+	for _, r := range refusals {
+		if !errors.Is(r, block.ErrSnapshotOutsideCheckpoint) {
+			allOutside = false
+		}
+	}
+	if allOutside {
+		return fmt.Errorf("state sync: every peer offered a snapshot outside the authority checkpoint: %w", errors.Join(refusals...))
+	}
+	return fmt.Errorf("state sync: no peer served a usable snapshot: %v", errors.Join(refusals...))
 }
 
 // RecoverSnapshotHead requests a historical checkpoint by height after the

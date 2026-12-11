@@ -163,30 +163,9 @@ For portable recovery, stop a fully synchronized source node and run `sqc-node e
 
 ## Validator authority switch at a pinned checkpoint
 
-`scripts/validator-join/run-authority-switch.sh` (`SHAPE=mainnet` by default,
-`SHAPE=hardened` adds `bft_rounds_v1`, `validators_hardening_v1` and
-`qc_round_v1`) hands a sole-validator chain from its genesis key A to a
-replacement key B at a checkpoint H, on real processes:
-
-1. A seals alone; followers F1, F2 and B (a validator outside the set) follow.
-2. F1 stops below H, then A stops; H is A's final head, read from its stopped
-   data directory with `export-checkpoint`, as the mainnet values would be.
-3. A wrong amendment (other block at H), an incomplete one, and
-   `--authority-network` on a binary run without one all refuse to start.
-4. Every node restarts on the amendment (B and F2 at H, F1 below H, later B
-   and F2 again at H+1); B seals H+1 alone with a one-vote certificate on the
-   pinned parent, and A, restarted on its old key, only follows.
-5. A copy of A's data at H runs the old rules with the old key and seals its
-   own H+1. That real block is pushed over the sealed peer channel and posted
-   to `POST /block`; every amended node refuses it.
-6. A fresh node replays from genesis; another joins from the archive exported
-   at H and holds no block below it; a live snapshot above H and an archive
-   the old key sealed above H are refused; a follower that did not upgrade
-   never applies the replacement chain.
-7. `authority-observe.py` checks blocks 1..tip on every node: the old key up to
-   H, block H is the pin, the replacement key with a certificate above it.
-
-The amendment for a lab chain only exists after the chain has run, so the
-lab builds `sqc-node` with `-tags authoritylab`, which reads it from
-`SQC_AUTHORITY_LAB_FILE`. A release binary refuses to start when that
-variable is set.
+`scripts/validator-join/run-authority-switch.sh` (`SHAPE=mainnet` or
+`hardened`): a sole validator A hands the chain to B at H. Covers restarts at
+H-1, H and H+1, refused bad amendments, A's real old-rules block H+1 pushed to
+every amended node and refused, full replay, a join from the H archive, and
+refused snapshots above H. Builds `sqc-node -tags authoritylab`, the only build
+that reads `SQC_AUTHORITY_LAB_FILE`.
