@@ -138,6 +138,18 @@ jobs:
             fuzz network "$target"
           done
 
+  windows-persistence:
+    name: Windows persistence
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Test durable files, journals and snapshots
+        run: go test -count=1 -p 4 ./core/persist/... ./core/crypto ./core/state ./core/block ./consensus
+
   wasm-drift:
     name: signer WASM matches its source
     runs-on: ${{ vars.CI_RUNNER_LABEL || 'ubuntu-24.04' }}
