@@ -25,6 +25,10 @@ func dispatchValidators(stateDB *state.StateDB, ctx ModuleContext, action string
 		return err
 	}
 	reg := NewStakingContract(stateDB, DeployStaking(stateDB))
+	if retired := ctx.RetiredValidator; !retired.IsZero() && ctx.Caller == retired &&
+		(action == "register" || action == "approve" || action == "revoke") {
+		return fmt.Errorf("validators %s: %s is the genesis validator retired by the validator authority amendment", action, retired)
+	}
 	switch action {
 	case "register":
 		var p struct {
@@ -91,6 +95,9 @@ func dispatchValidators(stateDB *state.StateDB, ctx ModuleContext, action string
 		}
 		if ctx.Forks.Active(forks.ValidatorsHardeningV1, ctx.Height) && (addr.IsZero() || addr == ctx.Caller) {
 			return fmt.Errorf("validators %s: target must be a nonzero address other than the caller", action)
+		}
+		if retired := ctx.RetiredValidator; action == "approve" && !retired.IsZero() && addr == retired {
+			return fmt.Errorf("validators approve: %s is the genesis validator retired by the validator authority amendment", addr)
 		}
 		if action == "approve" {
 			return reg.Approve(ctx.Caller, addr)

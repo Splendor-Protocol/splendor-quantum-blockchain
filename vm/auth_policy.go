@@ -125,6 +125,9 @@ func authorizePolicyCall(stateDB *state.StateDB, ctx ModuleContext, call ModuleC
 		}
 		checked.enrollment, err = authpolicy.EnrollmentRecord(ctx.ChainID, ctx.GenesisHash, ctx.Caller, ctx.Nonce, ctx.PrimaryKey, *parsed.enrollment)
 	} else {
+		if !ctx.RetiredValidator.IsZero() && ctx.Caller == ctx.RetiredValidator {
+			return ctx, hard(fmt.Errorf("auth policy: %s is the genesis validator retired by the validator authority amendment", ctx.Caller))
+		}
 		if err := registry.requireActive(ctx.Caller, call.Action); err != nil {
 			return ctx, hard(err)
 		}
