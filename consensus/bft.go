@@ -349,12 +349,15 @@ type BFTEngine struct {
 	broadcastRC      func(*RoundChange)
 	roundsActive     func(uint64) bool
 	hardeningActive  func(uint64) bool
-	rcCh             chan *RoundChange
-	precommits       *VoteSet
-	hasPOL           bool
-	polHash          [32]byte
-	polRound         uint32
-	polHeight        uint64
+	// authorityKey is the validator authority amendment's rule; see
+	// BFTConfig.AuthorityKey and keyAt.
+	authorityKey func(height uint64, addr qcrypto.Address) ([]byte, bool)
+	rcCh         chan *RoundChange
+	precommits   *VoteSet
+	hasPOL       bool
+	polHash      [32]byte
+	polRound     uint32
+	polHeight    uint64
 	// polVotes is the prevote quorum (POL) this node witnessed for polHash at
 	// (polHeight, polRound). Retained — not just the hash/round — so a leader
 	// re-proposing the locked value can attach the actual certificate and let a
@@ -419,6 +422,13 @@ type BFTConfig struct {
 	// BroadcastRoundChange sends an authenticated round-change. nil (tests)
 	// still records the local message so a solo validator can form a QC.
 	BroadcastRoundChange func(*RoundChange)
+	// AuthorityKey is a validator authority amendment's height-aware rule
+	// (block.Executor.ProducerKeyAt). Where it governs a height it alone says
+	// whose proposal, vote or round-change counts there, whatever set the
+	// engine currently holds: the set is refreshed for the next height, and a
+	// message for the height after a checkpoint can arrive before that
+	// refresh. nil (tests, chains without an amendment) keeps the engine set.
+	AuthorityKey func(height uint64, addr qcrypto.Address) (key []byte, governed bool)
 }
 
 // DefaultRoundTimeout and DefaultVoteTimeout are the deadlines a node uses
@@ -461,6 +471,7 @@ func NewBFTEngine(cfg BFTConfig) (*BFTEngine, error) {
 		broadcastRC:      cfg.BroadcastRoundChange,
 		roundsActive:     cfg.RoundsV1,
 		hardeningActive:  cfg.ValidatorHardeningV1,
+		authorityKey:     cfg.AuthorityKey,
 		voteCh:           make(chan *Vote, 1000),
 		commitCh:         make(chan *types.Block, 16),
 		proposeCh:        make(chan *pendingProposal, 16),
@@ -591,7 +602,7 @@ func (e *BFTEngine) admitVote(vote *Vote) error {
 	if !e.voteKindAllowed(vote) {
 		return fmt.Errorf("vote kind %q is invalid at height %d", vote.Kind, vote.Height)
 	}
-	pubKey := e.findValidatorPubKey(vote.ValidatorAddr)
+	pubKey := e.keyAt(vote.Height, vote.ValidatorAddr)
 	if pubKey == nil {
 		return fmt.Errorf("vote from unknown validator %s", vote.ValidatorAddr)
 	}
@@ -599,7 +610,11 @@ func (e *BFTEngine) admitVote(vote *Vote) error {
 }
 
 func (e *BFTEngine) voteKindAllowed(vote *Vote) bool {
-	if e.hardeningActive == nil || !e.hardeningActive(vote.Height) {
+	// Above an authority amendment's checkpoint the executor judges every
+	// certificate strictly, so the engine admits only the vote kinds it will
+	// accept there: one that counted a tagged single vote could finish a
+	// quorum no commit can use.
+	if (e.hardeningActive == nil || !e.hardeningActive(vote.Height)) && !e.authorityGoverns(vote.Height) {
 		return true
 	}
 	if e.roundsV1(vote.Height) {
@@ -610,6 +625,16 @@ func (e *BFTEngine) voteKindAllowed(vote *Vote) bool {
 
 func (e *BFTEngine) roundChangeAllowed(height uint64) bool {
 	return e.hardeningActive == nil || !e.hardeningActive(height) || e.roundsV1(height)
+}
+
+// authorityGoverns reports whether an authority amendment decides who may
+// sign at height.
+func (e *BFTEngine) authorityGoverns(height uint64) bool {
+	if e.authorityKey == nil {
+		return false
+	}
+	_, governed := e.authorityKey(height, qcrypto.Address{})
+	return governed
 }
 
 // voteQueueLen is the number of admitted votes waiting on voteCh.
@@ -631,7 +656,7 @@ func (e *BFTEngine) SubmitRoundChange(rc *RoundChange) {
 	if rc == nil || !e.roundChangeAllowed(rc.Height) {
 		return
 	}
-	pubKey := e.findValidatorPubKey(rc.ValidatorAddr)
+	pubKey := e.keyAt(rc.Height, rc.ValidatorAddr)
 	if pubKey == nil {
 		log.Debug().Str("from", rc.ValidatorAddr.String()).Msg("BFT: dropping unknown-validator round-change")
 		return
@@ -673,7 +698,11 @@ func (e *BFTEngine) CommitCh() <-chan *types.Block {
 // reaches the wire.
 func (e *BFTEngine) castVote(b *types.Block, round uint32) (*Vote, error) {
 	if e.journal != nil {
+		if err := e.journal.StageProposal(b); err != nil {
+			return nil, fmt.Errorf("vote journal: stage proposal body: %w", err)
+		}
 		if err := e.journal.Record(b.Header.Height, round, b.Hash); err != nil {
+			e.journal.DropStaged(b.Hash)
 			return nil, err
 		}
 	}
@@ -691,9 +720,13 @@ func (e *BFTEngine) castVote(b *types.Block, round uint32) (*Vote, error) {
 	e.votedHash, e.votedHeight, e.votedRound, e.hasVoted = b.Hash, b.Header.Height, round, true
 	e.lockedProposal = b
 	if e.journal != nil {
+		// Promote the staged body to the lock's body; the staged copy stays
+		// readable until then.
 		if err := e.journal.SaveProposal(b); err != nil {
 			log.Warn().Err(err).Uint64("height", b.Header.Height).
-				Msg("BFT: failed to persist locked proposal body for rebroadcast")
+				Msg("BFT: failed to promote locked proposal body; the staged copy remains")
+		} else {
+			e.journal.DropStaged(b.Hash)
 		}
 	}
 	return vote, nil
@@ -953,7 +986,7 @@ func (e *BFTEngine) proposalRound(p *pendingProposal) (uint32, error) {
 		return 0, fmt.Errorf("proposal's vote is for %d/%x, block is %d/%x",
 			v.Height, v.BlockHash[:4], b.Header.Height, b.Hash[:4])
 	}
-	pubKey := e.findValidatorPubKey(v.ValidatorAddr)
+	pubKey := e.keyAt(v.Height, v.ValidatorAddr)
 	if pubKey == nil {
 		return 0, fmt.Errorf("proposer %s is not in this node's validator set", v.ValidatorAddr)
 	}
@@ -1036,7 +1069,7 @@ func (e *BFTEngine) handleProposal(p *pendingProposal) bool {
 	// no vote, so proposalRound verified nothing about it — and the validator
 	// says whether it can ever be applied to this node's head.
 	if !p.local {
-		pk := e.findValidatorPubKey(b.Header.ValidatorAddr)
+		pk := e.keyAt(b.Header.Height, b.Header.ValidatorAddr)
 		if pk == nil {
 			log.Warn().Uint64("height", b.Header.Height).Str("proposer", b.Header.ValidatorAddr.String()).
 				Msg("BFT: proposal rejected, no key for the proposer in the validator set")
@@ -1224,7 +1257,7 @@ func (e *BFTEngine) drainPendingVotes() {
 	for _, v := range held {
 		// Early votes were authenticated against the set at arrival. A
 		// membership change in the parent may have removed that voter.
-		if !e.voteKindAllowed(v) || e.findValidatorPubKey(v.ValidatorAddr) == nil {
+		if !e.voteKindAllowed(v) || e.keyAt(v.Height, v.ValidatorAddr) == nil {
 			continue
 		}
 		added := false
@@ -1287,7 +1320,7 @@ func (e *BFTEngine) handleVote(vote *Vote) {
 		e.handleVoteTwoPhase(vote)
 		return
 	}
-	pubKey := e.findValidatorPubKey(vote.ValidatorAddr)
+	pubKey := e.keyAt(vote.Height, vote.ValidatorAddr)
 	if pubKey == nil {
 		log.Warn().Str("from", vote.ValidatorAddr.String()).Msg("BFT: vote from unknown validator")
 		return
@@ -1482,6 +1515,14 @@ func (e *BFTEngine) commitBlock(b *types.Block) {
 	e.currentHeight = b.Header.Height + 1
 	e.currentRound = 0
 
+	// The set for the new height is the one leader selection, quorum sizes
+	// and round-changes must use from now on. Under an authority amendment it
+	// changes exactly here, at the checkpoint, so it is loaded now rather than
+	// at the next tick or proposal.
+	if e.refreshSet != nil && e.authorityGoverns(e.currentHeight) {
+		e.refreshSet()
+	}
+
 	// Clear ALL state (including vote commitment)
 	e.voteSet = nil
 	e.precommits = nil
@@ -1671,6 +1712,23 @@ func (e *BFTEngine) Status() ConsensusStatus {
 		st.LockedHeight = e.polHeight
 	}
 	return st
+}
+
+// keyAt is the key addr signs consensus messages with at height: the
+// authority amendment's when it governs that height (nil when addr is not in
+// the replacement set), the engine's current set otherwise. A retired key is
+// therefore refused above the checkpoint even by an engine whose set has not
+// been refreshed yet.
+func (e *BFTEngine) keyAt(height uint64, addr qcrypto.Address) []byte {
+	if e.authorityKey != nil {
+		if key, governed := e.authorityKey(height, addr); governed {
+			if len(key) == 0 {
+				return nil
+			}
+			return key
+		}
+	}
+	return e.findValidatorPubKey(addr)
 }
 
 // findValidatorPubKey returns the public key for a validator address, or nil.

@@ -22,6 +22,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
@@ -80,7 +81,7 @@ func (f *BlockFetcher) FetchStateSnapshot(peerAddr string) (*types.StateSnapshot
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		return nil, fmt.Errorf("decode state snapshot from %s: %w", peerAddr, err)
 	}
-	if err := validateFetchedSnapshot(peerAddr, trusted, &snap); err != nil {
+	if err := validateFetchedSnapshot(peerAddr, trusted, f.cfg.Authority, &snap); err != nil {
 		return nil, err
 	}
 	return &snap, nil
@@ -107,7 +108,7 @@ func (f *BlockFetcher) FetchStateSnapshotCoded(ctx context.Context, peerAddr str
 	if err := json.Unmarshal(raw, &snap); err != nil {
 		return nil, fmt.Errorf("decode coded state snapshot from %s: %w", peerAddr, err)
 	}
-	if err := validateFetchedSnapshot(peerAddr, trusted, &snap); err != nil {
+	if err := validateFetchedSnapshot(peerAddr, trusted, f.cfg.Authority, &snap); err != nil {
 		return nil, err
 	}
 	return &snap, nil
@@ -116,7 +117,7 @@ func (f *BlockFetcher) FetchStateSnapshotCoded(ctx context.Context, peerAddr str
 // validateFetchedSnapshot binds the served hash to the header and checks the
 // head's seal against the trusted genesis validator key. Shared by every
 // snapshot fetch path (single-shot, coded) so none of them can skip a check.
-func validateFetchedSnapshot(peerAddr string, trusted []byte, snap *types.StateSnapshot) error {
+func validateFetchedSnapshot(peerAddr string, trusted []byte, authority ProducerAuthority, snap *types.StateSnapshot) error {
 	if snap.Block == nil {
 		return fmt.Errorf("state snapshot from %s carries no head block", peerAddr)
 	}
@@ -124,10 +125,16 @@ func validateFetchedSnapshot(peerAddr string, trusted []byte, snap *types.StateS
 		return fmt.Errorf("state snapshot from %s says height %d but its block is at %d",
 			peerAddr, snap.Height, snap.Block.Header.Height)
 	}
+	if err := snapshotHeadBelowAuthority(peerAddr, authority, snap.Block); err != nil {
+		return err
+	}
 	// Bind the served Hash to the header before any signature is believed
 	// over it (the same closure FetchGenesisValidatorPubKey needs).
 	if err := snap.Block.Validate(); err != nil {
 		return fmt.Errorf("state snapshot head from %s: %w", peerAddr, err)
+	}
+	if atAuthorityCheckpoint(authority, snap.Height) {
+		return verifyCarriedSeal(peerAddr, snap.Block)
 	}
 	pub, err := qcrypto.PublicKeyFromBytes(trusted)
 	if err != nil {
@@ -151,13 +158,19 @@ const maxSnapshotChunkReplyBytes = 16 << 20
 // authenticateSnapshotHead binds the served hash to the header and checks the
 // head's seal against the trusted validator key. Call it as soon as the head is
 // known, before any further (potentially expensive) transfer work.
-func authenticateSnapshotHead(peerAddr string, trusted []byte, head *types.Block, height uint64) error {
+func authenticateSnapshotHead(peerAddr string, trusted []byte, authority ProducerAuthority, head *types.Block, height uint64) error {
 	if head.Header.Height != height {
 		return fmt.Errorf("state snapshot from %s says height %d but its block is at %d",
 			peerAddr, height, head.Header.Height)
 	}
+	if err := snapshotHeadBelowAuthority(peerAddr, authority, head); err != nil {
+		return err
+	}
 	if err := head.Validate(); err != nil {
 		return fmt.Errorf("state snapshot head from %s: %w", peerAddr, err)
+	}
+	if atAuthorityCheckpoint(authority, height) {
+		return verifyCarriedSeal(peerAddr, head)
 	}
 	pub, err := qcrypto.PublicKeyFromBytes(trusted)
 	if err != nil {
@@ -168,6 +181,47 @@ func authenticateSnapshotHead(peerAddr string, trusted []byte, head *types.Block
 			ErrSnapshotNotAnchored, height, peerAddr, head.Header.ValidatorAddr)
 	}
 	if err := head.VerifySignature(trusted); err != nil {
+		return fmt.Errorf("state snapshot head from %s: %w", peerAddr, err)
+	}
+	return nil
+}
+
+// snapshotHeadBelowAuthority refuses, before any transfer work, a snapshot
+// head above a validator authority amendment's checkpoint. The executor would
+// refuse it anyway (only the pinned checkpoint is adopted), and no peer serving
+// its live head can ever offer the checkpoint, so the error is final: the node
+// must import the checkpoint archive instead of retrying.
+func snapshotHeadBelowAuthority(peerAddr string, authority ProducerAuthority, head *types.Block) error {
+	if authority == nil {
+		return nil
+	}
+	if _, governed := authority(head.Header.Height, head.Header.ValidatorAddr); governed {
+		return fmt.Errorf("%w: head %d from %s is above the authority checkpoint; import the checkpoint archive and sync forward from it",
+			block.ErrSnapshotOutsideCheckpoint, head.Header.Height, peerAddr)
+	}
+	return nil
+}
+
+// atAuthorityCheckpoint reports whether height is an authority amendment's
+// checkpoint H: the last height it does not govern.
+func atAuthorityCheckpoint(authority ProducerAuthority, height uint64) bool {
+	if authority == nil {
+		return false
+	}
+	_, here := authority(height, qcrypto.Address{})
+	_, next := authority(height+1, qcrypto.Address{})
+	return !here && next
+}
+
+// verifyCarriedSeal authenticates a checkpoint head sealed by any historical
+// validator: the key it carries must derive to its producer and sign it. The
+// executor then admits only the pinned block with its pinned certificate.
+func verifyCarriedSeal(peerAddr string, head *types.Block) error {
+	pub, err := qcrypto.PublicKeyFromBytes(head.ValidatorPubKey)
+	if err != nil || qcrypto.DeriveAddress(pub) != head.Header.ValidatorAddr {
+		return fmt.Errorf("state snapshot head from %s: carried key does not match its producer", peerAddr)
+	}
+	if err := head.VerifySignature(head.ValidatorPubKey); err != nil {
 		return fmt.Errorf("state snapshot head from %s: %w", peerAddr, err)
 	}
 	return nil
@@ -248,7 +302,7 @@ func (f *BlockFetcher) fetchChunkedInto(peerAddr string, chunkSize int, store *s
 		return fmt.Errorf("state sync from %s: no sealed transport configured, and snapshots are only served sealed", peerAddr)
 	}
 	if store.HasHead() {
-		if err := authenticateSnapshotHead("download staging", trusted, store.Head(), store.Height()); err != nil {
+		if err := authenticateSnapshotHead("download staging", trusted, f.cfg.Authority, store.Head(), store.Height()); err != nil {
 			return err
 		}
 	}
@@ -298,7 +352,7 @@ func (f *BlockFetcher) fetchChunkedInto(peerAddr string, chunkSize int, store *s
 			if chunk.Block == nil {
 				return fmt.Errorf("state snapshot chunk from %s carries no head block on its first page", peerAddr)
 			}
-			if err := authenticateSnapshotHead(peerAddr, trusted, chunk.Block, chunk.Height); err != nil {
+			if err := authenticateSnapshotHead(peerAddr, trusted, f.cfg.Authority, chunk.Block, chunk.Height); err != nil {
 				return err
 			}
 			if err := store.AcceptHead(chunk.Block, chunk.Height); err != nil {
@@ -310,7 +364,7 @@ func (f *BlockFetcher) fetchChunkedInto(peerAddr string, chunkSize int, store *s
 					ErrSnapshotCheckpointMoved, peerAddr, store.Height(), chunk.Height)
 			}
 			if chunk.Block != nil {
-				if err := authenticateSnapshotHead(peerAddr, trusted, chunk.Block, chunk.Height); err != nil {
+				if err := authenticateSnapshotHead(peerAddr, trusted, f.cfg.Authority, chunk.Block, chunk.Height); err != nil {
 					return err
 				}
 				if err := store.AcceptHead(chunk.Block, chunk.Height); err != nil {
@@ -371,18 +425,30 @@ func (s *Syncer) StateSync(ctx context.Context, importer func(*types.StateSnapsh
 		store = opened
 	}
 
-	var refusals []string
+	// Refusals keep their error chains, so the result can tell a refusal that
+	// no peer can cure (every snapshot outside an authority checkpoint) from
+	// one worth retrying.
+	var refusals []error
 	for _, peer := range peers {
 		snap, err := s.fetchSnapshotFromPeer(ctx, peer, store)
 		if err != nil {
 			log.Warn().Err(err).Str("peer", peer).Msg("state sync: snapshot not usable")
-			refusals = append(refusals, fmt.Sprintf("%s: %v", peer, err))
+			refusals = append(refusals, fmt.Errorf("%s: %w", peer, err))
 			continue
 		}
 		if store != nil && store.Done() && s.fetcher.cfg.AdoptSnapshotDownload != nil {
 			if err := s.fetcher.cfg.AdoptSnapshotDownload(store.Dir()); err != nil {
 				log.Warn().Err(err).Str("peer", peer).Msg("state sync: download import failed")
-				refusals = append(refusals, fmt.Sprintf("%s: import: %v", peer, err))
+				refusals = append(refusals, fmt.Errorf("%s: import: %w", peer, err))
+				// The importer refused this snapshot: start the next peer
+				// from an empty staging area, not from these bytes.
+				if errors.Is(err, block.ErrSnapshotOutsideCheckpoint) {
+					dir := store.Dir()
+					_ = store.Remove()
+					if store, err = state.OpenSnapshotDownload(dir, s.fetcher.snapshotDiskLimit()); err != nil {
+						return fmt.Errorf("state sync: reopen download staging: %w", err)
+					}
+				}
 				continue
 			}
 			log.Info().Str("peer", peer).Uint64("height", store.Height()).
@@ -392,17 +458,17 @@ func (s *Syncer) StateSync(ctx context.Context, importer func(*types.StateSnapsh
 		if snap == nil && store != nil {
 			snap, err = store.Assemble()
 			if err != nil {
-				refusals = append(refusals, fmt.Sprintf("%s: assemble: %v", peer, err))
+				refusals = append(refusals, fmt.Errorf("%s: assemble: %w", peer, err))
 				continue
 			}
 		}
 		if snap == nil {
-			refusals = append(refusals, fmt.Sprintf("%s: no snapshot assembled", peer))
+			refusals = append(refusals, fmt.Errorf("%s: no snapshot assembled", peer))
 			continue
 		}
 		if err := importer(snap); err != nil {
 			log.Warn().Err(err).Str("peer", peer).Uint64("height", snap.Height).Msg("state sync: import failed")
-			refusals = append(refusals, fmt.Sprintf("%s: import: %v", peer, err))
+			refusals = append(refusals, fmt.Errorf("%s: import: %w", peer, err))
 			continue
 		}
 		if store != nil {
@@ -412,7 +478,19 @@ func (s *Syncer) StateSync(ctx context.Context, importer func(*types.StateSnapsh
 			Msg("state sync: snapshot imported, block sync resumes from the next height")
 		return nil
 	}
-	return fmt.Errorf("state sync: no peer served a usable snapshot: %s", strings.Join(refusals, "; "))
+	// Final only when EVERY peer offered a snapshot outside the authority
+	// checkpoint: a single peer claiming a head above it, honest or not, must
+	// not end a join another peer could still serve.
+	allOutside := len(refusals) > 0
+	for _, r := range refusals {
+		if !errors.Is(r, block.ErrSnapshotOutsideCheckpoint) {
+			allOutside = false
+		}
+	}
+	if allOutside {
+		return fmt.Errorf("state sync: every peer offered a snapshot outside the authority checkpoint: %w", errors.Join(refusals...))
+	}
+	return fmt.Errorf("state sync: no peer served a usable snapshot: %v", errors.Join(refusals...))
 }
 
 // RecoverSnapshotHead requests a historical checkpoint by height after the
@@ -428,7 +506,7 @@ func (s *Syncer) RecoverSnapshotHead(ctx context.Context, height uint64, restore
 	for _, peer := range s.pool.Addrs() {
 		b, err := s.fetcher.FetchBlockContext(ctx, peer, height)
 		if err == nil {
-			err = authenticateSnapshotHead(peer, trusted, b, height)
+			err = authenticateSnapshotHead(peer, trusted, s.fetcher.cfg.Authority, b, height)
 		}
 		if err == nil {
 			err = restore(b)

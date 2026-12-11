@@ -99,6 +99,8 @@ var (
 	flagClearVoteJournalAt uint64
 	flagVoteOnly           bool
 	flagObjectCodec        string
+	flagAuthorityNetwork   string
+	flagSeparateNodeKey    bool
 )
 
 func main() {
@@ -169,6 +171,8 @@ No ECDSA. No SHA-256. No conventional cryptography.`,
 	root.Flags().BoolVar(&flagClearVoteJournal, "clear-vote-journal", false, "Backup and clear dataDir/vote-journal.json at startup. Ops recovery for a split durable vote-lock after peers are healthy; coordinate across conflicting validators. Misuse can enable conflicting votes if a prior vote already left the node.")
 	root.Flags().Uint64Var(&flagClearVoteJournalAt, "clear-vote-journal-at-height", 0, "Like --clear-vote-journal, but only if the journal's last vote is at this height; refuse to start if it holds a different height (0 disables).")
 	root.Flags().BoolVar(&flagVoteOnly, "vote-only", false, "Participate in BFT voting but never propose or seal. Ops recovery after unlocking a split vote-journal at set≥3: start non-leader validators with this so they cannot race a divergent next-height proposal while the scheduled leader cannot solo-seal. Remove once tip advances.")
+	root.Flags().StringVar(&flagAuthorityNetwork, "authority-network", "", "Refuse to start unless this binary carries a complete validator authority amendment for this network (e.g. mainnet) and this node's chain matches it. Set it on every node of a network that is switching its validator key, so a binary without the amendment cannot run there by mistake.")
+	root.Flags().BoolVar(&flagSeparateNodeKey, "separate-node-key", false, "Give a validator a P2P node identity of its own (persisted in the data dir, like a full node's) instead of reusing its consensus wallet key. Peers then pin a key that survives a validator key rotation. Changing it changes the identity peers must pin.")
 	root.Flags().StringVar(&flagObjectCodec, "object-codec", "rlnc-gf256-v1", "Coded-object transfer codec (uncoded-v1, erasure-rs-v1, or rlnc-gf256-v1), served by default over the sealed channel for state-sync joins. 'none' disables serving and fetching coded objects entirely; the plain JSON/chunked snapshot path always remains as the fallback.")
 
 	// Operators need a way to produce the value they pin, and to check that a
@@ -322,6 +326,9 @@ func newExportAllocationsCmd() *cobra.Command {
 }
 
 func runNode(cmd *cobra.Command, args []string) error {
+	if cmd.Flags().Changed("authority-network") && strings.TrimSpace(flagAuthorityNetwork) == "" {
+		return errors.New("--authority-network is set but empty: name the network this node is switching")
+	}
 	nodeStartTime := time.Now()
 	setupLogging(flagLogLevel)
 
@@ -618,6 +625,17 @@ func runNode(cmd *cobra.Command, args []string) error {
 	}
 	executor.WithForks(forkSchedule)
 	pool.SetAuthPolicyChain(executor)
+	// The validator authority amendment is selected once the chain's identity
+	// is known as far as it can be at start-up, and before crash recovery,
+	// so a block replayed below is judged under it exactly as on first apply.
+	authorityChainID := flagChainID
+	if headBlock != nil || pendingAnchor != nil {
+		authorityChainID = types.ChainID
+	}
+	if _, err := installAuthority(executor, authorityChainID, genesisHashPin, flagValidatorPKHex,
+		authorityCandidateKeys(flagValidatorPKHex, validatorPKBytes, flagGenesisPath), flagAuthorityNetwork); err != nil {
+		return err
+	}
 	for _, name := range forkSchedule.Names() {
 		at, _ := forkSchedule.At(name)
 		log.Info().Str("upgrade", name).Uint64("at_height", at).Msg("Scheduled consensus rule change")
@@ -653,7 +671,13 @@ func runNode(cmd *cobra.Command, args []string) error {
 	// ── Node identity for the encrypted P2P transport ──────────────────────
 	// A validator reuses its wallet key; other nodes get a persistent identity
 	// so peers that pinned them on first contact keep matching across restarts.
-	nodeIdentity, err := loadNodeIdentity(flagDataDir, validatorPub, validatorPriv)
+	identityPub, identityPriv := validatorPub, validatorPriv
+	if flagSeparateNodeKey {
+		// The consensus key signs blocks and votes only; the sealed
+		// transport and announcements use the node's own persisted key.
+		identityPub, identityPriv = nil, nil
+	}
+	nodeIdentity, err := loadNodeIdentity(flagDataDir, identityPub, identityPriv)
 	if err != nil {
 		return fmt.Errorf("node identity: %w", err)
 	}
@@ -741,6 +765,9 @@ func runNode(cmd *cobra.Command, args []string) error {
 	// validator other than the genesis one; the registry is the second key
 	// ring. ExecuteBlock still verifies the certificate.
 	syncCfg.LookupProducerKey = executor.ActiveValidatorKey
+	// Above a validator authority amendment's checkpoint only the replacement
+	// set authenticates a pulled block; the genesis pin no longer does.
+	syncCfg.Authority = executor.ProducerKeyAt
 	if genesisHashPin != nil {
 		syncCfg.GenesisHash = *genesisHashPin
 	}
@@ -806,6 +833,10 @@ func runNode(cmd *cobra.Command, args []string) error {
 		log.Warn().Msg("skipping ReconcileState until snapshot import completes; the snapshot head is not a replayable chain prefix")
 	} else if err := executor.ReconcileState(); err != nil {
 		return fmt.Errorf("state reconciliation failed: %w", err)
+	} else if err := executor.VerifyAuthorityCheckpoint(); err != nil {
+		// The database must prove the pinned checkpoint before this node
+		// serves, votes or seals anything on an amended chain.
+		return err
 	} else {
 		// The tx-index walk is not a precondition for serving or sealing: it
 		// only moves /readyz, and on a node upgraded from a build with no
@@ -1054,6 +1085,18 @@ func runNode(cmd *cobra.Command, args []string) error {
 		if h, r, _, ok := voteJournal.Last(); ok {
 			log.Info().Uint64("height", h).Uint32("round", r).Msg("vote journal: last signed vote restored")
 		}
+		// Above an authority amendment's checkpoint, refuse to resume a lock
+		// the replacement set could not have signed.
+		if a, aerr := executor.Authority(); aerr != nil {
+			return aerr
+		} else if a != nil {
+			if err := voteJournal.CheckAuthority(a.Height, func(h uint64, addr qcrypto.Address) []byte {
+				key, _ := executor.ProducerKeyAt(h, addr)
+				return key
+			}); err != nil {
+				return err
+			}
+		}
 
 		// The BFT half is configured now and used whenever the producer needs
 		// it — at boot when multi_validator is already active for the next
@@ -1082,6 +1125,9 @@ func runNode(cmd *cobra.Command, args []string) error {
 			ValidatorHardeningV1: func(h uint64) bool {
 				return executor.ForkActive(forks.ValidatorsHardeningV1, h) || executor.ForkActive(forks.QCRoundV1, h)
 			},
+			// Above an authority amendment's checkpoint the replacement set
+			// alone may propose, vote or change rounds.
+			AuthorityKey: executor.ProducerKeyAt,
 			Broadcast: func(vote *consensus.Vote) {
 				data, err := json.Marshal(vote)
 				if err == nil {
@@ -1326,7 +1372,7 @@ func runNode(cmd *cobra.Command, args []string) error {
 			// --genesis-hash learns it from block 0 after start-up. A pushed
 			// block this node already committed through BFT is accepted, not
 			// refused — every BFT peer pushes every block it commits.
-			return network.HandleIncomingBlock(body, syncer.TrustedPubKey(), executor.ActiveValidatorKey,
+			return network.HandleIncomingBlockAt(body, syncer.TrustedPubKey(), executor.ActiveValidatorKey, executor.ProducerKeyAt,
 				func(b *types.Block) error { return applyCommittedBlock(executor, b) })
 		},
 		// Both BFT ingresses resolve the engine per message: a producer that
@@ -1361,7 +1407,7 @@ func runNode(cmd *cobra.Command, args []string) error {
 			if err := msg.Block.Validate(); err != nil {
 				return fmt.Errorf("invalid proposal: %w", err)
 			}
-			if err := network.VerifyBlockProducer(msg.Block, syncer.TrustedPubKey(), executor.ActiveValidatorKey); err != nil {
+			if err := network.VerifyBlockProducerAt(msg.Block, syncer.TrustedPubKey(), executor.ActiveValidatorKey, executor.ProducerKeyAt); err != nil {
 				return fmt.Errorf("proposal rejected: %w", err)
 			}
 			eng.SubmitProposal(msg)
@@ -1561,6 +1607,29 @@ func runNode(cmd *cobra.Command, args []string) error {
 		httpServer.Shutdown(shutCtx)
 	}()
 
+	// A validator authority amendment can fail to bind after start-up (the
+	// genesis document or block 0 arrives later and contradicts it). The
+	// executor then refuses every block; the node stops rather than serve a
+	// chain it cannot follow.
+	var authorityFault atomic.Pointer[error]
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if _, err := executor.Authority(); err != nil {
+					log.Error().Err(err).Msg("validator authority amendment: stopping the node")
+					authorityFault.Store(&err)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
 	log.Info().
 		Str("rpc_addr", flagRPCAddr).
 		Str("metrics_addr", flagMetricsAddr).
@@ -1595,6 +1664,9 @@ func runNode(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if fault := authorityFault.Load(); fault != nil {
+		return *fault
+	}
 	log.Info().Msg("Node stopped")
 	return nil
 }
@@ -1963,6 +2035,12 @@ func persistForkSchedule(stateDB *state.StateDB, executor *block.Executor, s for
 		return err
 	}
 	executor.SetForks(s)
+	// A document adopted after start-up must agree with the validator
+	// authority amendment selected at start-up: same chain, and BFT in force
+	// above the checkpoint (SetForks halts block apply otherwise).
+	if err := executor.CheckAuthorityChain(types.ChainID); err != nil {
+		return err
+	}
 	return nil
 }
 

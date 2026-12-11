@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
+	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/persist"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
@@ -464,6 +465,32 @@ func (j *VoteJournal) proposalPath() string { return j.path + ".proposal" }
 // SaveProposal persists the block body this validator locked onto, so a
 // restart (or a round timeout that dropped the in-memory proposal) can
 // rebroadcast the SAME hash instead of minting a conflicting one.
+// StageProposal durably writes the body of the block this node is about to
+// lock on, under its own hash and BEFORE the lock is recorded, so a lock found
+// after a crash always has its body. It never touches the current lock's
+// body: if the lock is then refused, the staged copy is dropped and nothing
+// else changed. LoadProposal falls back to the staged copy of the locked hash.
+func (j *VoteJournal) StageProposal(b *types.Block) error {
+	if j == nil || b == nil {
+		return nil
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	return persist.WriteFileAtomic(j.stagedPath(hex.EncodeToString(b.Hash[:])), raw, 0o600)
+}
+
+// DropStaged removes the staged body for hash, once it was promoted by
+// SaveProposal or its lock was refused.
+func (j *VoteJournal) DropStaged(hash [32]byte) {
+	if j != nil {
+		_ = os.Remove(j.stagedPath(hex.EncodeToString(hash[:])))
+	}
+}
+
+func (j *VoteJournal) stagedPath(hashHex string) string { return j.proposalPath() + "." + hashHex }
+
 func (j *VoteJournal) SaveProposal(b *types.Block) error {
 	if j == nil || b == nil {
 		return nil
@@ -490,18 +517,17 @@ func (j *VoteJournal) LoadProposal() (*types.Block, bool) {
 	if j.last == nil {
 		return nil, false
 	}
-	raw, err := os.ReadFile(j.proposalPath())
-	if err != nil {
-		return nil, false
+	for _, path := range []string{j.proposalPath(), j.stagedPath(j.last.BlockHash)} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var b types.Block
+		if json.Unmarshal(raw, &b) == nil && hex.EncodeToString(b.Hash[:]) == j.last.BlockHash {
+			return &b, true
+		}
 	}
-	var b types.Block
-	if err := json.Unmarshal(raw, &b); err != nil {
-		return nil, false
-	}
-	if hex.EncodeToString(b.Hash[:]) != j.last.BlockHash {
-		return nil, false
-	}
-	return &b, true
+	return nil, false
 }
 
 func (j *VoteJournal) removeProposalFile() {
@@ -525,4 +551,56 @@ func (j *VoteJournal) clearPOLLocked() {
 	_ = os.Remove(j.polPath())
 	_ = os.Remove(j.polPath() + ".tmp")
 	j.cert = nil
+}
+
+// CheckAuthority refuses a journal whose value lock above an authority
+// amendment's checkpoint is for a block, or a proof-of-lock, that the
+// replacement set did not produce. authorized(height, addr) is the
+// amendment's rule: true when addr may seal and vote at height.
+//
+// The journal records no signer. A data directory copied from the retired
+// validator to the replacement one (the simplest way to give the replacement
+// the chain up to H) carries the retired validator's journal, and with it a
+// lock at H+1 on a block the retired key proposed but did not commit. The
+// replacement would restore that lock as its own, rebroadcast a block no
+// node accepts and stall, or, on two-phase chains, vote for it. A journal the
+// replacement wrote itself only ever locks blocks the replacement set sealed.
+func (j *VoteJournal) CheckAuthority(checkpoint uint64, keyAt func(height uint64, addr qcrypto.Address) []byte) error {
+	if j == nil || keyAt == nil {
+		return nil
+	}
+	refuse := func(h uint64, what string) error {
+		return fmt.Errorf("vote journal %s holds a lock at height %d, above the authority checkpoint %d, %s: "+
+			"it was written under another validator key (a data directory copied from the retired validator?). "+
+			"Start once with --clear-vote-journal-at-height %d if this validator never signed at that height",
+			j.path, h, checkpoint, what, h)
+	}
+	// A body is trusted only when its hash binds its header and the
+	// replacement key for its producer signed it.
+	sealed := func(h uint64, b *types.Block) bool {
+		key := keyAt(h, b.Header.ValidatorAddr)
+		return len(key) > 0 && b.Validate() == nil && b.VerifySignature(key) == nil
+	}
+	// A lock without its body is left alone: an honest node stopped between
+	// writing the lock and the body has one, and the engine holds on it until
+	// the body arrives from peers.
+	if h, _, hash, ok := j.Last(); ok && h > checkpoint {
+		if body, has := j.LoadProposal(); has && body.Header.Height == h && body.Hash == hash && !sealed(h, body) {
+			return refuse(h, fmt.Sprintf("on a block not sealed by the replacement set (producer %s)", body.Header.ValidatorAddr))
+		}
+	}
+	if h, _, hash, votes, body, ok := j.loadPOLWithProposal(); ok && h > checkpoint {
+		if body != nil && body.Hash == hash && !sealed(h, body) {
+			return refuse(h, fmt.Sprintf("with a proof-of-lock for a block not sealed by the replacement set (producer %s)", body.Header.ValidatorAddr))
+		}
+		for _, v := range votes {
+			if v == nil {
+				continue
+			}
+			if key := keyAt(h, v.ValidatorAddr); len(key) == 0 || v.Verify(key) != nil {
+				return refuse(h, fmt.Sprintf("with a proof-of-lock vote from %s", v.ValidatorAddr))
+			}
+		}
+	}
+	return nil
 }

@@ -519,7 +519,7 @@ func (s *Server) handleIncomingBlock(w http.ResponseWriter, r *http.Request) {
 	if s.trustedProducerKey != nil {
 		trusted = s.trustedProducerKey()
 	}
-	err = network.HandleIncomingBlock(body, trusted, s.lookupProducerKey, func(b *types.Block) error {
+	err = network.HandleIncomingBlockAt(body, trusted, s.lookupProducerKey, s.executor.ProducerKeyAt, func(b *types.Block) error {
 		return s.executor.ExecuteBlock(b)
 	})
 	if err != nil {
@@ -575,6 +575,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	status["multi_validator"] = schedule.Active(forks.MultiValidator, height)
 	if hc.RegistryKnown {
 		status["validator_set_size"] = hc.ValidatorSetSize
+	}
+	if hc.ValidatorSetSource != "" {
+		status["validator_set_source"] = hc.ValidatorSetSource
+		status["voting_set"] = hc.VotingSet
 	}
 	if len(s.validatorPK) > 0 {
 		if pub, err := qcrypto.PublicKeyFromBytes(s.validatorPK); err == nil {

@@ -266,7 +266,7 @@ func (e *BFTEngine) proposalRoundTwoPhase(p *pendingProposal) (uint32, error) {
 		return 0, fmt.Errorf("envelope leader %s is not scheduled for height %d round %d",
 			env.LeaderAddr, env.Height, env.Round)
 	}
-	pk := e.findValidatorPubKey(env.LeaderAddr)
+	pk := e.keyAt(env.Height, env.LeaderAddr)
 	if pk == nil {
 		return 0, fmt.Errorf("envelope leader %s is not in this node's validator set", env.LeaderAddr)
 	}
@@ -286,7 +286,7 @@ func (e *BFTEngine) proposalRoundTwoPhase(p *pendingProposal) (uint32, error) {
 
 func (e *BFTEngine) admitRemoteValue(p *pendingProposal, round uint32) error {
 	b := p.block
-	pk := e.findValidatorPubKey(b.Header.ValidatorAddr)
+	pk := e.keyAt(b.Header.Height, b.Header.ValidatorAddr)
 	if pk == nil {
 		return fmt.Errorf("no key for the original producer %s", b.Header.ValidatorAddr)
 	}
@@ -323,7 +323,7 @@ func (e *BFTEngine) verifyPOL(height uint64, round uint32, hash [32]byte, votes 
 		if v == nil || v.Kind != types.VoteKindPrevote || v.Height != height || v.Round != round || v.BlockHash != hash {
 			return false
 		}
-		pk := e.findValidatorPubKey(v.ValidatorAddr)
+		pk := e.keyAt(v.Height, v.ValidatorAddr)
 		if pk == nil || v.Verify(pk) != nil {
 			return false
 		}
@@ -361,7 +361,11 @@ func (e *BFTEngine) castPrevote(b *types.Block, round uint32) (*Vote, error) {
 
 func (e *BFTEngine) castPrecommit(b *types.Block, round uint32, polRound uint32) (*Vote, error) {
 	if e.journal != nil {
+		if err := e.journal.StageProposal(b); err != nil {
+			return nil, fmt.Errorf("vote journal: stage proposal body: %w", err)
+		}
 		if err := e.journal.RecordWithPOL(b.Header.Height, round, b.Hash, polRound); err != nil {
+			e.journal.DropStaged(b.Hash)
 			return nil, err
 		}
 	}
@@ -380,9 +384,13 @@ func (e *BFTEngine) castPrecommit(b *types.Block, round uint32, polRound uint32)
 	e.votedHash, e.votedHeight, e.votedRound, e.hasVoted = b.Hash, b.Header.Height, round, true
 	e.lockedProposal = b
 	if e.journal != nil {
+		// Promote the staged body to the lock's body; the staged copy stays
+		// readable until then.
 		if err := e.journal.SaveProposal(b); err != nil {
 			log.Warn().Err(err).Uint64("height", b.Header.Height).
-				Msg("BFT: failed to persist locked proposal body for rebroadcast")
+				Msg("BFT: failed to promote locked proposal body; the staged copy remains")
+		} else {
+			e.journal.DropStaged(b.Hash)
 		}
 	}
 	return vote, nil
@@ -435,7 +443,7 @@ func (e *BFTEngine) onPrevoteQuorum(b *types.Block, round uint32) {
 }
 
 func (e *BFTEngine) handleVoteTwoPhase(vote *Vote) {
-	pubKey := e.findValidatorPubKey(vote.ValidatorAddr)
+	pubKey := e.keyAt(vote.Height, vote.ValidatorAddr)
 	if pubKey == nil {
 		log.Warn().Str("from", vote.ValidatorAddr.String()).Msg("BFT: vote from unknown validator")
 		return
@@ -689,7 +697,7 @@ func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 	if rc == nil || !e.roundChangeAllowed(rc.Height) {
 		return
 	}
-	pk := e.findValidatorPubKey(rc.ValidatorAddr)
+	pk := e.keyAt(rc.Height, rc.ValidatorAddr)
 	if pk == nil {
 		return
 	}
@@ -738,7 +746,7 @@ func (e *BFTEngine) restorePOLOnceLocked(height uint64) {
 	e.polHash = hash
 	e.polVotes = votes
 	if body != nil && body.Header.Height == h && body.Hash == hash && body.Validate() == nil {
-		if key := e.findValidatorPubKey(body.Header.ValidatorAddr); key != nil && body.VerifySignature(key) == nil {
+		if key := e.keyAt(body.Header.Height, body.Header.ValidatorAddr); key != nil && body.VerifySignature(key) == nil {
 			if !e.hasVoted || e.votedHeight != h || e.votedRound <= r {
 				e.lockedProposal = body
 			}

@@ -58,7 +58,42 @@ type ProducerKeyLookup func(addr qcrypto.Address) []byte
 // in the local active set. Fetch may defer this until parent state is applied.
 var ErrProducerNotYetKnown = errors.New("block producer is not yet in the local validator set")
 
+// ErrProducerNotAuthorized means a validator authority amendment governs the
+// block's height and its sealer is not in the replacement set. It is final:
+// no later state can make that block acceptable.
+var ErrProducerNotAuthorized = errors.New("block producer is not authorized at this height")
+
+// ProducerAuthority is the height-aware producer rule of a validator
+// authority amendment (block.Executor.ProducerKeyAt). governed=false leaves
+// the height to the historical rule below. governed=true decides it: key is
+// the only key that may have sealed the block, nil when the address may not
+// seal at that height at all. The pinned genesis key and the registry are not
+// consulted for a governed height.
+type ProducerAuthority func(height uint64, addr qcrypto.Address) (key []byte, governed bool)
+
+// VerifyBlockProducer is VerifyBlockProducerAt with no authority amendment.
 func VerifyBlockProducer(b *types.Block, trustedPK []byte, lookup ProducerKeyLookup) error {
+	return VerifyBlockProducerAt(b, trustedPK, lookup, nil)
+}
+
+// VerifyBlockProducerAt authenticates a block's sealer. Where an authority
+// amendment governs the block's height, the amendment's key for the sealer is
+// the only one tried: the genesis pin, which every earlier block verifies
+// under, is no longer a shortcut there.
+func VerifyBlockProducerAt(b *types.Block, trustedPK []byte, lookup ProducerKeyLookup, authority ProducerAuthority) error {
+	if authority != nil && b.Header.Height > 0 {
+		if key, governed := authority(b.Header.Height, b.Header.ValidatorAddr); governed {
+			if len(key) == 0 {
+				return fmt.Errorf("%w: block %d producer %s is not in the replacement validator set",
+					ErrProducerNotAuthorized, b.Header.Height, b.Header.ValidatorAddr)
+			}
+			if err := b.VerifySignature(key); err != nil {
+				return fmt.Errorf("block %d: invalid signature from replacement validator %s: %w",
+					b.Header.Height, b.Header.ValidatorAddr, err)
+			}
+			return nil
+		}
+	}
 	if len(trustedPK) == 0 {
 		return fmt.Errorf("block %d: no trusted validator pubkey configured — refusing to authenticate it "+
 			"(set --validator-pubkey-hex, or --genesis-hash to bootstrap it)", b.Header.Height)
@@ -355,6 +390,11 @@ func (b *Broadcaster) AnnounceSelf(selfURL string, selfHeight uint64) {
 // HandleIncomingBlock processes a raw block JSON received from a peer.
 // It authenticates the block (VerifyBlockProducer) and calls applyBlock.
 func HandleIncomingBlock(body []byte, validatorPK []byte, lookup ProducerKeyLookup, applyBlock func(*types.Block) error) error {
+	return HandleIncomingBlockAt(body, validatorPK, lookup, nil, applyBlock)
+}
+
+// HandleIncomingBlockAt is HandleIncomingBlock under an authority amendment.
+func HandleIncomingBlockAt(body []byte, validatorPK []byte, lookup ProducerKeyLookup, authority ProducerAuthority, applyBlock func(*types.Block) error) error {
 	var block types.Block
 	if err := json.Unmarshal(body, &block); err != nil {
 		return fmt.Errorf("invalid block JSON: %w", err)
@@ -371,7 +411,7 @@ func HandleIncomingBlock(body []byte, validatorPK []byte, lookup ProducerKeyLook
 	// node with no trusted validator pubkey refuses pushed blocks and relies on
 	// the pull-sync path (which bootstraps the key from the genesis block)
 	// instead. Operators can pin the key explicitly via --validator-pubkey-hex.
-	if err := VerifyBlockProducer(&block, validatorPK, lookup); err != nil {
+	if err := VerifyBlockProducerAt(&block, validatorPK, lookup, authority); err != nil {
 		return fmt.Errorf("refusing inbound block: %w", err)
 	}
 

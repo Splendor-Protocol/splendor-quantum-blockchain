@@ -119,6 +119,11 @@ type Executor struct {
 	// key" warning fire once rather than on every block.
 	warnedCarriedKey atomic.Bool
 
+	// authority is the validator authority amendment in force, if any (see
+	// authority.go). Atomic, because the network ingress and the BFT engine
+	// consult it without the block lock.
+	authority atomic.Pointer[authorityState]
+
 	// forks is the chain's rule-change schedule. It travels into every module
 	// call (vm.ModuleContext.Forks) so a gate is judged against the height of
 	// the block being applied — the one code path producer and follower share.
@@ -660,6 +665,7 @@ func (e *Executor) SetForks(s forks.Schedule) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.installForks(s)
+	e.recheckAuthority()
 }
 
 // installForks publishes a private copy of s, so a caller that keeps mutating
@@ -830,7 +836,7 @@ func (e *Executor) ExecuteBlock(b *types.Block) error {
 			ProducerSignatureHash: qcrypto.Hash32(b.ValidatorSignature), QuorumRequired: applied.quorumRequired,
 		}
 	}
-	if err := e.storeBlockAndReceipts(b, applied.receipts, verifiedQC); err != nil {
+	if err := e.storeBlockAndReceiptsMarked(b, applied.receipts, verifiedQC, e.authorityVerifiedAfter(b)); err != nil {
 		e.state.DiscardPending()
 		return fmt.Errorf("block store failed: %w", err)
 	}
@@ -905,6 +911,9 @@ func (e *Executor) applyBlockPending(b *types.Block, requireQC bool) (appliedBlo
 	// for a block it would later refuse to commit.
 	if err := e.verifyChainIdentity(b); err != nil {
 		return appliedBlock{}, fmt.Errorf("chain identity rejected: %w", err)
+	}
+	if err := e.checkAuthorityCheckpoint(b); err != nil {
+		return appliedBlock{}, fmt.Errorf("block certificate rejected: %w", err)
 	}
 	quorumRequired, err := e.verifyProducerAndQC(b, requireQC)
 	if err != nil {
@@ -1051,7 +1060,22 @@ func (e *Executor) ReconcileState() error {
 		if h == chainH && fmt.Sprintf("%x", b.Hash[:]) != head.Hash {
 			return fmt.Errorf("reconcile: block index at height %d does not match the stored head", h)
 		}
-		if e.ForkActive(forks.ValidatorsHardeningV1, h) {
+		if err := e.checkAuthorityCheckpoint(b); err != nil {
+			return fmt.Errorf("reconcile: stored block %d: %w", h, err)
+		}
+		if a, governed, aerr := e.governingAuthority(h); aerr != nil {
+			return fmt.Errorf("reconcile: stored block %d: %w", h, aerr)
+		} else if governed {
+			if err := e.verifyReplayParent(b); err != nil {
+				return fmt.Errorf("reconcile: stored block %d: %w", h, err)
+			}
+			if err := e.verifyChainIdentity(b); err != nil {
+				return fmt.Errorf("reconcile: stored block %d: %w", h, err)
+			}
+			if _, err := e.verifyAuthorityBlock(b, a, true); err != nil {
+				return fmt.Errorf("reconcile: stored block %d certificate: %w", h, err)
+			}
+		} else if e.ForkActive(forks.ValidatorsHardeningV1, h) {
 			if err := e.verifyReplayCertificate(b, h == chainH); err != nil {
 				return fmt.Errorf("reconcile: stored block %d certificate: %w", h, err)
 			}
@@ -1072,6 +1096,19 @@ func (e *Executor) ReconcileState() error {
 // the parent. It also supports boot recovery before a hash-pinned node that
 // does not store block 0 has relearned the genesis validator key.
 func (e *Executor) verifyReplayCertificate(b *types.Block, atHead bool) error {
+	if err := e.verifyReplayParent(b); err != nil {
+		return err
+	}
+	if !atHead {
+		_, err := e.verifyProducerAndQC(b, true)
+		return err
+	}
+	return e.verifyStoredHeadCertificate(b)
+}
+
+// verifyReplayParent checks that a stored block being replayed extends the
+// stored parent the committed state is at.
+func (e *Executor) verifyReplayParent(b *types.Block) error {
 	if h := b.Header.Height; h > 1 {
 		parent, err := e.GetBlockByHeight(h - 1)
 		if err != nil {
@@ -1083,11 +1120,7 @@ func (e *Executor) verifyReplayCertificate(b *types.Block, atHead bool) error {
 			return errors.New("stored block does not extend the committed replay parent")
 		}
 	}
-	if !atHead {
-		_, err := e.verifyProducerAndQC(b, true)
-		return err
-	}
-	return e.verifyStoredHeadCertificate(b)
+	return nil
 }
 
 func (e *Executor) verifyStoredHeadCertificate(b *types.Block) error {
@@ -1409,6 +1442,18 @@ func (e *Executor) execCall(tx *types.Transaction, fromAcc *types.Account, recei
 			ChainID:     tx.ChainID,
 			GenesisHash: genesisHash,
 			PrimaryKey:  fromAcc.PublicKey,
+		}
+		// Above an authority amendment's checkpoint the retired genesis key
+		// holds no admission power: it can neither register nor approve or
+		// revoke anyone, and cannot be approved. Every node derives this from
+		// the same compiled record and the block height.
+		if a, governed, aerr := e.governingAuthority(blockHeight); aerr != nil {
+			return aerr
+		} else if governed {
+			mctx.RetiredValidator = a.GenesisValidator
+			for _, m := range a.Members() {
+				mctx.Admitters = append(mctx.Admitters, m.Address)
+			}
 		}
 		mctx, err := vm.AuthorizeModuleCall(e.state, mctx, tx.Data, tx.Amount)
 		if err != nil {
@@ -1733,7 +1778,31 @@ func (e *Executor) assembleBlock(
 		Height: height, Timestamp: blockTime, ChainID: types.ChainID,
 		AlgID: qcrypto.AlgMLDSA65, PrevHash: prevHash, ValidatorAddr: validatorAddr,
 	}
-	if e.schedule().Active(forks.ValidatorsHardeningV1, height) {
+	if a, governed, err := e.governingAuthority(height); err != nil {
+		return nil, nil, err
+	} else if a != nil && height == a.Height {
+		// Block H exists and is pinned. A node below it fetches it; building
+		// another one could only be refused, and would cost a vote lock.
+		return nil, nil, fmt.Errorf("authority amendment %s: block %d is the pinned checkpoint; it is fetched from peers, never built",
+			a.Network, height)
+	} else if governed {
+		if err := e.verifyBlockLinkage(&types.Block{Header: header}); err != nil {
+			return nil, nil, fmt.Errorf("proposal parent: %w", err)
+		}
+		if height == a.Height+1 {
+			if err := e.requireCheckpointState(a); err != nil {
+				return nil, nil, err
+			}
+		}
+		if height == a.Height+1 && prevHash != a.BlockHash {
+			return nil, nil, fmt.Errorf("authority amendment %s: block %d must extend the pinned block %x",
+				a.Network, height, a.BlockHash[:8])
+		}
+		if key := a.Key(validatorAddr); len(key) == 0 || !bytes.Equal(key, validatorPubKey) {
+			return nil, nil, fmt.Errorf("authority amendment %s: producer %s is not eligible at height %d",
+				a.Network, validatorAddr, height)
+		}
+	} else if e.schedule().Active(forks.ValidatorsHardeningV1, height) {
 		// Sync may have committed a new head after the producer picked its
 		// parent. Refuse mismatched candidates before executing transactions.
 		if err := e.verifyBlockLinkage(&types.Block{Header: header}); err != nil {
@@ -2002,6 +2071,13 @@ func (e *Executor) storeBlock(b *types.Block) error {
 }
 
 func (e *Executor) storeBlockAndReceipts(b *types.Block, receipts []*types.Receipt, qc *verifiedHeadQC) error {
+	return e.storeBlockAndReceiptsMarked(b, receipts, qc, nil)
+}
+
+// storeBlockAndReceiptsMarked also advances the authority-verified record
+// (see VerifyAuthorityCheckpoint) in the same batch when authorityVerified is
+// non-nil, so the record can never claim a block that was not stored.
+func (e *Executor) storeBlockAndReceiptsMarked(b *types.Block, receipts []*types.Receipt, qc *verifiedHeadQC, authorityVerified []byte) error {
 	data, err := json.Marshal(b)
 	if err != nil {
 		return err
@@ -2031,6 +2107,9 @@ func (e *Executor) storeBlockAndReceipts(b *types.Block, receipts []*types.Recei
 			return fmt.Errorf("marshal chain head: %w", err)
 		}
 		batch.Put([]byte(keyLatest), latestData)
+		if authorityVerified != nil {
+			batch.Put([]byte(keyAuthorityVerified), authorityVerified)
+		}
 		if qc != nil {
 			verified, err := json.Marshal(qc)
 			if err != nil {
@@ -2061,6 +2140,12 @@ func (e *Executor) latestHeightRaw() (uint64, bool) {
 // refuseSinglePathIfQuorumRequired is the producer half of the rule
 // verifyProducerAndQC enforces on followers. Caller holds e.mu.
 func (e *Executor) refuseSinglePathIfQuorumRequired(height uint64) error {
+	if a, governed, err := e.governingAuthority(height); err != nil {
+		return err
+	} else if governed {
+		return fmt.Errorf("%w: authority amendment %s requires a certificate on every block above %d",
+			ErrQuorumRequired, a.Network, a.Height)
+	}
 	schedule := e.schedule()
 	if schedule.Active(forks.ValidatorsHardeningV1, height) {
 		return fmt.Errorf("%w: %s requires BFT at height %d", ErrQuorumRequired, forks.ValidatorsHardeningV1, height)
@@ -2110,6 +2195,23 @@ func (e *Executor) CommittedActiveValidators() ([]vm.ValidatorRecord, error) {
 func (e *Executor) NextVotingValidators() (active []vm.ValidatorRecord, genesisOnly bool, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// Above an authority amendment's checkpoint the replacement set is the
+	// whole set, before the registry is even read: an unreadable registry
+	// cannot turn into "keep the old set" there, and an empty or small one
+	// cannot turn into the genesis fallback. genesisOnly=true tells the
+	// caller to use exactly this set and never substitute its own key.
+	tip, herr := e.readChainHead()
+	if herr != nil {
+		if a, aerr := e.currentAuthority(); aerr != nil || a != nil {
+			return nil, true, fmt.Errorf("authority amendment: cannot read the chain head to choose the next set: %w", errors.Join(herr, aerr))
+		}
+	} else if tip.Hash != "" {
+		if a, governed, aerr := e.governingAuthority(tip.Height + 1); aerr != nil {
+			return nil, true, aerr
+		} else if governed {
+			return authorityVoters(a), true, nil
+		}
+	}
 	active, err = e.committedActiveValidatorsLocked()
 	if err != nil || len(active) >= 2 {
 		return active, false, err
@@ -2216,6 +2318,13 @@ func (e *Executor) validatorKeysAtHeight(active []vm.ValidatorRecord, height uin
 func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) (int, error) {
 	if b.Header.Height == 0 {
 		return 0, nil
+	}
+	// Above a validator authority amendment's checkpoint the replacement set
+	// is the only authority, whatever the fork schedule or the registry say.
+	if a, governed, err := e.governingAuthority(b.Header.Height); err != nil {
+		return 0, err
+	} else if governed {
+		return e.verifyAuthorityBlock(b, a, requireQC)
 	}
 	sched := e.schedule()
 	if !sched.Active(forks.MultiValidator, b.Header.Height) {
@@ -2325,13 +2434,21 @@ func (e *Executor) verifyProducerAndQC(b *types.Block, requireQC bool) (int, err
 }
 
 func verifyCertificateVotes(b *types.Block, byAddr map[qcrypto.Address][]byte, need int, sched forks.Schedule) error {
+	return verifyCertificateVotesStrict(b, byAddr, need, sched, false)
+}
+
+// verifyCertificateVotesStrict is verifyCertificateVotes with the strict vote
+// checks forced on regardless of the fork schedule. A replacement set has no
+// history to stay compatible with, so its certificates are always judged
+// strictly.
+func verifyCertificateVotesStrict(b *types.Block, byAddr map[qcrypto.Address][]byte, need int, sched forks.Schedule, strict bool) error {
 	if root := types.ComputeQCRoot(b.Votes); !bytes.Equal(root[:], b.Header.QCRoot) {
 		return fmt.Errorf("qc_root does not cover the votes at height %d", b.Header.Height)
 	}
 	if len(b.Votes) < need {
 		return fmt.Errorf("qc has %d votes, need %d", len(b.Votes), need)
 	}
-	if err := validateQCVotes(b, sched); err != nil {
+	if err := validateQCVotesStrict(b, sched, strict); err != nil {
 		return err
 	}
 	for _, v := range b.Votes {
@@ -2350,8 +2467,12 @@ func verifyCertificateVotes(b *types.Block, byAddr map[qcrypto.Address][]byte, n
 // votes to the block hash. These checks do not require the parent registry,
 // so snapshot import can apply them before adopting a checkpoint.
 func validateQCVotes(b *types.Block, schedule forks.Schedule) error {
+	return validateQCVotesStrict(b, schedule, false)
+}
+
+func validateQCVotesStrict(b *types.Block, schedule forks.Schedule, forceStrict bool) error {
 	height := b.Header.Height
-	strict := schedule.Active(forks.ValidatorsHardeningV1, height) || schedule.Active(forks.QCRoundV1, height)
+	strict := forceStrict || schedule.Active(forks.ValidatorsHardeningV1, height) || schedule.Active(forks.QCRoundV1, height)
 	twoPhase := schedule.Active(forks.BFTRoundsV1, height)
 	seen := make(map[qcrypto.Address]struct{}, len(b.Votes))
 	for _, vote := range b.Votes {
@@ -2479,10 +2600,14 @@ type HeadConsensus struct {
 	// Reason names the first check that failed when QCValid is false; empty
 	// when it is true.
 	Reason string `json:"reason,omitempty"`
-	// ValidatorSetSize and ValidatorSetHeight describe the live registry.
-	ValidatorSetSize   int    `json:"validator_set_size"`
-	ValidatorSetHeight uint64 `json:"validator_set_height"`
-	RegistryKnown      bool   `json:"-"`
+	// ValidatorSetSize and ValidatorSetHeight describe the set that judges the
+	// head: the live registry, or above an authority checkpoint the compiled
+	// replacement set, which ValidatorSetSource and VotingSet then name.
+	ValidatorSetSource string   `json:"validator_set_source,omitempty"`
+	VotingSet          []string `json:"voting_set,omitempty"`
+	ValidatorSetSize   int      `json:"validator_set_size"`
+	ValidatorSetHeight uint64   `json:"validator_set_height"`
+	RegistryKnown      bool     `json:"-"`
 	// QCValidatorSetHeight names the parent state used to verify a hardened
 	// head certificate. It is unknown when this node imported a snapshot head.
 	QCValidatorSetHeight *uint64 `json:"qc_validator_set_height,omitempty"`
@@ -2520,6 +2645,16 @@ func (e *Executor) HeadConsensus() HeadConsensus {
 		hc.Reason = "head metadata unreadable: " + tipErr.Error()
 		return hc
 	}
+	// Above an authority checkpoint the set that judges the head is the
+	// replacement set, known from the tip height alone, so it is reported
+	// even when the head body cannot be read.
+	if a, governed, aerr := e.governingAuthority(tip.Height); aerr == nil && governed {
+		hc.ValidatorSetSize, hc.RegistryKnown, hc.ValidatorSetSource = a.Size(), true, "authority_amendment"
+		hc.QuorumRequired, hc.ValidatorSetHeight = a.Quorum(), committed.Height
+		for _, m := range a.Members() {
+			hc.VotingSet = append(hc.VotingSet, m.Address.String())
+		}
+	}
 	if tip.Hash == "" {
 		hc.Reason = "no head block"
 		return hc
@@ -2531,6 +2666,26 @@ func (e *Executor) HeadConsensus() HeadConsensus {
 	}
 	hc.QCPresent = len(head.Header.QCRoot) > 0 && len(head.Votes) > 0
 	hc.QCVotes = len(head.Votes)
+	if a, governed, aerr := e.governingAuthority(tip.Height); aerr != nil {
+		hc.Reason = "authority amendment: " + aerr.Error()
+		return hc
+	} else if governed {
+		// Above an authority checkpoint the head certificate is judged
+		// against the replacement set, not the registry.
+		switch {
+		case !committed.HeightKnown || committed.Height != hc.Height || committed.Root != head.Header.StateRoot:
+			hc.Reason = "head state has not committed"
+		case !hc.QCPresent:
+			hc.Reason = "no certificate on head"
+		default:
+			if _, err := e.verifyAuthorityBlock(head, a, true); err != nil {
+				hc.Reason = err.Error()
+			} else {
+				hc.QCValid = true
+			}
+		}
+		return hc
+	}
 	if registryErr != nil {
 		hc.Reason = "validator set unreadable: " + registryErr.Error()
 		return hc

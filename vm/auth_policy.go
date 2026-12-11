@@ -125,7 +125,14 @@ func authorizePolicyCall(stateDB *state.StateDB, ctx ModuleContext, call ModuleC
 		}
 		checked.enrollment, err = authpolicy.EnrollmentRecord(ctx.ChainID, ctx.GenesisHash, ctx.Caller, ctx.Nonce, ctx.PrimaryKey, *parsed.enrollment)
 	} else {
-		if err := registry.requireActive(ctx.Caller, call.Action); err != nil {
+		if !ctx.RetiredValidator.IsZero() && ctx.Caller == ctx.RetiredValidator {
+			return ctx, hard(fmt.Errorf("auth policy: %s is the genesis validator retired by the validator authority amendment", ctx.Caller))
+		}
+		if ctx.Admitters != nil {
+			if !mayAdmit(ctx, ctx.Caller) {
+				return ctx, hard(fmt.Errorf("auth policy: above the authority checkpoint only the replacement validators may %s", call.Action))
+			}
+		} else if err := registry.requireActive(ctx.Caller, call.Action); err != nil {
 			return ctx, hard(err)
 		}
 		err = authpolicy.VerifyAdmission(record, ctx.ChainID, ctx.GenesisHash, ctx.Caller, ctx.Nonce, ctx.Height, call.Action, parsed.target, parsed.proof)
