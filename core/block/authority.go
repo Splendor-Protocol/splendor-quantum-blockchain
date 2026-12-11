@@ -1,6 +1,7 @@
 package block
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -308,7 +309,7 @@ func (e *Executor) checkAuthorityCheckpoint(b *types.Block) error {
 		return fmt.Errorf("authority amendment %s: block 1 names parent %x, this network's genesis is %x",
 			a.Network, b.Header.PrevHash[:8], a.GenesisHash[:8])
 	case h == a.Height:
-		return checkpointVerdict(a, b)
+		return e.checkpointVerdict(a, b)
 	case h == a.Height+1:
 		return e.requireCheckpointState(a)
 	}
@@ -351,7 +352,7 @@ func (e *Executor) checkSnapshotAuthority(b *types.Block) error {
 		// Peers still below H will reach it; this is worth a retry.
 		return fmt.Errorf("authority amendment %s: snapshot at %d is below the checkpoint %d", a.Network, b.Header.Height, a.Height)
 	}
-	if err := checkpointVerdict(a, b); err != nil {
+	if err := e.checkpointVerdict(a, b); err != nil {
 		return fmt.Errorf("%w: a state snapshot is accepted only at the pinned checkpoint; "+
 			"import the checkpoint archive exported at height %d and sync forward from it: %v",
 			ErrSnapshotOutsideCheckpoint, a.Height, err)
@@ -363,7 +364,7 @@ func (e *Executor) checkSnapshotAuthority(b *types.Block) error {
 // start-up and snapshot import or recovery: b is block H, its hash binds its
 // header, and its hash, state root and certificate are the pinned ones. The
 // certificate sits outside the block hash, so it is pinned separately.
-func checkpointVerdict(a *authority.Amendment, b *types.Block) error {
+func (e *Executor) checkpointVerdict(a *authority.Amendment, b *types.Block) error {
 	if err := b.Validate(); err != nil {
 		return fmt.Errorf("authority amendment %s: checkpoint block %d: %w", a.Network, b.Header.Height, err)
 	}
@@ -373,11 +374,38 @@ func checkpointVerdict(a *authority.Amendment, b *types.Block) error {
 			"%d (hash %x, state root %x, certificate %x)", a.Network, b.Header.Height, b.Hash[:8], b.Header.StateRoot[:8], votes[:8],
 			a.Height, a.BlockHash[:8], a.StateRoot[:8], a.VotesHash[:8])
 	}
-	// The same certificate-root and producer-seal check archive import uses.
-	if err := verifyCheckpointProof(b, a.VotesHash); err != nil {
-		return fmt.Errorf("authority amendment %s: block %d is not the pinned checkpoint: %w", a.Network, b.Header.Height, err)
+	if len(b.Votes) > 0 && !bytes.Equal(b.Header.QCRoot, votes[:]) {
+		return fmt.Errorf("authority amendment %s: block %d is not the pinned checkpoint: its qc_root does not cover its votes", a.Network, b.Header.Height)
+	}
+	// The producer's seal, under the key the block carries or, when it
+	// carries none, the key this node knows for that address (block 0's or
+	// the registry's). Either must derive to the producer the pinned header
+	// names.
+	key := b.ValidatorPubKey
+	if len(key) == 0 {
+		key = e.knownProducerKey(b.Header.ValidatorAddr)
+	}
+	pub, err := qcrypto.PublicKeyFromBytes(key)
+	if err != nil || qcrypto.DeriveAddress(pub) != b.Header.ValidatorAddr || b.VerifySignature(key) != nil {
+		return fmt.Errorf("authority amendment %s: block %d is not the pinned checkpoint: its producer seal does not verify", a.Network, b.Header.Height)
 	}
 	return nil
+}
+
+// knownProducerKey is the key this node knows for addr without trusting a
+// block: block 0's (or the configured genesis key) when addr sealed block 0,
+// otherwise addr's committed registry entry. Callers may hold e.mu.
+func (e *Executor) knownProducerKey(addr qcrypto.Address) []byte {
+	if gk := e.genesisProducerKey(); len(gk) > 0 {
+		if pub, err := qcrypto.PublicKeyFromBytes(gk); err == nil && qcrypto.DeriveAddress(pub) == addr {
+			return gk
+		}
+	}
+	rec, err := vm.NewStakingContract(e.state, vm.DeployStaking(nil)).CommittedView().GetValidator(addr)
+	if err != nil || rec == nil {
+		return nil
+	}
+	return rec.PublicKey
 }
 
 // ErrAuthorityCheckpoint marks a database that cannot prove the pinned
@@ -461,7 +489,7 @@ func (e *Executor) VerifyAuthorityCheckpoint() error {
 	if err != nil {
 		return fail("this database holds no block at the checkpoint height (%v); rebuild it from the checkpoint archive", err)
 	}
-	if err := checkpointVerdict(a, pinned); err != nil {
+	if err := e.checkpointVerdict(a, pinned); err != nil {
 		return fail("%v; rebuild this node from the checkpoint archive", err)
 	}
 	if committed := e.state.CommittedView(); committed.HeightKnown && committed.Height == a.Height && committed.Root != a.StateRoot {

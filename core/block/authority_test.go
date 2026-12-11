@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"math/big"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -550,6 +551,13 @@ func TestAuthorityRegistryCannotRestoreTheRetiredKey(t *testing.T) {
 		len(hc.VotingSet) != 1 || hc.VotingSet[0] != l.rep.addr.String() {
 		t.Fatalf("head consensus with a two-member registry = %+v", hc)
 	}
+	// With the head body unreadable the reported set is still the compiled one.
+	if err := f.chainDB.Delete([]byte(prefixBlock+hex.EncodeToString(next.Hash[:])), nil); err != nil {
+		t.Fatal(err)
+	}
+	if hc := f.HeadConsensus(); hc.QCValid || hc.ValidatorSetSize != 1 || hc.QuorumRequired != 1 || hc.ValidatorSetSource != "authority_amendment" {
+		t.Fatalf("head consensus with an unreadable head = %+v", hc)
+	}
 }
 
 // registerValidatorNoCommit adds an Active registry record funded with its
@@ -640,5 +648,73 @@ func TestAuthorityBindsToTheGenesisLearnedLater(t *testing.T) {
 	}
 	if a, err := ex3.Authority(); err != nil || a == nil || a.Fingerprint() != l.amd.Fingerprint() {
 		t.Fatalf("resolver on learning the genesis: %v, %v", a, err)
+	}
+}
+
+// Recovery of an interrupted checkpoint import applies the same verdict: the
+// genuine record completes it; a record pinning another certificate for the
+// same block refuses it and the head stays where it was.
+func TestInterruptedCheckpointImportRecoveryUsesTheVerdict(t *testing.T) {
+	const h = 4
+	l := newSwitchLab(t, h, mainnetShapedForks(), nil)
+	snap, err := l.node(h, false).ExportStateSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(t.TempDir(), "archive")
+	const limit = 1 << 20
+	d, err := state.OpenSnapshotDownload(archive, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AcceptHead(snap.Block, h); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AppendPage(snap.Leaves, nil, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	spec := l.spec
+	spec.VotesHash = strings.Repeat("ab", 32)
+	otherCert, err := authority.Parse(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, a := range map[string]*authority.Amendment{"genuine": l.amd, "other certificate": otherCert} {
+		stateDir, chainDir := t.TempDir(), t.TempDir()
+		open := func() (*Executor, *state.StateDB) {
+			sdb, err := state.NewStateDB(stateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = sdb.Close() })
+			ex, err := NewExecutor(sdb, chainDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ex.Close() })
+			ex.SetForks(l.sched)
+			return ex, sdb
+		}
+		ex, sdb := open()
+		l.install(ex, l.amd)
+		_ = sdb.Close() // interrupt the import after the head is staged
+		if err := ex.ImportPinnedCheckpoint(archive, l.blocks[h].Hash, l.amd.VotesHash, limit); err == nil {
+			t.Fatal("import over a closed state store succeeded")
+		}
+		_ = ex.Close()
+		ex, _ = open()
+		l.install(ex, a)
+		err := ex.ReconcileSnapshotImport()
+		view := ex.state.CommittedView()
+		switch name {
+		case "genuine":
+			if err != nil || !view.HeightKnown || view.Height != h {
+				t.Fatalf("genuine recovery: %v, state %+v", err, view)
+			}
+		default:
+			if err == nil || !strings.Contains(err.Error(), "pinned checkpoint") || (view.HeightKnown && view.Height == h) {
+				t.Fatalf("recovery under another certificate: %v, state %+v", err, view)
+			}
+		}
 	}
 }

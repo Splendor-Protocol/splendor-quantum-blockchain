@@ -465,6 +465,23 @@ func (j *VoteJournal) proposalPath() string { return j.path + ".proposal" }
 // SaveProposal persists the block body this validator locked onto, so a
 // restart (or a round timeout that dropped the in-memory proposal) can
 // rebroadcast the SAME hash instead of minting a conflicting one.
+// StageProposal durably writes the body of the block this node is about to
+// lock on, BEFORE the lock itself is recorded, so a lock found after a crash
+// always has its body. A body left behind by a vote never signed is ignored:
+// LoadProposal returns a body only when it matches the recorded lock.
+func (j *VoteJournal) StageProposal(b *types.Block) error {
+	if j == nil || b == nil {
+		return nil
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	return persist.WriteFileAtomic(j.proposalPath(), raw, 0o600)
+}
+
 func (j *VoteJournal) SaveProposal(b *types.Block) error {
 	if j == nil || b == nil {
 		return nil

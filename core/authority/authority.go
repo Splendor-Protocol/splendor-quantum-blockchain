@@ -339,6 +339,10 @@ func Resolve(id Identity, specs []Spec) (*Amendment, error) {
 	if err != nil {
 		return nil, err
 	}
+	if explicit != nil && *explicit != a.GenesisValidator {
+		return nil, fmt.Errorf("authority amendment %s: this chain's genesis validator is %s, "+
+			"but the configured trusted key derives to %s", a.Network, a.GenesisValidator, *explicit)
+	}
 	if id.ChainID != "" && a.ChainID != id.ChainID {
 		return nil, fmt.Errorf("authority amendment %s is for chain %q, this node is on %q",
 			a.Network, a.ChainID, id.ChainID)

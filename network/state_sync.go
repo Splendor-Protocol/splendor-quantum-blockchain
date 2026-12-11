@@ -440,6 +440,15 @@ func (s *Syncer) StateSync(ctx context.Context, importer func(*types.StateSnapsh
 			if err := s.fetcher.cfg.AdoptSnapshotDownload(store.Dir()); err != nil {
 				log.Warn().Err(err).Str("peer", peer).Msg("state sync: download import failed")
 				refusals = append(refusals, fmt.Errorf("%s: import: %w", peer, err))
+				// The importer refused this snapshot: start the next peer
+				// from an empty staging area, not from these bytes.
+				if errors.Is(err, block.ErrSnapshotOutsideCheckpoint) {
+					dir := store.Dir()
+					_ = store.Remove()
+					if store, err = state.OpenSnapshotDownload(dir, s.fetcher.snapshotDiskLimit()); err != nil {
+						return fmt.Errorf("state sync: reopen download staging: %w", err)
+					}
+				}
 				continue
 			}
 			log.Info().Str("peer", peer).Uint64("height", store.Height()).

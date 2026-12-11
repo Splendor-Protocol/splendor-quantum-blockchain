@@ -65,9 +65,6 @@ revoke. `/status` reports `validator_set_source`, `voting_set` and the quorum.
   keep its vote journal, its sidecar files and its node identity; rebuild chain
   and state only. Never clear a journal this key wrote, and never keep
   `--clear-vote-journal` in a service definition.
-- A sole validator restarted with a vote lock but no saved block body holds
-  (it will not sign another value at that height). If that block was never
-  broadcast, start it once with `--clear-vote-journal-at-height` for that height.
 - A node still on the old binary stops at H, or follows an old-key fork if one
   reaches it. Upgrade it; if it applied any block above H, rebuild it as above.
 - Wrong values in a release: keep every node halted on the pinned history,

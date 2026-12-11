@@ -2642,6 +2642,16 @@ func (e *Executor) HeadConsensus() HeadConsensus {
 		hc.Reason = "head metadata unreadable: " + tipErr.Error()
 		return hc
 	}
+	// Above an authority checkpoint the set that judges the head is the
+	// replacement set, known from the tip height alone, so it is reported
+	// even when the head body cannot be read.
+	if a, governed, aerr := e.governingAuthority(tip.Height); aerr == nil && governed {
+		hc.ValidatorSetSize, hc.RegistryKnown, hc.ValidatorSetSource = a.Size(), true, "authority_amendment"
+		hc.QuorumRequired, hc.ValidatorSetHeight = a.Quorum(), committed.Height
+		for _, m := range a.Members() {
+			hc.VotingSet = append(hc.VotingSet, m.Address.String())
+		}
+	}
 	if tip.Hash == "" {
 		hc.Reason = "no head block"
 		return hc
@@ -2659,12 +2669,6 @@ func (e *Executor) HeadConsensus() HeadConsensus {
 	} else if governed {
 		// Above an authority checkpoint the head certificate is judged
 		// against the replacement set, not the registry.
-		hc.QuorumRequired = a.Quorum()
-		hc.ValidatorSetHeight = committed.Height
-		hc.ValidatorSetSize, hc.RegistryKnown, hc.ValidatorSetSource = a.Size(), true, "authority_amendment"
-		for _, m := range a.Members() {
-			hc.VotingSet = append(hc.VotingSet, m.Address.String())
-		}
 		switch {
 		case !committed.HeightKnown || committed.Height != hc.Height || committed.Root != head.Header.StateRoot:
 			hc.Reason = "head state has not committed"

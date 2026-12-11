@@ -361,6 +361,9 @@ func (e *BFTEngine) castPrevote(b *types.Block, round uint32) (*Vote, error) {
 
 func (e *BFTEngine) castPrecommit(b *types.Block, round uint32, polRound uint32) (*Vote, error) {
 	if e.journal != nil {
+		if err := e.journal.StageProposal(b); err != nil {
+			return nil, fmt.Errorf("vote journal: stage proposal body: %w", err)
+		}
 		if err := e.journal.RecordWithPOL(b.Header.Height, round, b.Hash, polRound); err != nil {
 			return nil, err
 		}
@@ -379,12 +382,6 @@ func (e *BFTEngine) castPrecommit(b *types.Block, round uint32, polRound uint32)
 	e.signedHeight, e.signedRound, e.hasSigned = b.Header.Height, round, true
 	e.votedHash, e.votedHeight, e.votedRound, e.hasVoted = b.Hash, b.Header.Height, round, true
 	e.lockedProposal = b
-	if e.journal != nil {
-		if err := e.journal.SaveProposal(b); err != nil {
-			log.Warn().Err(err).Uint64("height", b.Header.Height).
-				Msg("BFT: failed to persist locked proposal body for rebroadcast")
-		}
-	}
 	return vote, nil
 }
 

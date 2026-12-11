@@ -154,6 +154,9 @@ func TestResolveSelectsByGenesisThenByKey(t *testing.T) {
 	if a, err = Resolve(Identity{StoredBlock: stored(other)}, specs); err != nil || a != nil {
 		t.Fatalf("another stored block matched: %v, %v", a, err)
 	}
+	if _, err = Resolve(Identity{StoredBlock: stored(pinned), GenesisValidatorKey: k.other.Bytes()}, specs); err == nil {
+		t.Fatal("a trusted key contradicting the record passed through the stored checkpoint")
+	}
 	broken := spec
 	broken.StateRoot = ""
 	if _, err = Resolve(Identity{GenesisHash: &genesis}, []Spec{broken}); !errors.Is(err, ErrIncomplete) {
