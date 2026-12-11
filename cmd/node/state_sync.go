@@ -280,7 +280,7 @@ func runStateSync(ctx context.Context, d stateSyncDeps) error {
 		if err == nil {
 			return nil
 		}
-		if errors.Is(err, block.ErrChainNotEmpty) {
+		if errors.Is(err, block.ErrChainNotEmpty) || errors.Is(err, block.ErrSnapshotOutsideCheckpoint) {
 			return err
 		}
 		log.Warn().Err(err).Dur("retry_in", d.retry).Msg("state sync: no snapshot imported yet")
