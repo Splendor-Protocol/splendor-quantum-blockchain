@@ -138,6 +138,30 @@ an existing file. `--include-public-key` embeds the primary key when needed
 with a nonzero nonce. An HTTP `202` response gives the transaction hash for
 polling `GET /tx/{hash}/receipt`.
 
+### Separate key custody
+
+The secondary operator can sign the same enrollment, approval, or revocation
+request on a separate machine. Use the committed primary ML-DSA public key in
+standard Base64 and the same chain, nonce, action, and admission fields on both
+machines.
+
+```sh
+sqc-modcall auth-policy-sign-secondary \
+  --slh-key-file pilot.slh --primary-public-key "$PRIMARY_PUBLIC_KEY" \
+  --chain-id "$CHAIN_ID" --genesis-hash "$BLOCK_ZERO_HASH" \
+  --nonce "$NONCE" --action enroll > enrollment-proof.json
+
+sqc-modcall sign-auth-policy \
+  --wallet "$WALLET" --pass-file "$PASS_FILE" --slh-proof-file enrollment-proof.json \
+  --chain-id "$CHAIN_ID" --genesis-hash "$BLOCK_ZERO_HASH" \
+  --nonce "$NONCE" --fee "$FEE" --action enroll > enrollment.json
+```
+
+Transfer only the proof JSON to the primary operator. It contains the
+secondary public key and a signature for that request. For approval or
+revocation, add the matching `--target`, `--epoch` and `--expiry-height` to
+both commands.
+
 ## Activation on an existing chain
 
 1. Deploy the binary and rehearse on devnet with an existing chain database.

@@ -50,6 +50,8 @@ func main() {
 		err = cmdRead(os.Args[2:])
 	case "auth-policy-keygen":
 		err = cmdAuthPolicyKeygen(os.Args[2:], os.Stdout)
+	case "auth-policy-sign-secondary":
+		err = cmdSignAuthPolicySecondary(os.Args[2:], os.Stdout)
 	case "sign-auth-policy":
 		err = cmdSignAuthPolicy(os.Args[2:], os.Stdout)
 	case "forge":
@@ -66,7 +68,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: sqc-modcall <write|read|auth-policy-keygen|sign-auth-policy|forge|addr> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: sqc-modcall <write|read|auth-policy-keygen|auth-policy-sign-secondary|sign-auth-policy|forge|addr> [flags]")
 	os.Exit(2)
 }
 

@@ -49,19 +49,39 @@ func TestSignAuthPolicy(t *testing.T) {
 	target := qcrypto.Address{0xb2}
 	for _, action := range []string{"enroll", "approve", "revoke"} {
 		t.Run(action, func(t *testing.T) {
-			args := []string{
-				"--wallet", walletPath, "--pass-file", passPath, "--slh-key-file", keyPath,
+			intent := []string{
 				"--chain-id", chainID, "--genesis-hash", hex.EncodeToString(genesis[:]),
-				"--action", action, "--timestamp", "1700000000", "--fee", "1234",
+				"--action", action,
 			}
 			if action == "enroll" {
-				args = append(args, "--nonce", "0")
+				intent = append(intent, "--nonce", "0")
 			} else {
-				args = append(args, "--nonce", "1", "--target", target.String(), "--epoch", "1", "--expiry-height", "042")
+				intent = append(intent, "--nonce", "1", "--target", target.String(), "--epoch", "1", "--expiry-height", "042")
 			}
-			var out bytes.Buffer
-			if err := cmdSignAuthPolicy(args, &out); err != nil {
+
+			secondaryArgs := append([]string{
+				"--slh-key-file", keyPath, "--primary-public-key", base64.StdEncoding.EncodeToString(pub.Bytes()),
+			}, intent...)
+			var proof bytes.Buffer
+			if err := cmdSignAuthPolicySecondary(secondaryArgs, &proof); err != nil {
 				t.Fatal(err)
+			}
+			proofPath := filepath.Join(t.TempDir(), "public-proof.json")
+			if err := os.WriteFile(proofPath, proof.Bytes(), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			primaryArgs := append([]string{
+				"--wallet", walletPath, "--pass-file", passPath, "--timestamp", "1700000000", "--fee", "1234",
+			}, intent...)
+			var direct, out bytes.Buffer
+			if err := cmdSignAuthPolicy(append(primaryArgs, "--slh-key-file", keyPath), &direct); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmdSignAuthPolicy(append(primaryArgs, "--slh-proof-file", proofPath), &out); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmdSignAuthPolicy(append(append([]string{}, primaryArgs...), "--slh-proof-file", proofPath, "--nonce", "2"), &bytes.Buffer{}); err == nil {
+				t.Fatal("accepted a secondary proof for another nonce")
 			}
 			var tx types.Transaction
 			if err := json.Unmarshal(out.Bytes(), &tx); err != nil {
@@ -102,16 +122,16 @@ func TestSignAuthPolicy(t *testing.T) {
 			if env.Module != "validators" || tx.Nonce != 1 || len(tx.PublicKey) != 0 {
 				t.Fatal("wrong admission envelope or nonce")
 			}
-			parsedTarget, proof, err := authpolicy.ParseAdmission(env.Params)
+			parsedTarget, admissionProof, err := authpolicy.ParseAdmission(env.Params)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if parsedTarget != target || proof.Epoch != 1 || proof.ExpiryHeight != 42 {
+			if parsedTarget != target || admissionProof.Epoch != 1 || admissionProof.ExpiryHeight != 42 {
 				t.Fatal("wrong admission proof fields")
 			}
 			digest, err := authpolicy.AdmissionDigest(chainID, genesis, caller, 1, tx.Nonce, action, target, 42)
 			ctx := []byte(authpolicy.AdmissionContext)
-			if err != nil || !qcrypto.Verify(pub, digest[:], ctx, proof.SigMLDSA) || !qcrypto.VerifySLH(slhPub, digest[:], ctx, proof.SigSLH) {
+			if err != nil || !qcrypto.Verify(pub, digest[:], ctx, admissionProof.SigMLDSA) || !qcrypto.VerifySLH(slhPub, digest[:], ctx, admissionProof.SigSLH) {
 				t.Fatalf("invalid dual admission proof: %v", err)
 			}
 		})
