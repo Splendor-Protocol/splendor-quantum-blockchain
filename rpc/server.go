@@ -531,7 +531,8 @@ func (s *Server) handleIncomingBlock(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	height, _ := s.executor.LatestHeight()
+	hc := s.executor.HeadConsensus()
+	height := hc.Height
 	// Peer count: use peerCount func if set (from peerPool), else broadcaster, else 0
 	peerCount := 0
 	if s.peerCount != nil {
@@ -572,9 +573,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	// head. It is kept for compatibility. It does not say which engine sealed
 	// the head or whether a certificate exists; the fields below do.
 	status["multi_validator"] = schedule.Active(forks.MultiValidator, height)
-	reg := vm.NewStakingContract(s.stateDB, vm.DeployStaking(nil)).CommittedView()
-	if list, err := reg.ListActive(); err == nil {
-		status["validator_set_size"] = len(list)
+	if hc.RegistryKnown {
+		status["validator_set_size"] = hc.ValidatorSetSize
 	}
 	if len(s.validatorPK) > 0 {
 		if pub, err := qcrypto.PublicKeyFromBytes(s.validatorPK); err == nil {
@@ -588,17 +588,15 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		mode = s.consensusMode()
 	}
 	status["consensus_mode"] = mode
-	// The head's certificate, judged against the committed validator set.
-	// "healthy HTTP", "producing blocks", "registered validators" and "a
-	// valid certificate on the head" are four different properties; this
-	// is the fourth one, so an operator no longer has to infer it from the
-	// schedule bit.
-	hc := s.executor.HeadConsensus()
+	// Report the head certificate independently of the live registry.
 	status["head_qc_present"] = hc.QCPresent
 	status["head_qc_valid"] = hc.QCValid
 	status["head_qc_votes"] = hc.QCVotes
 	status["head_quorum_required"] = hc.QuorumRequired
 	status["validator_set_height"] = hc.ValidatorSetHeight
+	if hc.QCValidatorSetHeight != nil {
+		status["head_qc_validator_set_height"] = *hc.QCValidatorSetHeight
+	}
 	if hc.Reason != "" {
 		status["head_qc_reason"] = hc.Reason
 	}

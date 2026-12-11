@@ -80,6 +80,136 @@ func TestTwoPhaseSoloCommitsInOneLoop(t *testing.T) {
 	}
 }
 
+func TestTwoPhaseAuthenticatesAttachedPrevote(t *testing.T) {
+	set, keys := testSet(t, 4)
+	const height = 4
+	var proposal *ProposalMsg
+	leader := twoPhaseFor(t, set, keys, 0, BFTConfig{
+		BroadcastProposal: func(p *ProposalMsg) { proposal = p },
+	})
+	leader.SetHeight(height)
+	body := proposalAt(t, set, keys, height, 0, 1).Block
+	if !leader.handleProposal(&pendingProposal{block: body, local: true}) || proposal == nil || proposal.Vote == nil {
+		t.Fatal("leader did not broadcast a proposal and prevote")
+	}
+
+	follower := twoPhaseFor(t, set, keys, 1, BFTConfig{})
+	follower.SetHeight(height)
+	incomplete := *proposal
+	unsigned := *proposal.Vote
+	unsigned.Signature = nil
+	incomplete.Vote = &unsigned
+	if !follower.handleProposal(pendingProposalOf(&incomplete)) {
+		t.Fatal("authenticated proposal was refused because its optional prevote was unusable")
+	}
+	if got := follower.voteSet.VoteCount(); got != 1 {
+		t.Fatalf("prevote count = %d, want only the follower's vote", got)
+	}
+	follower.handleProposal(pendingProposalOf(proposal))
+	if got := follower.voteSet.VoteCount(); got != 2 {
+		t.Fatalf("prevote count after the leader's authenticated resend = %d, want 2", got)
+	}
+}
+
+func TestTwoPhaseConsumesEarlyPrecommitQuorum(t *testing.T) {
+	set, keys := testSet(t, 4)
+	const height = 4
+	var proposal *ProposalMsg
+	leader := twoPhaseFor(t, set, keys, 0, BFTConfig{
+		BroadcastProposal: func(p *ProposalMsg) { proposal = p },
+	})
+	leader.SetHeight(height)
+	body := proposalAt(t, set, keys, height, 0, 1).Block
+	if !leader.handleProposal(&pendingProposal{block: body, local: true}) || proposal == nil {
+		t.Fatal("leader did not broadcast a proposal")
+	}
+
+	for _, tc := range []struct {
+		name  string
+		kinds []string
+	}{
+		{"precommits only", []string{types.VoteKindPrecommit}},
+		{"prevotes and precommits", []string{types.VoteKindPrevote, types.VoteKindPrecommit}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var committed *types.Block
+			follower := twoPhaseFor(t, set, keys, 3, BFTConfig{
+				OnCommit: func(b *types.Block) error { committed = b; return nil },
+			})
+			follower.SetHeight(height)
+			for i := 0; i < 3; i++ {
+				for _, kind := range tc.kinds {
+					vote := &Vote{Height: height, BlockHash: body.Hash, ValidatorAddr: set[i].Address, Kind: kind}
+					if err := vote.Sign(keys[i]); err != nil {
+						t.Fatal(err)
+					}
+					follower.handleVote(vote)
+				}
+			}
+			if got := follower.pendingVoteCount(); got != 3*len(tc.kinds) {
+				t.Fatalf("retained %d early votes, want %d", got, 3*len(tc.kinds))
+			}
+			if committed != nil {
+				t.Fatal("committed without receiving the proposal body")
+			}
+			follower.handleProposal(pendingProposalOf(proposal))
+			if committed == nil || committed.Hash != body.Hash || len(committed.Votes) != 3 {
+				t.Fatal("arriving proposal did not finalize with the three buffered precommits")
+			}
+			for _, vote := range committed.Votes {
+				if vote.Kind != types.VoteKindPrecommit {
+					t.Fatalf("committed vote kind = %q, want precommit", vote.Kind)
+				}
+			}
+		})
+	}
+}
+
+func TestTwoPhaseCatchesUpWithALaterPrecommitCertificate(t *testing.T) {
+	set, keys := testSet(t, 4)
+	const height, round = 4, 2
+	var committed *types.Block
+	follower := twoPhaseFor(t, set, keys, 3, BFTConfig{
+		OnCommit: func(b *types.Block) error { committed = b; return nil },
+	})
+	old := proposalAt(t, set, keys, height, 0, 1).Block
+	if err := follower.journal.RecordWithPOL(height, 0, old.Hash, 0); err != nil {
+		t.Fatal(err)
+	}
+	follower.SetHeight(height)
+
+	body := proposalAt(t, set, keys, height, round, 2).Block
+	envelope := &ProposalEnvelope{
+		Height: height, Round: round, BlockHash: body.Hash, LeaderAddr: set[2].Address,
+		POLRound: round - 1, POLHash: body.Hash,
+	}
+	if err := envelope.Sign(keys[2]); err != nil {
+		t.Fatal(err)
+	}
+	var pol []*Vote
+	for i := 0; i < 3; i++ {
+		vote := &Vote{Height: height, Round: round - 1, BlockHash: body.Hash,
+			ValidatorAddr: set[i].Address, Kind: types.VoteKindPrevote}
+		if err := vote.Sign(keys[i]); err != nil {
+			t.Fatal(err)
+		}
+		pol = append(pol, vote)
+		precommit := &Vote{Height: height, Round: round, BlockHash: body.Hash,
+			ValidatorAddr: set[i].Address, Kind: types.VoteKindPrecommit}
+		if err := precommit.Sign(keys[i]); err != nil {
+			t.Fatal(err)
+		}
+		follower.handleVote(precommit)
+	}
+	follower.handleProposal(pendingProposalOf(&ProposalMsg{Block: body, Envelope: envelope, POL: pol}))
+	if committed == nil || committed.Hash != body.Hash {
+		t.Fatal("a complete later certificate did not advance the follower")
+	}
+	if h, r, hash, ok := follower.journal.Last(); !ok || h != height || r != 0 || hash != old.Hash {
+		t.Fatalf("catch-up rewrote the last locally signed precommit: height=%d round=%d hash=%x", h, r, hash)
+	}
+}
+
 // A leader holding a prevote quorum for A must attach that certificate when it
 // re-broadcasts A — not merely name the round in the envelope. A peer locked to
 // a different value needs the actual prevotes to verify the POL and unlock.
@@ -138,6 +268,7 @@ func TestRoundChangeSelectsHighestJustifiedValue(t *testing.T) {
 	set, keys := testSet(t, 4)
 	eng := twoPhaseFor(t, set, keys, 0, BFTConfig{})
 	eng.SetHeight(5)
+	eng.enterTwoPhaseRoundLocked(2)
 
 	hashA := [32]byte{0xAA}
 	hashB := [32]byte{0xBB}

@@ -1,15 +1,273 @@
 package block
 
 import (
+	"bytes"
 	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/syndtr/goleveldb/leveldb"
 
+	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/forks"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
+
+func TestReconcilePinnedCheckpointAfterHardening(t *testing.T) {
+	source, _, pub, priv, _, _ := threeBlockChain(t)
+	const height = 4
+	source.SetForks(forks.Schedule{forks.ReceiptRootV1: height})
+	prev, err := source.LatestBlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := qcrypto.DeriveAddress(pub)
+	if _, err := source.ProduceBlock(nil, addr, pub.Bytes(), priv, prev.Hash, height); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := source.ExportStateSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := snap.Block
+	head.Votes = []types.QCVote{signVote(t, head, addr, priv)}
+	pin := types.ComputeQCRoot(head.Votes)
+	head.Header.QCRoot = pin[:]
+	archive := filepath.Join(t.TempDir(), "published")
+	const limit = 1 << 20
+	d, err := state.OpenSnapshotDownload(archive, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AcceptHead(head, height); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AppendPage(snap.Leaves, nil, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	stateDir, chainDir := t.TempDir(), t.TempDir()
+	open := func() (*Executor, *state.StateDB) {
+		t.Helper()
+		sdb, err := state.NewStateDB(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sdb.Close() })
+		ex, err := NewExecutor(sdb, chainDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ex.Close() })
+		ex.SetForks(forks.Schedule{
+			forks.ReceiptRootV1: height, forks.QCRoundV1: height, forks.ValidatorsHardeningV1: height,
+		})
+		return ex, sdb
+	}
+	ex, sdb := open()
+	if err := sdb.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ex.ImportPinnedCheckpoint(archive, head.Hash, pin, limit); !errors.Is(err, leveldb.ErrClosed) {
+		t.Fatalf("interrupted checkpoint import = %v, want a closed state store", err)
+	}
+	marker, err := ex.readSnapshotMarker()
+	if err != nil || marker == nil || marker.HeadProof == nil || marker.VotesHash == nil ||
+		*marker.VotesHash != pin || marker.ArchiveLimit != limit {
+		t.Fatalf("checkpoint marker = %+v, %v", marker, err)
+	}
+	if err := os.Rename(archive, archive+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ex.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ex, sdb = open()
+	if err := ex.ReconcileSnapshotImport(); err != nil {
+		t.Fatalf("recover checkpoint without the published archive: %v", err)
+	}
+	restored, err := ex.LatestBlock()
+	if err != nil || restored == nil || restored.Hash != head.Hash || !bytes.Equal(restored.Header.QCRoot, pin[:]) {
+		t.Fatalf("restored checkpoint differs from the pins: %v", err)
+	}
+	view := sdb.CommittedView()
+	if !view.HeightKnown || view.Height != height || view.Root != head.Header.StateRoot || ex.HasIncompleteSnapshotImport() {
+		t.Fatalf("recovered height and root = %+v, marker remains = %t", view, ex.HasIncompleteSnapshotImport())
+	}
+}
+
+func TestReconcileSnapshotRequiresAcceptedHeadProof(t *testing.T) {
+	source, _, pub, priv, _, _ := threeBlockChain(t)
+	snap, err := source.ExportStateSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := snap.Block
+	vote := signVote(t, head, qcrypto.DeriveAddress(pub), priv)
+	head.Votes = []types.QCVote{vote}
+	root := types.ComputeQCRoot(head.Votes)
+	head.Header.QCRoot = root[:]
+
+	// A different, valid vote can certify the same voted block hash.
+	vote.Round++
+	digest, err := vote.Hash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vote.Signature, err = qcrypto.Sign(priv, digest[:], qcrypto.CtxVote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alternate := *head
+	alternate.Votes = []types.QCVote{vote}
+	alternateRoot := types.ComputeQCRoot(alternate.Votes)
+	alternate.Header.QCRoot = alternateRoot[:]
+	wrongSigner := *head
+	wrongSigner.ValidatorSignature = bytes.Clone(head.ValidatorSignature)
+	wrongSigner.ValidatorSignature[0] ^= 1
+	noQC := *head
+	noQC.Header.QCRoot, noQC.Votes = nil, nil
+
+	schedule := forks.Schedule{forks.ValidatorsHardeningV1: snap.Height}
+	for _, mode := range []struct {
+		name           string
+		stage          func(*testing.T, *Executor, *types.StateSnapshot)
+		importSnapshot func(*Executor, *types.StateSnapshot) error
+	}{
+		{"inline", func(t *testing.T, ex *Executor, s *types.StateSnapshot) {
+			t.Helper()
+			if err := ex.writeSnapshotStaging(s); err != nil {
+				t.Fatal(err)
+			}
+		}, (*Executor).ImportStateSnapshot},
+		{"chunked", func(t *testing.T, ex *Executor, s *types.StateSnapshot) {
+			t.Helper()
+			if err := ex.deleteSnapshotDownload(); err != nil {
+				t.Fatal(err)
+			}
+			d, err := state.OpenSnapshotDownload(ex.snapshotDownloadPath(), 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := d.AcceptHead(s.Block, s.Height); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.AppendPage(s.Leaves, nil, true, ""); err != nil {
+				t.Fatal(err)
+			}
+		}, func(ex *Executor, _ *types.StateSnapshot) error {
+			return ex.ImportSnapshotDownload(ex.snapshotDownloadPath())
+		}},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name    string
+				head    *types.Block
+				persist bool
+				want    string
+			}{
+				{"stored missing certificate", &noQC, true, "requires a quorum certificate"},
+				{"stored alternate certificate", &alternate, true, "does not match the marker"},
+				{"staged altered signature", &wrongSigner, false, "does not match the marker"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ex, sdb := newTestExecutor(t)
+					t.Cleanup(func() { _ = ex.Close(); _ = sdb.Close() })
+					ex.SetForks(schedule)
+					if err := ex.writeSnapshotMarker(newSnapshotImportMarker(head)); err != nil {
+						t.Fatal(err)
+					}
+					staged := *snap
+					if tc.persist {
+						if err := ex.storeBlock(tc.head); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						staged.Block = tc.head
+					}
+					mode.stage(t, ex, &staged)
+					if err := ex.ReconcileSnapshotImport(); err == nil || !strings.Contains(err.Error(), tc.want) {
+						t.Fatalf("recovery = %v, want %q", err, tc.want)
+					}
+					if !ex.HasIncompleteSnapshotImport() || !sdb.IsFresh() {
+						t.Fatal("refused recovery discarded evidence or published state")
+					}
+					if tc.persist {
+						if err := ex.storeBlock(head); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						if stored, err := ex.LatestBlock(); err != nil || stored != nil {
+							t.Fatalf("refused recovery published a head: %v, %v", stored, err)
+						}
+						mode.stage(t, ex, snap)
+					}
+					if err := ex.ReconcileSnapshotImport(); err != nil {
+						t.Fatalf("recover original proof: %v", err)
+					}
+					stored, err := ex.LatestBlock()
+					if err != nil || stored == nil || !bytes.Equal(stored.Header.QCRoot, root[:]) {
+						t.Fatalf("original QC was not restored: %v", err)
+					}
+					if height, ok := sdb.AppliedHeight(); !ok || height != snap.Height || ex.HasIncompleteSnapshotImport() {
+						t.Fatalf("recovered height = (%d, %t), marker remains = %t", height, ok, ex.HasIncompleteSnapshotImport())
+					}
+				})
+			}
+		})
+		t.Run(mode.name+"/retry after state write failure", func(t *testing.T) {
+			stateDir, chainDir := t.TempDir(), t.TempDir()
+			open := func() (*Executor, *state.StateDB) {
+				t.Helper()
+				sdb, err := state.NewStateDB(stateDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = sdb.Close() })
+				ex, err := NewExecutor(sdb, chainDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = ex.Close() })
+				ex.SetForks(schedule)
+				return ex, sdb
+			}
+			ex, sdb := open()
+			if err := sdb.Close(); err != nil {
+				t.Fatal(err)
+			}
+			mode.stage(t, ex, snap)
+			if err := mode.importSnapshot(ex, snap); !errors.Is(err, leveldb.ErrClosed) {
+				t.Fatalf("interrupted import = %v, want a closed state store", err)
+			}
+			marker, err := ex.readSnapshotMarker()
+			if err != nil || marker == nil || marker.HeadProof == nil ||
+				!bytes.Equal(marker.HeadProof.QCRoot, root[:]) ||
+				marker.HeadProof.ProducerSignatureHash != qcrypto.Hash32(head.ValidatorSignature) {
+				t.Fatalf("persisted checkpoint proof = %+v, %v", marker, err)
+			}
+			if err := ex.Close(); err != nil {
+				t.Fatal(err)
+			}
+			ex, sdb = open()
+			retry := *snap
+			retry.Block = &alternate
+			mode.stage(t, ex, &retry)
+			if err := mode.importSnapshot(ex, &retry); err != nil {
+				t.Fatalf("retry with alternate QC: %v", err)
+			}
+			stored, err := ex.LatestBlock()
+			if err != nil || stored == nil || !bytes.Equal(stored.Header.QCRoot, root[:]) {
+				t.Fatalf("retry replaced the accepted QC: %v", err)
+			}
+			if height, ok := sdb.AppliedHeight(); !ok || height != snap.Height || ex.HasIncompleteSnapshotImport() {
+				t.Fatalf("retried height = (%d, %t), marker remains = %t", height, ok, ex.HasIncompleteSnapshotImport())
+			}
+		})
+	}
+}
 
 // TestSnapshotMarkerWriteReadDelete exercises the basic marker lifecycle:
 // write, read back identical contents, delete, and confirm it is gone.
@@ -510,11 +768,31 @@ func TestReconcileKeepsEvidenceWhenStateMatchesAndBlockMissing(t *testing.T) {
 	if err := exB.writeSnapshotMarker(marker); err != nil {
 		t.Fatal(err)
 	}
-	if err := exB.ReconcileSnapshotImport(); err == nil {
-		t.Fatal("expected error when the head cannot be restored")
+	if err := exB.ReconcileSnapshotImport(); !errors.Is(err, ErrSnapshotImportIncomplete) {
+		t.Fatalf("reconcile without a staged head = %v, want retryable incomplete import", err)
 	}
 	if m, _ := exB.readSnapshotMarker(); m == nil {
 		t.Fatal("marker was dropped even though the block is still missing")
+	}
+	if height, needed, err := exB.MissingAppliedSnapshotHead(); err != nil || !needed || height != snap.Height {
+		t.Fatalf("recovery target = %d, %t, %v; want height %d", height, needed, err, snap.Height)
+	}
+	old, err := exA.GetBlockByHeight(snap.Height - 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exB.RestoreAppliedSnapshotHead(old); err == nil {
+		t.Fatal("restored a different block from the checkpoint in the marker")
+	}
+	if err := exB.RestoreAppliedSnapshotHead(snap.Block); err != nil {
+		t.Fatalf("restore authenticated checkpoint: %v", err)
+	}
+	if got, err := exB.LatestBlock(); err != nil || got == nil || got.Hash != snap.Block.Hash || exB.HasIncompleteSnapshotImport() {
+		t.Fatalf("recovered block = (%v, %v), marker = %t", got, err, exB.HasIncompleteSnapshotImport())
+	}
+	if committed := sdbB.CommittedView(); !committed.HeightKnown || committed.Height != snap.Height ||
+		committed.Root != snap.Block.Header.StateRoot {
+		t.Fatalf("restoring the head changed committed state: %+v", committed)
 	}
 }
 
@@ -609,6 +887,13 @@ func TestReconcileLegacyNoStagingIsIncomplete(t *testing.T) {
 // the import from the retained, verified download — not refuse it as a mismatch
 // or discard the evidence.
 func TestReconcileResumesInterruptedBoundedBatchPublish(t *testing.T) {
+	t.Run("retained download", func(t *testing.T) { testResumeInterruptedSnapshot(t, "") })
+	t.Run("renewed inline snapshot", func(t *testing.T) { testResumeInterruptedSnapshot(t, "inline") })
+	t.Run("renewed chunked snapshot", func(t *testing.T) { testResumeInterruptedSnapshot(t, "chunked") })
+}
+
+func testResumeInterruptedSnapshot(t *testing.T, retry string) {
+	t.Helper()
 	exA, _, _, _, _, _ := threeBlockChain(t)
 	snap, err := exA.ExportStateSnapshot()
 	if err != nil {
@@ -637,16 +922,21 @@ func TestReconcileResumesInterruptedBoundedBatchPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A complete, verified download the recovery path can resume from.
-	dl, err := state.OpenSnapshotDownload(exB.snapshotDownloadPath(), 1<<20)
-	if err != nil {
-		t.Fatal(err)
+	stageDownload := func(ex *Executor) {
+		t.Helper()
+		dl, err := state.OpenSnapshotDownload(ex.snapshotDownloadPath(), 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := dl.AcceptHead(snap.Block, snap.Height); err != nil {
+			t.Fatal(err)
+		}
+		if err := dl.AppendPage(snap.Leaves, nil, true, ""); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := dl.AcceptHead(snap.Block, snap.Height); err != nil {
-		t.Fatal(err)
-	}
-	if err := dl.AppendPage(snap.Leaves, nil, true, ""); err != nil {
-		t.Fatal(err)
+	if retry == "" {
+		stageDownload(exB)
 	}
 
 	// Simulate the interrupted publish: close everything, write the leaf values
@@ -663,7 +953,7 @@ func TestReconcileResumesInterruptedBoundedBatchPublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	partial := new(leveldb.Batch)
-	for _, l := range snap.Leaves {
+	for _, l := range snap.Leaves[:1] {
 		partial.Put(l.Key, l.Value)
 	}
 	if err := rawDB.Write(partial, nil); err != nil {
@@ -676,19 +966,32 @@ func TestReconcileResumesInterruptedBoundedBatchPublish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sdbB2.Close()
+	t.Cleanup(func() { _ = sdbB2.Close() })
 	exB2, err := NewExecutor(sdbB2, chainPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer exB2.Close()
+	t.Cleanup(func() { _ = exB2.Close() })
 
 	if !sdbB2.CanResumeSnapshotImport() {
 		t.Fatal("partial publish must be resumable")
 	}
 
-	if err := exB2.ReconcileSnapshotImport(); err != nil {
-		t.Fatalf("reconcile: %v", err)
+	if retry != "" {
+		if err := exB2.ReconcileSnapshotImport(); !errors.Is(err, ErrSnapshotImportIncomplete) {
+			t.Fatalf("reconcile without staging = %v, want retryable incomplete import", err)
+		}
+		if retry == "inline" {
+			err = exB2.ImportStateSnapshot(snap)
+		} else {
+			stageDownload(exB2)
+			err = exB2.ImportSnapshotDownload(exB2.snapshotDownloadPath())
+		}
+	} else {
+		err = exB2.ReconcileSnapshotImport()
+	}
+	if err != nil {
+		t.Fatalf("complete the interrupted import: %v", err)
 	}
 
 	if h, ok := sdbB2.AppliedHeight(); !ok || h != snap.Height {

@@ -90,6 +90,71 @@ func TestSoleValidatorSealsAfterRestartMidHeight(t *testing.T) {
 	}
 }
 
+func TestTwoPhaseRestartSkipsAnAlreadyPrevotedRound(t *testing.T) {
+	set, keys := testSet(t, 1)
+	path := filepath.Join(t.TempDir(), "vote-journal.json")
+	j, err := OpenVoteJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := proposalAt(t, set, keys, 5, 0, 1).Block
+	if err := j.RecordPrevote(5, 0, old.Hash); err != nil {
+		t.Fatal(err)
+	}
+	j, err = OpenVoteJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := twoPhaseFor(t, set, keys, 0, BFTConfig{VoteJournal: j})
+	eng.SetHeight(5)
+	if eng.Round() != 1 || eng.VoteLockedAt(5) {
+		t.Fatalf("restarted view = %d, locked = %t; want round 1 without a certified lock", eng.Round(), eng.VoteLockedAt(5))
+	}
+	next := proposalAt(t, set, keys, 5, 1, 2).Block
+	eng.handleProposal(&pendingProposal{block: next, local: true})
+	select {
+	case got := <-eng.CommitCh():
+		if got.Hash != next.Hash || len(got.Votes) != 1 || got.Votes[0].Round != 1 {
+			t.Fatalf("restarted validator committed the wrong block or round: %+v", got)
+		}
+	default:
+		t.Fatal("single validator did not finalize after leaving its spent prevote round")
+	}
+}
+
+func TestTwoPhaseRestartAnnouncesItsRoundChange(t *testing.T) {
+	set, keys := testSet(t, 3)
+	rcs := make(chan *RoundChange, 1)
+	eng := twoPhaseFor(t, set, keys, 2, BFTConfig{
+		RoundTimeout: time.Hour,
+		BroadcastRoundChange: func(rc *RoundChange) {
+			rcs <- rc
+		},
+	})
+	if err := eng.journal.RecordPrevote(4, 0, [32]byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	eng.SetHeight(4)
+	rt := newRoundTimer()
+	t.Cleanup(rt.disarm)
+	eng.syncRoundTimer(rt, false)
+	if !rt.armed || rt.round != 1 {
+		t.Fatal("the restored leader must have a timeout while waiting for its round-change quorum")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = eng.Run(ctx) }()
+	select {
+	case rc := <-rcs:
+		if rc.Height != 4 || rc.Round != 1 || rc.ValidatorAddr != set[2].Address ||
+			rc.LockedRound != -1 || rc.Verify(set[2].PublicKey) != nil {
+			t.Fatalf("unexpected restart round change: %+v", rc)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("validator did not announce its restored round at startup")
+	}
+}
+
 // Defence in depth: if the engine somehow proposes at a round the journal has
 // already spent, the refusal must advance the round and trigger the view
 // change, not leave the engine re-proposing at the same round for ever.

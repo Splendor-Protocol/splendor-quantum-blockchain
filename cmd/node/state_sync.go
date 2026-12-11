@@ -82,14 +82,10 @@ func nodeReadyStatus(ex *block.Executor, sdb *state.StateDB, syncer *network.Syn
 	return st
 }
 
-// reconcileSnapshotImportAtStartup runs ReconcileSnapshotImport. A retryable
-// incomplete import is not fatal when allowRetry is set (--state-sync), so
-// the normal retry path can repair a legacy interrupted import.
+// reconcileSnapshotImportAtStartup uses the installed fork schedule and chain
+// pins. With --state-sync, a retryable import can request missing evidence.
 func reconcileSnapshotImportAtStartup(ex *block.Executor, allowRetry bool) error {
-	if err := classifyReconcileStartupError(ex.ReconcileSnapshotImport(), allowRetry); err != nil {
-		return err
-	}
-	return nil
+	return classifyReconcileStartupError(ex.ReconcileSnapshotImport(), allowRetry)
 }
 
 func classifyReconcileStartupError(err error, allowRetry bool) error {
@@ -272,7 +268,15 @@ func runStateSync(ctx context.Context, d stateSyncDeps) error {
 		return d.executor.ImportPinnedCheckpoint(d.checkpointDir, *d.checkpoint, *d.checkpointVotes, d.checkpointLimit)
 	}
 	for {
-		err := d.syncer.StateSync(ctx, d.executor.ImportStateSnapshot)
+		height, missing, err := d.executor.MissingAppliedSnapshotHead()
+		if err != nil {
+			return err
+		}
+		if missing {
+			err = d.syncer.RecoverSnapshotHead(ctx, height, d.executor.RestoreAppliedSnapshotHead)
+		} else {
+			err = d.syncer.StateSync(ctx, d.executor.ImportStateSnapshot)
+		}
 		if err == nil {
 			return nil
 		}

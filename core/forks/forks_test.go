@@ -326,3 +326,26 @@ func TestLiveGenesisDoesNotScheduleGenesisHashV1(t *testing.T) {
 		}
 	}
 }
+
+func TestValidatorsHardeningForkDependencies(t *testing.T) {
+	schedule := Schedule{
+		ModuleRevertV1: 1, ValidatorsV1: 1, ValidatorsAdmissionV1: 10,
+		ModulesV2: 10, MultiValidator: 10, ValidatorsHardeningV1: 10,
+	}
+	if err := schedule.Validate(); err != nil {
+		t.Fatalf("same-height dependencies: %v", err)
+	}
+	if schedule.Active(ValidatorsHardeningV1, 9) || !schedule.Active(ValidatorsHardeningV1, 10) {
+		t.Fatal("hardening must start at the scheduled height")
+	}
+	for _, dependency := range []string{ValidatorsAdmissionV1, ModulesV2, MultiValidator} {
+		for _, height := range []uint64{0, 11} {
+			schedule[dependency] = height
+			err := schedule.Validate()
+			if err == nil || !strings.Contains(err.Error(), dependency) {
+				t.Fatalf("%s at %d: expected dependency failure, got %v", dependency, height, err)
+			}
+		}
+		schedule[dependency] = 10
+	}
+}

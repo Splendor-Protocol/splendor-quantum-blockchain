@@ -7,6 +7,34 @@ import (
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
 
+func TestEarlyRoundChangesKeepTheCurrentRoundQuorum(t *testing.T) {
+	set, keys := testSet(t, 4)
+	eng := twoPhaseFor(t, set, keys, 0, BFTConfig{})
+	const height = 4
+	eng.SetHeight(height)
+	eng.handleTimeout()
+	for _, round := range []uint32{1, 2} {
+		for i := 1; i <= 3; i++ {
+			rc := &RoundChange{Height: height, Round: round, LockedRound: -1, ValidatorAddr: set[i].Address}
+			if err := rc.Sign(keys[i]); err != nil {
+				t.Fatal(err)
+			}
+			eng.handleRoundChange(rc)
+		}
+		if eng.Round() != 1 || !eng.CanPropose() || eng.rcQCRound != 1 {
+			t.Fatalf("receiving round %d changed the active round or its quorum: round %d, quorum round %d",
+				round, eng.Round(), eng.rcQCRound)
+		}
+	}
+	eng.handleTimeout()
+	if eng.Round() != 2 || !eng.CanPropose() || eng.rcQCRound != 2 {
+		t.Fatalf("round %d did not adopt the buffered quorum for round 2", eng.Round())
+	}
+	if _, ok := eng.rcByRound[1]; ok {
+		t.Fatal("round-change messages for the expired round were retained")
+	}
+}
+
 // A signed round-change can advertise any lock round. Only a prevote quorum
 // that VERIFIES for the advertised (height, round, hash) justifies that lock,
 // so a fabricated high round must not out-rank a lower round that really
@@ -15,6 +43,7 @@ func TestRoundChangeIgnoresUnverifiedHighLock(t *testing.T) {
 	set, keys := testSet(t, 4)
 	eng := twoPhaseFor(t, set, keys, 0, BFTConfig{})
 	eng.SetHeight(5)
+	eng.enterTwoPhaseRoundLocked(2)
 
 	hashA := [32]byte{0xAA}
 	hashB := [32]byte{0xBB}
@@ -97,6 +126,7 @@ func TestProposeFetchesRoundChangeSelectedBody(t *testing.T) {
 	set, keys := testSet(t, 4)
 	eng := twoPhaseFor(t, set, keys, 0, BFTConfig{})
 	eng.SetHeight(1)
+	eng.enterTwoPhaseRoundLocked(1)
 
 	blockB := proposalAt(t, set, keys, 1, 0, 22).Block
 	hashB := blockB.Hash
@@ -151,6 +181,7 @@ func TestProposeHoldsWhenSelectedBodyUnavailable(t *testing.T) {
 	set, keys := testSet(t, 4)
 	eng := twoPhaseFor(t, set, keys, 0, BFTConfig{})
 	eng.SetHeight(1)
+	eng.enterTwoPhaseRoundLocked(1)
 
 	hashB := [32]byte{0xBB}
 	polB := make([]*Vote, 3)

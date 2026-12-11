@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/persist"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
@@ -64,20 +65,17 @@ type prevoteEntry struct {
 // justifies a locked value, plus the height/round/hash it locks. Votes are
 // ML-DSA-65 prevotes, each re-verified against the live validator set on load.
 type certEntry struct {
-	Height    uint64  `json:"height"`
-	Round     uint32  `json:"round"`
-	BlockHash string  `json:"block_hash"`
-	Votes     []*Vote `json:"votes"`
+	Height    uint64       `json:"height"`
+	Round     uint32       `json:"round"`
+	BlockHash string       `json:"block_hash"`
+	Votes     []*Vote      `json:"votes"`
+	Proposal  *types.Block `json:"proposal,omitempty"`
 }
 
-// maxPOLVotes bounds the number of prevotes a persisted certificate may hold,
-// and maxPOLFileBytes the on-disk size read back. A certificate cannot exceed
-// a 2/3+1 quorum of the validator set, so either bound being exceeded is a
-// corrupt file, not a certificate — and both are read from disk, so both need
-// a ceiling.
+// Bound the certificate and the accompanying block body read from disk.
 const (
 	maxPOLVotes     = 1024
-	maxPOLFileBytes = 8 << 20 // 8 MiB: generous for 1024 ML-DSA prevotes (~3.4 MB)
+	maxPOLFileBytes = block.MaxBlockWireBytes + (8 << 20)
 )
 
 // OpenVoteJournal loads the journal at path, creating the parent directory.
@@ -207,15 +205,18 @@ func (j *VoteJournal) Record(height uint64, round uint32, blockHash [32]byte) er
 func (j *VoteJournal) RecordWithPOL(height uint64, round uint32, blockHash [32]byte, polRound uint32) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if polRound > round {
+		return fmt.Errorf("%w: prevote quorum round %d is after the precommit round %d", ErrDoubleSign, polRound, round)
+	}
 	want := hex.EncodeToString(blockHash[:])
 	if l := j.last; l != nil {
 		switch {
 		case height < l.Height:
 			return fmt.Errorf("%w: already voted at height %d, asked to vote at %d", ErrDoubleSign, l.Height, height)
+		case height == l.Height && round < l.Round:
+			return fmt.Errorf("%w: already precommitted at height %d round %d, asked to vote at round %d", ErrDoubleSign, l.Height, l.Round, round)
 		case height == l.Height && l.BlockHash != want && polRound <= l.Round:
 			return fmt.Errorf("%w: conflicting precommit without a later POL", ErrDoubleSign)
-		case height == l.Height && l.BlockHash == want && round < l.Round:
-			return fmt.Errorf("%w: already precommitted at height %d round %d, asked to vote at round %d", ErrDoubleSign, l.Height, l.Round, round)
 		case height == l.Height && l.BlockHash == want && round == l.Round:
 			return nil
 		}
@@ -272,6 +273,12 @@ func (j *VoteJournal) loadSidecars() error {
 // prevote is: a POL is evidence a future leader verifies vote-by-vote, not a
 // value commitment this node itself signed.
 func (j *VoteJournal) SavePOL(height uint64, round uint32, hash [32]byte, votes []*Vote) error {
+	return j.savePOL(height, round, hash, votes, nil)
+}
+
+// savePOL writes the quorum and its proposal together before precommit. A
+// restart between those phases can restore the body without the vote record.
+func (j *VoteJournal) savePOL(height uint64, round uint32, hash [32]byte, votes []*Vote, proposal *types.Block) error {
 	if j == nil {
 		return nil
 	}
@@ -280,10 +287,13 @@ func (j *VoteJournal) SavePOL(height uint64, round uint32, hash [32]byte, votes 
 	if len(votes) == 0 {
 		return fmt.Errorf("vote journal: refusing to persist an empty POL")
 	}
-	e := &certEntry{Height: height, Round: round, BlockHash: hex.EncodeToString(hash[:]), Votes: votes}
+	e := &certEntry{Height: height, Round: round, BlockHash: hex.EncodeToString(hash[:]), Votes: votes, Proposal: proposal}
 	b, err := json.Marshal(e)
 	if err != nil {
 		return err
+	}
+	if len(votes) > maxPOLVotes || len(b) > maxPOLFileBytes {
+		return fmt.Errorf("vote journal: POL exceeds persisted size limits")
 	}
 	if err := persist.WriteFileAtomic(j.polPath(), b, 0o600); err != nil {
 		return err
@@ -296,18 +306,23 @@ func (j *VoteJournal) SavePOL(height uint64, round uint32, hash [32]byte, votes 
 // returned exactly as persisted; the caller must re-verify them against the
 // live validator set, because the journal holds no public keys.
 func (j *VoteJournal) LoadPOL() (height uint64, round uint32, hash [32]byte, votes []*Vote, ok bool) {
+	height, round, hash, votes, _, ok = j.loadPOLWithProposal()
+	return
+}
+
+func (j *VoteJournal) loadPOLWithProposal() (height uint64, round uint32, hash [32]byte, votes []*Vote, proposal *types.Block, ok bool) {
 	if j == nil {
-		return 0, 0, [32]byte{}, nil, false
+		return 0, 0, [32]byte{}, nil, nil, false
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.cert == nil {
-		return 0, 0, [32]byte{}, nil, false
+		return 0, 0, [32]byte{}, nil, nil, false
 	}
 	b, _ := hex.DecodeString(j.cert.BlockHash)
 	var h [32]byte
 	copy(h[:], b)
-	return j.cert.Height, j.cert.Round, h, j.cert.Votes, true
+	return j.cert.Height, j.cert.Round, h, j.cert.Votes, j.cert.Proposal, true
 }
 
 // loadPOL reads the POL certificate back. A missing or empty file is a no-op;
@@ -391,7 +406,7 @@ func (j *VoteJournal) Clear() (backupPath string, err error) {
 	return j.clearLocked(0, false)
 }
 
-// ClearIfHeight clears only when the journal's last vote is at height h.
+// ClearIfHeight clears only when the newest journal record is at height h.
 // If the journal is empty, it is a no-op. If it holds a different height,
 // it returns an error and leaves the file untouched — so an operator who
 // mistypes the stalled height cannot wipe a live lock by accident.
@@ -402,6 +417,21 @@ func (j *VoteJournal) ClearIfHeight(h uint64) (backupPath string, err error) {
 }
 
 func (j *VoteJournal) clearLocked(h uint64, requireHeight bool) (string, error) {
+	if requireHeight {
+		var newest uint64
+		if j.last != nil {
+			newest = j.last.Height
+		}
+		if j.lastPrevote != nil {
+			newest = max(newest, j.lastPrevote.Height)
+		}
+		if j.cert != nil {
+			newest = max(newest, j.cert.Height)
+		}
+		if (j.last != nil || j.lastPrevote != nil || j.cert != nil) && newest != h {
+			return "", fmt.Errorf("vote journal clear: journal is at height %d, not %d — refusing to clear", newest, h)
+		}
+	}
 	if j.last == nil {
 		// Still remove a stray empty/corrupt-looking file if present, plus the
 		// sidecars (prevote, POL) so a clear leaves no lock state behind.
@@ -411,9 +441,6 @@ func (j *VoteJournal) clearLocked(h uint64, requireHeight bool) (string, error) 
 		j.clearPrevoteLocked()
 		j.clearPOLLocked()
 		return "", nil
-	}
-	if requireHeight && j.last.Height != h {
-		return "", fmt.Errorf("vote journal clear: journal is at height %d, not %d — refusing to clear", j.last.Height, h)
 	}
 	backup := fmt.Sprintf("%s.bak-%d", j.path, time.Now().Unix())
 	if err := os.Rename(j.path, backup); err != nil {

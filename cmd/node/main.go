@@ -541,17 +541,26 @@ func runNode(cmd *cobra.Command, args []string) error {
 	// which rules that chain switches to and when. It is installed on the
 	// executor here, before crash recovery below, so a block replayed by
 	// ReconcileState is gated exactly as it was when first applied.
+	pendingAnchor, err := executor.PendingSnapshotAnchor()
+	if err != nil {
+		return fmt.Errorf("read pending snapshot anchor: %w", err)
+	}
 	headBlock, err := executor.LatestBlock()
+	if errors.Is(err, types.ErrBlockNotFound) && pendingAnchor != nil {
+		_, missing, recoveryErr := executor.MissingAppliedSnapshotHead()
+		if recoveryErr != nil {
+			return fmt.Errorf("check pending snapshot head: %w", recoveryErr)
+		}
+		if missing {
+			err = nil
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("read chain head before loading fork schedule: %w", err)
 	}
 	var headHeight uint64
 	if headBlock != nil {
 		headHeight = headBlock.Header.Height
-	}
-	pendingAnchor, err := executor.PendingSnapshotAnchor()
-	if err != nil {
-		return fmt.Errorf("read pending snapshot anchor: %w", err)
 	}
 	if pendingAnchor != nil {
 		headHeight = max(headHeight, pendingAnchor.Height)
@@ -842,9 +851,9 @@ func runNode(cmd *cobra.Command, args []string) error {
 			syncer:   syncer,
 			retry:    syncCfg.RetryDelay,
 		}
-		if latestBlock != nil {
-			// A previous attempt already stored the snapshot head (and the
-			// genesis bookkeeping). Do not re-prepare; Import resumes state.
+		if latestBlock != nil || pendingAnchor != nil && executor.HasIncompleteSnapshotImport() {
+			// The interrupted import already prepared genesis. Keep the
+			// loaded schedule even if the snapshot head needs to be fetched.
 			deps.genesisPrepared = true
 		} else if flagGenesisPath != "" {
 			g, err := genesiscfg.LoadFile(flagGenesisPath)
@@ -1068,7 +1077,10 @@ func runNode(cmd *cobra.Command, args []string) error {
 			// block this node could never commit.
 			ValidateProposal: executor.ValidateProposal,
 			RoundsV1: func(h uint64) bool {
-				return executor.Forks().Active(forks.BFTRoundsV1, h)
+				return executor.ForkActive(forks.BFTRoundsV1, h)
+			},
+			ValidatorHardeningV1: func(h uint64) bool {
+				return executor.ForkActive(forks.ValidatorsHardeningV1, h) || executor.ForkActive(forks.QCRoundV1, h)
 			},
 			Broadcast: func(vote *consensus.Vote) {
 				data, err := json.Marshal(vote)

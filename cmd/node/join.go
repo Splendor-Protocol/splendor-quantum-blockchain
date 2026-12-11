@@ -199,12 +199,15 @@ func joiningValidatorReady(ex *block.Executor, synced func() bool) func() bool {
 // stored head hash, applied height, and committed state root all match.
 // Head-hash alone is not enough: ExecuteBlock writes the head before
 // CommitWithHeight, so a failed state write already satisfies the old check.
+// On a duplicate, replace the callback's candidate with the stored copy so
+// BFT publishes the same certificate the executor verified and persisted.
 func applyCommittedBlock(ex *block.Executor, b *types.Block) error {
 	err := ex.ExecuteBlock(b)
 	if err == nil {
 		return nil
 	}
-	if ex.BlockFullyApplied(b) {
+	if stored := ex.FullyAppliedHead(b); stored != nil {
+		*b = *stored
 		return nil
 	}
 	return err

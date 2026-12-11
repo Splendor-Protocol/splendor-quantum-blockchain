@@ -98,17 +98,17 @@ func (e *BFTEngine) handleProposalTwoPhase(p *pendingProposal) bool {
 		}
 	}
 
-	e.currentHeight = b.Header.Height
-	e.currentRound = round
+	if b.Header.Height != e.currentHeight {
+		e.currentHeight = b.Header.Height
+		e.currentRound = round
+		e.clearRoundChangeLocked()
+	} else if round != e.currentRound {
+		e.enterTwoPhaseRoundLocked(round)
+	}
 	e.proposal = b
 	e.voteSet = newVoteSet(b.Header.Height, round, b.Hash, nValidators, types.VoteKindPrevote)
 	e.precommits = newVoteSet(b.Header.Height, round, b.Hash, nValidators, types.VoteKindPrecommit)
-
-	if p.vote != nil && p.vote.Kind == types.VoteKindPrevote {
-		if _, addErr := e.voteSet.AddVote(p.vote); addErr != nil {
-			log.Debug().Err(addErr).Msg("BFT: proposer's prevote not counted")
-		}
-	}
+	e.countProposalPrevoteLocked(p)
 
 	var ownPrevote *Vote
 	if e.isMember() {
@@ -131,11 +131,40 @@ func (e *BFTEngine) handleProposalTwoPhase(p *pendingProposal) bool {
 	}
 
 	e.drainPendingVotes()
+	e.advanceProposalQuorumsLocked(b, round)
+	return true
+}
 
-	if e.voteSet.HasQuorum() {
+// The signed envelope does not cover the optional vote. Authenticate it as
+// a vote from the envelope leader before counting it, including on re-proposals
+// where the leader and the original block producer are different validators.
+func (e *BFTEngine) countProposalPrevoteLocked(p *pendingProposal) {
+	vote := p.vote
+	if vote == nil || vote.Kind != types.VoteKindPrevote || p.envelope == nil ||
+		vote.ValidatorAddr != p.envelope.LeaderAddr {
+		return
+	}
+	if err := e.admitVote(vote); err != nil {
+		log.Debug().Err(err).Msg("BFT: proposer's prevote could not be authenticated")
+		return
+	}
+	if _, err := e.voteSet.AddVote(vote); err != nil {
+		log.Debug().Err(err).Msg("BFT: proposer's prevote not counted")
+	}
+}
+
+// A certificate can arrive before the proposal. Process either phase as
+// soon as the buffered votes have a value to attach to.
+func (e *BFTEngine) advanceProposalQuorumsLocked(b *types.Block, round uint32) {
+	if e.precommits != nil && e.precommits.HasQuorum() {
+		e.recordQuorum(b)
+		e.commitBlock(b)
+		return
+	}
+	hasCurrentPOL := e.hasPOL && e.polHeight == b.Header.Height && e.polRound == round && e.polHash == b.Hash
+	if e.voteSet != nil && e.voteSet.HasQuorum() && !hasCurrentPOL {
 		e.onPrevoteQuorum(b, round)
 	}
-	return true
 }
 
 // answerDuplicateProposalLocked handles a repeat of the proposal this node has
@@ -156,6 +185,7 @@ func (e *BFTEngine) answerDuplicateProposalLocked(p *pendingProposal) bool {
 	// the field again after it would dereference nil.
 	held := e.proposal
 	round := e.currentRound
+	e.countProposalPrevoteLocked(p)
 	prevote := e.voteSet.VoteFrom(e.localAddr)
 	precommit := e.precommits.VoteFrom(e.localAddr)
 	if p.local && e.broadcastP != nil {
@@ -171,12 +201,7 @@ func (e *BFTEngine) answerDuplicateProposalLocked(p *pendingProposal) bool {
 	}
 	// A vote that overtook this copy on the wire still belongs to the set.
 	e.drainPendingVotes()
-	if e.precommits != nil && e.precommits.HasQuorum() {
-		e.recordQuorum(held)
-		e.commitBlock(held)
-	} else if e.voteSet != nil && e.voteSet.HasQuorum() && !e.hasPOL {
-		e.onPrevoteQuorum(held, round)
-	}
+	e.advanceProposalQuorumsLocked(held, round)
 	log.Debug().Uint64("height", held.Header.Height).Uint32("round", round).
 		Hex("hash", held.Hash[:8]).
 		Msg("BFT: duplicate proposal at the current view; re-sent this node's votes")
@@ -352,7 +377,7 @@ func (e *BFTEngine) castPrecommit(b *types.Block, round uint32, polRound uint32)
 		return nil, err
 	}
 	e.signedHeight, e.signedRound, e.hasSigned = b.Header.Height, round, true
-	e.votedHash, e.votedHeight, e.hasVoted = b.Hash, b.Header.Height, true
+	e.votedHash, e.votedHeight, e.votedRound, e.hasVoted = b.Hash, b.Header.Height, round, true
 	e.lockedProposal = b
 	if e.journal != nil {
 		if err := e.journal.SaveProposal(b); err != nil {
@@ -379,7 +404,7 @@ func (e *BFTEngine) onPrevoteQuorum(b *types.Block, round uint32) {
 	// instead of losing the lock — and the ability to unlock peers — with the
 	// in-memory copy. Gated on the fork: the single-vote path has no POL.
 	if e.roundsV1(b.Header.Height) && e.journal != nil {
-		if err := e.journal.SavePOL(b.Header.Height, round, b.Hash, e.polVotes); err != nil {
+		if err := e.journal.savePOL(b.Header.Height, round, b.Hash, e.polVotes, b); err != nil {
 			log.Warn().Err(err).Uint64("height", b.Header.Height).
 				Msg("BFT: failed to persist the POL certificate")
 		}
@@ -480,20 +505,12 @@ func (e *BFTEngine) handleVoteTwoPhase(vote *Vote) {
 }
 
 func (e *BFTEngine) viewChangeTwoPhaseLocked() bool {
-	e.currentRound++
+	e.enterTwoPhaseRoundLocked(e.currentRound + 1)
 	e.voteSet = nil
 	e.precommits = nil
 	e.proposal = nil
 	h, r := e.currentHeight, e.currentRound
-	rc, err := e.signRoundChange(h, r)
-	if err != nil {
-		log.Error().Err(err).Msg("BFT: failed to sign round-change")
-	} else {
-		e.addRoundChangeLocked(rc)
-		if e.broadcastRC != nil {
-			e.broadcastRC(rc)
-		}
-	}
+	e.broadcastLocalRoundChangeLocked()
 	log.Warn().Uint64("height", h).Uint32("round", r).
 		Msg("BFT: round timeout, two-phase view change")
 	cb := e.onViewChange
@@ -501,6 +518,21 @@ func (e *BFTEngine) viewChangeTwoPhaseLocked() bool {
 		go cb(h, r)
 	}
 	return true
+}
+
+func (e *BFTEngine) broadcastLocalRoundChangeLocked() {
+	if !e.isMember() {
+		return
+	}
+	rc, err := e.signRoundChange(e.currentHeight, e.currentRound)
+	if err != nil {
+		log.Error().Err(err).Msg("BFT: failed to sign round-change")
+		return
+	}
+	e.addRoundChangeLocked(rc)
+	if e.broadcastRC != nil {
+		e.broadcastRC(rc)
+	}
 }
 
 func (e *BFTEngine) signRoundChange(height uint64, round uint32) (*RoundChange, error) {
@@ -517,7 +549,7 @@ func (e *BFTEngine) signRoundChange(height uint64, round uint32) (*RoundChange, 
 		// Carry the certificate (POL) that justifies the lock, so the next
 		// leader can re-propose the highest locked value with its quorum even
 		// if it never witnessed that quorum itself.
-		if e.hasPOL && e.polHeight == height && e.polHash == hash {
+		if e.hasPOL && e.polHeight == height && e.polRound == lr && e.polHash == hash {
 			rc.POLVotes = e.polVotes
 		}
 	}
@@ -529,11 +561,26 @@ func (e *BFTEngine) signRoundChange(height uint64, round uint32) (*RoundChange, 
 
 func (e *BFTEngine) clearRoundChangeLocked() {
 	e.rcByRound = make(map[uint32]map[qcrypto.Address]*RoundChange)
+	e.resetRoundChangeSelectionLocked()
+}
+
+func (e *BFTEngine) resetRoundChangeSelectionLocked() {
 	e.rcQCRound = -1
 	e.rcValueHash = [32]byte{}
 	e.rcValueRound = 0
 	e.rcValueVotes = nil
 	e.rcValueSet = false
+}
+
+func (e *BFTEngine) enterTwoPhaseRoundLocked(round uint32) {
+	e.currentRound = round
+	for older := range e.rcByRound {
+		if older < round {
+			delete(e.rcByRound, older)
+		}
+	}
+	e.resetRoundChangeSelectionLocked()
+	e.updateRoundChangeQuorumLocked()
 }
 
 func (e *BFTEngine) addRoundChangeLocked(rc *RoundChange) {
@@ -546,9 +593,16 @@ func (e *BFTEngine) addRoundChangeLocked(rc *RoundChange) {
 		e.rcByRound[rc.Round] = m
 	}
 	m[rc.ValidatorAddr] = rc
+	if rc.Round == e.currentRound {
+		e.updateRoundChangeQuorumLocked()
+	}
+}
+
+func (e *BFTEngine) updateRoundChangeQuorumLocked() {
+	m := e.rcByRound[e.currentRound]
 	need := (e.activeCount()*2)/3 + 1
 	if len(m) >= need {
-		e.rcQCRound = int32(rc.Round)
+		e.rcQCRound = int32(e.currentRound)
 		e.selectJustifiedValueLocked(m)
 	}
 }
@@ -632,7 +686,7 @@ func (e *BFTEngine) ensureSoloRoundChangeQCLocked() {
 func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
-	if rc == nil {
+	if rc == nil || !e.roundChangeAllowed(rc.Height) {
 		return
 	}
 	pk := e.findValidatorPubKey(rc.ValidatorAddr)
@@ -650,7 +704,7 @@ func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 		return
 	}
 	e.addRoundChangeLocked(rc)
-	if e.rcQCRound == int32(e.currentRound) && e.IsLeader(e.currentHeight, e.currentRound) {
+	if rc.Round == e.currentRound && e.rcQCRound == int32(e.currentRound) && e.IsLeader(e.currentHeight, e.currentRound) {
 		if cb := e.onViewChange; cb != nil {
 			h, r := e.currentHeight, e.currentRound
 			go cb(h, r)
@@ -665,14 +719,11 @@ func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 // before it is trusted, so one that no longer matches the set is dropped rather
 // than used to unlock peers. Caller holds stateMu.
 func (e *BFTEngine) restorePOLOnceLocked(height uint64) {
-	if e.polRestoredHeight == height {
+	if !e.roundsV1(height) || e.hasPOL || e.journal == nil || e.polRestoredHeight == height || e.activeCount() == 0 {
 		return
 	}
 	e.polRestoredHeight = height
-	if !e.roundsV1(height) || e.hasPOL || e.journal == nil {
-		return
-	}
-	h, r, hash, votes, ok := e.journal.LoadPOL()
+	h, r, hash, votes, body, ok := e.journal.loadPOLWithProposal()
 	if !ok || h != height {
 		return
 	}
@@ -686,22 +737,28 @@ func (e *BFTEngine) restorePOLOnceLocked(height uint64) {
 	e.polRound = r
 	e.polHash = hash
 	e.polVotes = votes
+	if body != nil && body.Header.Height == h && body.Hash == hash && body.Validate() == nil {
+		if key := e.findValidatorPubKey(body.Header.ValidatorAddr); key != nil && body.VerifySignature(key) == nil {
+			if !e.hasVoted || e.votedHeight != h || e.votedRound <= r {
+				e.lockedProposal = body
+			}
+		}
+	}
 }
 
 func (e *BFTEngine) lockAt(height uint64) (hash [32]byte, round uint32, ok bool) {
 	e.restorePOLOnceLocked(height)
 	if e.hasVoted && e.votedHeight == height {
-		return e.votedHash, e.signedRound, true
-	}
-	if e.hasPOL && e.polHeight == height {
-		return e.polHash, e.polRound, true
-	}
-	if e.journal != nil {
+		hash, round, ok = e.votedHash, e.votedRound, true
+	} else if e.journal != nil {
 		if jh, jr, jhash, jok := e.journal.Last(); jok && jh == height {
-			return jhash, jr, true
+			hash, round, ok = jhash, jr, true
 		}
 	}
-	return [32]byte{}, 0, false
+	if e.hasPOL && e.polHeight == height && (!ok || e.polRound > round) {
+		return e.polHash, e.polRound, true
+	}
+	return hash, round, ok
 }
 
 // CanPropose reports whether a two-phase leader may issue a proposal now.

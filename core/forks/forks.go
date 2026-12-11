@@ -107,6 +107,9 @@ const (
 	// registry the leader set the moment it is non-empty — and stop the
 	// chain. Requires ValidatorsV1 no later than itself (see Validate).
 	ValidatorsAdmissionV1 = "validators_admission_v1"
+	// ValidatorsHardeningV1 tightens bootstrap quorum membership and approval
+	// targets and accounts for new exits when unbonding begins.
+	ValidatorsHardeningV1 = "validators_hardening_v1"
 	// BFTRoundsV1 is Tendermint-lite two-phase BFT: prevote freely, lock
 	// only on a prevote QC (POL), precommit after that, and a later leader
 	// re-proposes a locked body under a new envelope. Unscheduled on live
@@ -163,7 +166,7 @@ var Known = []string{
 	MultiValidator, ModuleRevertV1, QRC20V2, QRC1155V1, ExchangeV1, VMRevertV1, BridgeV1,
 	VerifyV1, ValidatorsV1, LendingV1, OracleV1, MultisigV1, GovernanceV1, QRC721V1, QRC4626V1, MinFeeV1,
 	ModulesV2, ValidatorsAdmissionV1, BFTRoundsV1, VMGasV1, VerifyIdentityV1, VMCallV1, GenesisHashV1,
-	AuthPolicyEnrollV1, AuthPolicyAdmissionV1, VMNativeAssetsV1, ReceiptRootV1, QCRoundV1,
+	AuthPolicyEnrollV1, AuthPolicyAdmissionV1, VMNativeAssetsV1, ReceiptRootV1, QCRoundV1, ValidatorsHardeningV1,
 }
 
 // Schedule maps an upgrade name to the height at which it takes effect.
@@ -274,6 +277,15 @@ func (s Schedule) Validate() error {
 	if at, ok := s.At(QCRoundV1); ok {
 		if h, scheduled := s.At(MultiValidator); !scheduled || h > at {
 			return fmt.Errorf("%s requires %s at or before height %d", QCRoundV1, MultiValidator, at)
+		}
+	}
+	if at, ok := s.At(ValidatorsHardeningV1); ok {
+		for _, dependency := range []string{ValidatorsAdmissionV1, ModulesV2, MultiValidator} {
+			dependencyHeight, scheduled := s.At(dependency)
+			if !scheduled || dependencyHeight > at {
+				return fmt.Errorf("genesis schedules %s at height %d but requires %s by that height",
+					ValidatorsHardeningV1, at, dependency)
+			}
 		}
 	}
 	if at, ok := s.At(AuthPolicyAdmissionV1); ok {

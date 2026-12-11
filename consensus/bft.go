@@ -287,15 +287,16 @@ type BFTEngine struct {
 	// timeout, which with two validators is the whole quorum.
 	pendingVotes map[string][]*Vote
 
-	// Vote commitment: immutable per height
-	// Once we vote for a block at height H, we are committed to that hash
-	// for ALL rounds at height H. This prevents two-QC forks.
+	// Vote commitment restored from the journal and updated when signing.
+	// A single-phase vote locks the height. A two-phase precommit records the
+	// round that a later prevote quorum must exceed to change the locked value.
 	votedHash   [32]byte
 	votedHeight uint64
+	votedRound  uint32
 	hasVoted    bool
 
-	// Quorum tracking: separate from voting for safety
-	// Allows verification that quorum matches our vote before commit
+	// Quorum tracking records the certificate observed for commit separately
+	// from this node's own vote.
 	quorumHash   [32]byte
 	quorumHeight uint64
 	hasQuorum    bool
@@ -347,6 +348,7 @@ type BFTEngine struct {
 	broadcastP       ProposalBroadcaster
 	broadcastRC      func(*RoundChange)
 	roundsActive     func(uint64) bool
+	hardeningActive  func(uint64) bool
 	rcCh             chan *RoundChange
 	precommits       *VoteSet
 	hasPOL           bool
@@ -383,8 +385,10 @@ type BFTConfig struct {
 	// DefaultRoundTimeout when zero. RoundTimeout is how long a view is given
 	// before this node rotates the leader away; a set spread across regions
 	// needs it raised (see the constants).
-	VoteTimeout       time.Duration
-	RoundTimeout      time.Duration
+	VoteTimeout  time.Duration
+	RoundTimeout time.Duration
+	// OnCommit applies the certified block. A successful callback may
+	// replace it with the stored copy of the same voted block.
 	OnCommit          func(*types.Block) error
 	OnViewChange      func(height uint64, round uint32)
 	Broadcast         VoteBroadcaster
@@ -410,6 +414,8 @@ type BFTConfig struct {
 	// RoundsV1 reports whether two-phase BFT is active at height. nil keeps
 	// the pre-fork single-vote path.
 	RoundsV1 func(height uint64) bool
+	// ValidatorHardeningV1 enforces vote types when strict certificates activate.
+	ValidatorHardeningV1 func(height uint64) bool
 	// BroadcastRoundChange sends an authenticated round-change. nil (tests)
 	// still records the local message so a solo validator can form a QC.
 	BroadcastRoundChange func(*RoundChange)
@@ -454,6 +460,7 @@ func NewBFTEngine(cfg BFTConfig) (*BFTEngine, error) {
 		broadcastP:       cfg.BroadcastProposal,
 		broadcastRC:      cfg.BroadcastRoundChange,
 		roundsActive:     cfg.RoundsV1,
+		hardeningActive:  cfg.ValidatorHardeningV1,
 		voteCh:           make(chan *Vote, 1000),
 		commitCh:         make(chan *types.Block, 16),
 		proposeCh:        make(chan *pendingProposal, 16),
@@ -537,7 +544,8 @@ func (e *BFTEngine) LeaderAddress(height uint64, round uint32) (qcrypto.Address,
 	if len(active) == 0 {
 		return qcrypto.Address{}, false
 	}
-	idx := int(height+uint64(round)) % len(active)
+	n := uint64(len(active))
+	idx := (height%n + uint64(round)%n) % n
 	return active[idx].Address, true
 }
 
@@ -580,11 +588,28 @@ func (e *BFTEngine) admitVote(vote *Vote) error {
 	if vote == nil {
 		return fmt.Errorf("nil vote")
 	}
+	if !e.voteKindAllowed(vote) {
+		return fmt.Errorf("vote kind %q is invalid at height %d", vote.Kind, vote.Height)
+	}
 	pubKey := e.findValidatorPubKey(vote.ValidatorAddr)
 	if pubKey == nil {
 		return fmt.Errorf("vote from unknown validator %s", vote.ValidatorAddr)
 	}
 	return vote.Verify(pubKey)
+}
+
+func (e *BFTEngine) voteKindAllowed(vote *Vote) bool {
+	if e.hardeningActive == nil || !e.hardeningActive(vote.Height) {
+		return true
+	}
+	if e.roundsV1(vote.Height) {
+		return vote.Kind == types.VoteKindPrevote || vote.Kind == types.VoteKindPrecommit
+	}
+	return vote.Kind == ""
+}
+
+func (e *BFTEngine) roundChangeAllowed(height uint64) bool {
+	return e.hardeningActive == nil || !e.hardeningActive(height) || e.roundsV1(height)
 }
 
 // voteQueueLen is the number of admitted votes waiting on voteCh.
@@ -603,7 +628,7 @@ func (e *BFTEngine) ProposeBlock(b *types.Block) {
 
 // SubmitRoundChange queues an authenticated round-change from a peer.
 func (e *BFTEngine) SubmitRoundChange(rc *RoundChange) {
-	if rc == nil {
+	if rc == nil || !e.roundChangeAllowed(rc.Height) {
 		return
 	}
 	pubKey := e.findValidatorPubKey(rc.ValidatorAddr)
@@ -663,7 +688,7 @@ func (e *BFTEngine) castVote(b *types.Block, round uint32) (*Vote, error) {
 		return nil, err
 	}
 	e.signedHeight, e.signedRound, e.hasSigned = b.Header.Height, round, true
-	e.votedHash, e.votedHeight, e.hasVoted = b.Hash, b.Header.Height, true
+	e.votedHash, e.votedHeight, e.votedRound, e.hasVoted = b.Hash, b.Header.Height, round, true
 	e.lockedProposal = b
 	if e.journal != nil {
 		if err := e.journal.SaveProposal(b); err != nil {
@@ -724,6 +749,12 @@ func (e *BFTEngine) isMember() bool {
 // the apply returned.
 func (e *BFTEngine) Run(ctx context.Context) error {
 	log.Info().Str("addr", e.localAddr.String()).Msg("BFT: multi-validator engine starting")
+	e.stateMu.Lock()
+	if ctx.Err() == nil && e.roundsV1(e.currentHeight) && e.currentRound > 0 &&
+		e.rcByRound[e.currentRound][e.localAddr] == nil {
+		e.broadcastLocalRoundChangeLocked()
+	}
+	e.stateMu.Unlock()
 	rt := newRoundTimer()
 	defer rt.disarm()
 	e.syncRoundTimer(rt, false)
@@ -798,9 +829,8 @@ func (rt *roundTimer) disarm() {
 // for at its current view:
 //
 //   - a proposal held open, waiting for a quorum: roundTimeout;
-//   - no proposal, and the view's leader is another member of a set larger
-//     than one: roundTimeout + proposalWait, so a leader that never proposes
-//     is rotated away;
+//   - no proposal, with a remote leader or a local leader waiting for a
+//     round-change quorum: roundTimeout + proposalWait;
 //   - anything else — a sole validator, a height just committed, a view this
 //     node leads itself: no timer at all.
 //
@@ -818,6 +848,7 @@ func (e *BFTEngine) syncRoundTimer(rt *roundTimer, renew bool) {
 	e.stateMu.Lock()
 	h, r := e.currentHeight, e.currentRound
 	open := e.voteSet != nil && e.proposal != nil
+	waitingForRoundChange := r > 0 && e.roundsV1(h) && e.rcQCRound != int32(r)
 	e.stateMu.Unlock()
 
 	var wait time.Duration
@@ -825,6 +856,8 @@ func (e *BFTEngine) syncRoundTimer(rt *roundTimer, renew bool) {
 	case open:
 		wait = e.roundTimeout
 	case e.awaitingRemoteLeader(h, r):
+		wait = e.roundTimeout + e.proposalWait
+	case waitingForRoundChange && e.activeCount() > 1:
 		wait = e.roundTimeout + e.proposalWait
 	default:
 		rt.disarm()
@@ -909,6 +942,9 @@ func (e *BFTEngine) proposalRound(p *pendingProposal) (uint32, error) {
 		return e.currentRound, nil
 	}
 	v := p.vote
+	if !e.voteKindAllowed(v) {
+		return 0, fmt.Errorf("proposal vote kind %q is invalid at height %d", v.Kind, v.Height)
+	}
 	if v.ValidatorAddr != b.Header.ValidatorAddr {
 		return 0, fmt.Errorf("proposal carries a vote from %s but was sealed by %s",
 			v.ValidatorAddr, b.Header.ValidatorAddr)
@@ -1121,17 +1157,19 @@ func (e *BFTEngine) handleProposal(p *pendingProposal) bool {
 }
 
 // recordQuorum marks that this block achieved 2/3+1 votes.
-// SECURITY: Verifies quorum matches our vote before allowing commit.
 func (e *BFTEngine) recordQuorum(b *types.Block) {
-	// SECURITY CHECK: Quorum must match our vote
-	if e.hasVoted && e.votedHeight == b.Header.Height && e.votedHash != b.Hash {
-		// This should be impossible if handleProposal works correctly
+	votes := e.voteSet
+	if e.precommits != nil && e.precommits.HasQuorum() {
+		// Two-phase finality comes from the observed precommit quorum. This
+		// node may catch up after missing the later round's prevote quorum.
+		votes = e.precommits
+	} else if e.hasVoted && e.votedHeight == b.Header.Height && e.votedHash != b.Hash {
+		// Single-phase voting stays bound to its initial value for the height.
 		log.Error().
 			Uint64("height", b.Header.Height).
 			Hex("voted", e.votedHash[:8]).
 			Hex("quorum", b.Hash[:8]).
 			Msg("CRITICAL: quorum for different block than we voted for")
-		// Do NOT set quorum - this is a safety violation
 		return
 	}
 
@@ -1141,7 +1179,7 @@ func (e *BFTEngine) recordQuorum(b *types.Block) {
 
 	log.Info().
 		Uint64("height", b.Header.Height).
-		Int("votes", e.voteSet.VoteCount()).
+		Int("votes", votes.VoteCount()).
 		Hex("block", b.Hash[:8]).
 		Msg("quorum achieved")
 }
@@ -1169,7 +1207,7 @@ func (e *BFTEngine) bufferVote(v *Vote) {
 	}
 	key := pendingVoteKey(v.Height, v.Round)
 	for _, have := range e.pendingVotes[key] {
-		if have.ValidatorAddr == v.ValidatorAddr {
+		if have.ValidatorAddr == v.ValidatorAddr && have.Kind == v.Kind {
 			return
 		}
 	}
@@ -1184,6 +1222,11 @@ func (e *BFTEngine) drainPendingVotes() {
 	held := e.pendingVotes[key]
 	var rest []*Vote
 	for _, v := range held {
+		// Early votes were authenticated against the set at arrival. A
+		// membership change in the parent may have removed that voter.
+		if !e.voteKindAllowed(v) || e.findValidatorPubKey(v.ValidatorAddr) == nil {
+			continue
+		}
 		added := false
 		if e.precommits != nil && v.Kind == types.VoteKindPrecommit {
 			if _, err := e.precommits.AddVote(v); err != nil {
@@ -1237,7 +1280,7 @@ func (e *BFTEngine) handleVote(vote *Vote) {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
 
-	if vote == nil {
+	if vote == nil || !e.voteKindAllowed(vote) {
 		return
 	}
 	if vote.Kind != "" || e.roundsV1(vote.Height) {
@@ -1318,12 +1361,16 @@ func (e *BFTEngine) commitBlock(b *types.Block) {
 	if e.precommits != nil {
 		vs = e.precommits
 	}
+	if vs == nil {
+		log.Error().Uint64("height", b.Header.Height).Msg("CRITICAL: no vote set for commit")
+		return
+	}
 	raw := vs.Votes()
 	if len(raw) < vs.requiredWeight {
 		log.Error().
 			Uint64("height", b.Header.Height).
 			Int("votes", len(raw)).
-			Int("required", e.voteSet.requiredWeight).
+			Int("required", vs.requiredWeight).
 			Msg("CRITICAL: insufficient votes for commit")
 		return
 	}
@@ -1362,22 +1409,17 @@ func (e *BFTEngine) commitBlock(b *types.Block) {
 		})
 	}
 
-	// Attach QC to block
-	b.Votes = qcv
+	// A locked proposal may still be reused if apply fails. Keep its body
+	// independent of the certificate assembled for this commit attempt.
+	finalized := *b
+	finalized.Votes = qcv
 	root := types.ComputeQCRoot(qcv)
-	b.Header.QCRoot = root[:]
+	finalized.Header.QCRoot = root[:]
 
-	log.Info().
-		Uint64("height", b.Header.Height).
-		Int("votes", len(qcv)).
-		Hex("qc_root", root[:8]).
-		Msg("block committed with valid QC")
-
-	// Attempt to apply block
 	if e.onCommit != nil {
-		if err := e.onCommit(b); err != nil {
-			// A failed apply means the block was not stored. It does NOT mean
-			// this node did not vote.
+		if err := e.onCommit(&finalized); err != nil {
+			// An apply failure may leave a stored block without committed
+			// state. This node's votes are still part of the current view.
 			//
 			// This used to clear the whole view — proposal, vote sets, the
 			// POL, the vote commitment and the round-change QC — on the
@@ -1424,9 +1466,14 @@ func (e *BFTEngine) commitBlock(b *types.Block) {
 		}
 	}
 
-	// Success - emit committed block
+	log.Info().
+		Uint64("height", b.Header.Height).
+		Int("votes", len(finalized.Votes)).
+		Hex("qc_root", finalized.Header.QCRoot[:min(8, len(finalized.Header.QCRoot))]).
+		Msg("block committed")
+
 	select {
-	case e.commitCh <- b:
+	case e.commitCh <- &finalized:
 	default:
 		log.Warn().Msg("commit channel full")
 	}
@@ -1481,10 +1528,12 @@ func (e *BFTEngine) activeCount() int {
 // Re-setting the SAME height leaves the round alone: MultiValidator.propose
 // calls this before every proposal, including the one that follows a view
 // change, and clearing the round there would undo the view change.
+// A stale head read can arrive after a concurrent commit, so lower heights
+// are ignored as well.
 func (e *BFTEngine) SetHeight(h uint64) {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
-	if e.currentHeight == h {
+	if h <= e.currentHeight {
 		return
 	}
 	e.currentHeight = h
@@ -1506,7 +1555,7 @@ func (e *BFTEngine) SetHeight(h uint64) {
 	if e.journal != nil {
 		if jh, jr, jhash, ok := e.journal.Last(); ok && jh == h {
 			e.currentRound = jr + 1
-			e.votedHash, e.votedHeight, e.hasVoted = jhash, jh, true
+			e.votedHash, e.votedHeight, e.votedRound, e.hasVoted = jhash, jh, jr, true
 			if prop, ok := e.journal.LoadProposal(); ok {
 				e.lockedProposal = prop
 			}
@@ -1518,6 +1567,15 @@ func (e *BFTEngine) SetHeight(h uint64) {
 				Bool("proposal_body", e.lockedProposal != nil).
 				Msg("crash recovery: restored vote commitment from journal")
 		}
+		if e.roundsV1(h) {
+			if ph, pr, _, ok := e.journal.LastPrevote(); ok && ph == h && pr >= e.currentRound {
+				e.currentRound = pr + 1
+			}
+		}
+	}
+	e.restorePOLOnceLocked(h)
+	if e.hasPOL && e.polHeight == h && e.polRound >= e.currentRound {
+		e.currentRound = e.polRound + 1
 	}
 	e.voteSet = nil
 	e.proposal = nil
@@ -1534,6 +1592,7 @@ func (e *BFTEngine) SetHeight(h uint64) {
 func (e *BFTEngine) LockedProposal() *types.Block {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
+	hash, _, locked := e.lockAt(e.currentHeight)
 	if e.lockedProposal == nil {
 		return nil
 	}
@@ -1547,10 +1606,7 @@ func (e *BFTEngine) LockedProposal() *types.Block {
 		}
 		return nil
 	}
-	if e.hasVoted && e.lockedProposal.Header.Height == e.votedHeight && e.lockedProposal.Hash == e.votedHash {
-		return e.lockedProposal
-	}
-	if e.hasPOL && e.lockedProposal.Header.Height == e.polHeight && e.lockedProposal.Hash == e.polHash {
+	if locked && e.lockedProposal.Header.Height == e.currentHeight && e.lockedProposal.Hash == hash {
 		return e.lockedProposal
 	}
 	return nil
@@ -1571,18 +1627,8 @@ func (e *BFTEngine) AdoptedProposal() *types.Block {
 func (e *BFTEngine) VoteLockedAt(h uint64) bool {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
-	if e.hasVoted && e.votedHeight == h {
-		return true
-	}
-	if e.hasPOL && e.polHeight == h {
-		return true
-	}
-	if e.journal != nil {
-		if jh, _, _, ok := e.journal.Last(); ok && jh == h {
-			return true
-		}
-	}
-	return false
+	_, _, locked := e.lockAt(h)
+	return locked
 }
 
 // Height returns the height the engine is working on.
