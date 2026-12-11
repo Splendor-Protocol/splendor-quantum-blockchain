@@ -646,8 +646,8 @@ func runNode(cmd *cobra.Command, args []string) error {
 		selfURL = defaultSelfURL(flagRPCAddr, tlsEnabled)
 	}
 
-	peerPool := network.NewPeerPool(selfURL, 50)
 	broadcaster := network.NewBroadcaster(trustedPK, authToken, flagAllowPlaintextP2P)
+	peerPool := network.NewPeerPoolWithPins(selfURL, 50, broadcaster.Identities())
 	discoverer := network.NewDiscoverer(peerPool, selfURL, 60*time.Second)
 
 	// ── Node identity for the encrypted P2P transport ──────────────────────
@@ -705,6 +705,9 @@ func runNode(cmd *cobra.Command, args []string) error {
 	}
 
 	for _, peer := range flagPeers {
+		if !peerPool.CanDial(peer) {
+			continue
+		}
 		peerPool.Add(&network.PeerInfo{Addr: peer, LastSeen: time.Now().Unix()})
 		// Followers relay signed transactions to their configured upstream peers.
 		broadcaster.AddPeer(peer)
@@ -2305,6 +2308,9 @@ func refreshPeerHeights(peerPool *network.PeerPool, broadcaster *network.Broadca
 	sem := make(chan struct{}, maxPeerProbeFanout)
 	var wg sync.WaitGroup
 	for _, addr := range addrs {
+		if !peerPool.CanDial(addr) {
+			continue
+		}
 		wg.Add(1)
 		go func(addr string) {
 			defer wg.Done()
@@ -2329,6 +2335,9 @@ func refreshPeerHeights(peerPool *network.PeerPool, broadcaster *network.Broadca
 // Announcing again must not undo a foreign-genesis refusal. Peer exchange only
 // adds sync candidates; this path also grants authenticated outbound writes.
 func admitAnnouncedPeer(peerPool *network.PeerPool, broadcaster *network.Broadcaster, localGenesis func() ([32]byte, bool), peer *network.PeerInfo) error {
+	if !peerPool.CanDial(peer.Addr) {
+		return fmt.Errorf("announced peer is outside the configured peer set")
+	}
 	if _, err := network.ProbePeer(peer.Addr, localGenesis); err != nil {
 		if errors.Is(err, network.ErrPeerOnAnotherChain) {
 			peerPool.Remove(peer.Addr)
