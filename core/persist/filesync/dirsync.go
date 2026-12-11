@@ -2,7 +2,10 @@
 
 package filesync
 
-import "os"
+import (
+	"errors"
+	"os"
+)
 
 // SyncDir flushes the directory entry changes made by rename or unlink.
 func SyncDir(dir string) error {
@@ -10,6 +13,5 @@ func SyncDir(dir string) error {
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	return d.Sync()
+	return errors.Join(d.Sync(), d.Close())
 }

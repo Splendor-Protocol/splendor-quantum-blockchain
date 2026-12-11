@@ -1,6 +1,7 @@
 package filesync
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,8 +35,7 @@ func SyncDir(dir string) error {
 	if err != nil {
 		return &os.PathError{Op: "open", Path: dir, Err: err}
 	}
-	defer syscall.CloseHandle(handle)
-	if err := syscall.FlushFileBuffers(handle); err != nil {
+	if err := errors.Join(syscall.FlushFileBuffers(handle), syscall.CloseHandle(handle)); err != nil {
 		return &os.PathError{Op: "sync", Path: dir, Err: err}
 	}
 	return nil
