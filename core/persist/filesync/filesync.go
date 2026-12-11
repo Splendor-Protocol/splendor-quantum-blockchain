@@ -17,16 +17,6 @@ import (
 	"path/filepath"
 )
 
-// SyncDir fsyncs a directory so a rename or unlink inside it is durable.
-func SyncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
-}
-
 // WriteFileAtomic replaces path with data: temp file, fsync, close, rename,
 // then fsync the parent directory. A crash leaves the old file or the new
 // one, never a torn destination, and the directory entry itself survives

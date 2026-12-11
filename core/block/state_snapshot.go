@@ -16,6 +16,7 @@ import (
 
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/forks"
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/persist"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
@@ -104,19 +105,6 @@ const (
 	phaseComplete    = "complete"
 )
 
-// syncDir fsyncs a directory so a rename or unlink inside it is durable.
-// Marker and staging writes/deletes call this because a crash between the
-// rename/unlink and the directory flush would otherwise resurrect or lose the
-// very file whose whole job is to survive a crash.
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
-}
-
 // snapshotMarkerPath returns the path to the recovery marker file
 func (e *Executor) snapshotMarkerPath() string {
 	// Store in the data directory alongside chaindata
@@ -160,7 +148,7 @@ func (e *Executor) writeSnapshotMarker(marker *snapshotImportMarker) error {
 		return fmt.Errorf("rename marker: %w", err)
 	}
 
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := persist.SyncDir(filepath.Dir(path)); err != nil {
 		return fmt.Errorf("sync marker directory: %w", err)
 	}
 
@@ -201,7 +189,7 @@ func (e *Executor) deleteSnapshotMarker() error {
 		return fmt.Errorf("delete snapshot marker: %w", err)
 	}
 
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := persist.SyncDir(filepath.Dir(path)); err != nil {
 		return fmt.Errorf("sync marker directory: %w", err)
 	}
 
@@ -246,7 +234,7 @@ func (e *Executor) writeSnapshotStaging(snap *types.StateSnapshot) error {
 	if err := os.Rename(tmpPath, path); err != nil {
 		return fmt.Errorf("rename snapshot staging: %w", err)
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := persist.SyncDir(filepath.Dir(path)); err != nil {
 		return fmt.Errorf("sync staging directory: %w", err)
 	}
 	return nil
@@ -283,7 +271,7 @@ func (e *Executor) deleteSnapshotStaging() error {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("delete snapshot staging: %w", err)
 	}
-	if err := syncDir(filepath.Dir(path)); err != nil {
+	if err := persist.SyncDir(filepath.Dir(path)); err != nil {
 		return fmt.Errorf("sync staging directory: %w", err)
 	}
 	return nil
