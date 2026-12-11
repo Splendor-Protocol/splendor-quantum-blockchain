@@ -54,6 +54,8 @@ func main() {
 		err = cmdSignAuthPolicy(os.Args[2:], os.Stdout)
 	case "forge":
 		err = cmdForge(os.Args[2:])
+	case "push":
+		err = cmdPush(os.Args[2:])
 	case "addr":
 		fmt.Printf("router     %s\nvalidators %s\n", vm.ModuleRouterAddress, vm.ValidatorsModuleAddress())
 	default:
@@ -66,7 +68,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: sqc-modcall <write|read|auth-policy-keygen|sign-auth-policy|forge|addr> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: sqc-modcall <write|read|auth-policy-keygen|sign-auth-policy|forge|push|addr> [flags]")
 	os.Exit(2)
 }
 
