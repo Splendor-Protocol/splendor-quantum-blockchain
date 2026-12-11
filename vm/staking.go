@@ -238,6 +238,26 @@ func (s *StakingContract) Revoke(approver, addr qcrypto.Address) error {
 	return s.stateDB.SetStorageValue(s.contract, stakingApprovalSlot(addr), []byte{0})
 }
 
+// setApproval writes addr's approval flag; the caller has checked who may.
+func (s *StakingContract) setApproval(addr qcrypto.Address, approved bool) error {
+	v := []byte{0}
+	if approved {
+		v[0] = 1
+	}
+	return s.stateDB.SetStorageValue(s.contract, stakingApprovalSlot(addr), v)
+}
+
+// mayAdmit applies the fixed-set rule above an authority checkpoint: only a
+// replacement validator approves or revokes.
+func mayAdmit(ctx ModuleContext, who qcrypto.Address) bool {
+	for _, a := range ctx.Admitters {
+		if a == who {
+			return true
+		}
+	}
+	return false
+}
+
 // IsApproved reports whether addr holds a standing approval.
 func (s *StakingContract) IsApproved(addr qcrypto.Address) (bool, error) {
 	v, err := s.readSlot(stakingApprovalSlot(addr))

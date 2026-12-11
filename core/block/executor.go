@@ -1451,6 +1451,9 @@ func (e *Executor) execCall(tx *types.Transaction, fromAcc *types.Account, recei
 			return aerr
 		} else if governed {
 			mctx.RetiredValidator = a.GenesisValidator
+			for _, m := range a.Members() {
+				mctx.Admitters = append(mctx.Admitters, m.Address)
+			}
 		}
 		mctx, err := vm.AuthorizeModuleCall(e.state, mctx, tx.Data, tx.Amount)
 		if err != nil {

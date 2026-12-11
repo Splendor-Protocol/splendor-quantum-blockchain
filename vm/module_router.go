@@ -79,6 +79,10 @@ type ModuleContext struct {
 	// it may not register, approve or revoke, and may not be approved.
 	// Zero (every other case) changes nothing.
 	RetiredValidator qcrypto.Address
+	// Admitters is the replacement set, set with RetiredValidator. Above the
+	// checkpoint only these addresses may approve or revoke, registered or
+	// not, and an approval grants no vote: voters are the pinned record.
+	Admitters []qcrypto.Address
 
 	authPolicy *verifiedAuthPolicy
 }

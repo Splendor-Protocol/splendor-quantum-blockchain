@@ -99,6 +99,12 @@ func dispatchValidators(stateDB *state.StateDB, ctx ModuleContext, action string
 		if retired := ctx.RetiredValidator; action == "approve" && !retired.IsZero() && addr == retired {
 			return fmt.Errorf("validators approve: %s is the genesis validator retired by the validator authority amendment", addr)
 		}
+		if ctx.Admitters != nil {
+			if !mayAdmit(ctx, ctx.Caller) {
+				return fmt.Errorf("validators %s: above the authority checkpoint only the replacement validators may approve or revoke", action)
+			}
+			return reg.setApproval(addr, action == "approve")
+		}
 		if action == "approve" {
 			return reg.Approve(ctx.Caller, addr)
 		}
