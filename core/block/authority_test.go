@@ -65,11 +65,18 @@ func votesHashHex(b *types.Block) string {
 	return hex.EncodeToString(root[:])
 }
 
-func (l *switchLab) freshExecutor() (*Executor, *state.StateDB) {
+func (l *switchLab) emptyExecutor() (*Executor, *state.StateDB) {
 	l.t.Helper()
 	ex, sdb := newTestExecutor(l.t)
 	l.t.Cleanup(func() { _ = sdb.Close() })
 	l.t.Cleanup(func() { _ = ex.Close() })
+	ex.SetForks(l.sched)
+	return ex, sdb
+}
+
+func (l *switchLab) freshExecutor() (*Executor, *state.StateDB) {
+	l.t.Helper()
+	ex, sdb := l.emptyExecutor()
 	treasury := testAddr(7)
 	fund(l.t, sdb, treasury, 1_000_000)
 	if l.prepare != nil {
@@ -78,7 +85,6 @@ func (l *switchLab) freshExecutor() (*Executor, *state.StateDB) {
 	if _, err := sdb.Commit(); err != nil {
 		l.t.Fatal(err)
 	}
-	ex.SetForks(l.sched)
 	return ex, sdb
 }
 
@@ -333,9 +339,7 @@ func TestCheckpointVerdictIsTheSameOnEveryPath(t *testing.T) {
 				return ex.VerifyAuthorityCheckpoint()
 			},
 			"snapshot": func() error {
-				ex, _ := newTestExecutor(t)
-				t.Cleanup(func() { _ = ex.Close() })
-				ex.SetForks(l.sched)
+				ex, _ := l.emptyExecutor()
 				l.install(ex, a)
 				return ex.ImportStateSnapshot(&snapH)
 			},
@@ -468,9 +472,7 @@ func TestAuthoritySnapshotOnlyAtThePinnedCheckpoint(t *testing.T) {
 	}
 	joiner := func(a *authority.Amendment) *Executor {
 		t.Helper()
-		ex, _ := newTestExecutor(t)
-		t.Cleanup(func() { _ = ex.Close() })
-		ex.SetForks(l.sched)
+		ex, _ := l.emptyExecutor()
 		l.install(ex, a)
 		return ex
 	}
