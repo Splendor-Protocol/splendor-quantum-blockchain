@@ -74,6 +74,7 @@ var (
 	flagChainID            string
 	flagTLSRequireHybrid   bool
 	flagRPCAuthToken       string
+	flagRPCAuthTokenFile   string
 	flagAllowPrivatePeers  bool
 	flagCORSOrigins        []string
 	flagRateLimit          float64
@@ -144,6 +145,7 @@ No ECDSA. No SHA-256. No conventional cryptography.`,
 	root.Flags().BoolVar(&flagTrustPeerGenesis, "trust-peer-genesis", false, "Credit a peer-served genesis.json with no --genesis-doc-hash pin. The peer can then mint any balance it likes into this node's state. Lab networks only.")
 	root.Flags().BoolVar(&flagAllowForkExtension, "allow-fork-extension", false, "Adopt upgrades that --genesis schedules but this chain was not started under, when they activate above the current head. Adopting a rule is a network-wide decision: run this only when every validator is on the same genesis document, or this node forks at the activation height.")
 	root.Flags().StringVar(&flagRPCAuthToken, "rpc-auth-token", "", "Shared secret for the write plane: POST /block and POST /peers/announce. All nodes in a cluster must share it. (or SQC_RPC_AUTH_TOKEN env)")
+	root.Flags().StringVar(&flagRPCAuthTokenFile, "rpc-auth-token-file", "", "Read the write-plane token from a file (must not be readable by other users). Also SQC_RPC_AUTH_TOKEN_FILE, or the systemd credential named rpc-auth-token.")
 	root.Flags().BoolVar(&flagAllowPrivatePeers, "allow-private-peers", false, "Allow loopback/private-IP peers in discovery + /peers/announce (private-network or local clusters; default off = public SSRF-safe)")
 	root.Flags().StringArrayVar(&flagCORSOrigins, "cors-origin", nil, "Browser origin allowed to call this node (repeatable). Default: none. Use '*' to allow any origin.")
 	root.Flags().Float64Var(&flagRateLimit, "rpc-rate-limit", 25, "Sustained requests/second per client IP on tx submission and x402 routes (0 disables)")
@@ -627,10 +629,11 @@ func runNode(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Write-plane token for block ingest + peer announce (env fallback).
-	authToken := flagRPCAuthToken
-	if authToken == "" {
-		authToken = os.Getenv("SQC_RPC_AUTH_TOKEN")
+	// Write-plane token for block ingest + peer announce. File and credential
+	// sources keep the secret out of the process environment and the unit file.
+	authToken, err := rpcAuthToken()
+	if err != nil {
+		return err
 	}
 	if authToken == "" {
 		log.Warn().Msg("No --rpc-auth-token set: the write plane (POST /block, POST /peers/announce) is DISABLED. " +
@@ -1139,6 +1142,21 @@ func runNode(cmd *cobra.Command, args []string) error {
 	// Before syncing blocks, the RPC must fetch and apply the same genesis
 	// allocations so its state root matches the validator's.
 	// A --state-sync node takes the document without its allocations (above).
+	if err := validateFollowerBootstrap(followerBootstrap{
+		isValidator:     flagIsValidator,
+		stateSync:       flagStateSync,
+		chainEmpty:      latestBlock == nil,
+		peers:           flagPeers,
+		peerPins:        flagPeerPins,
+		requirePeerPins: flagRequirePeerPins,
+		localGenesis:    flagGenesisPath,
+		trustedKey:      trustedPK,
+		genesisHash:     genesisHashPin,
+		genesisDocHash:  genesisDocPin,
+		trustPeer:       flagTrustPeerGenesis,
+	}); err != nil {
+		return err
+	}
 	if bootstrapsGenesisFromPeers(flagIsValidator, flagPeers, flagGenesisPath) && !flagStateSync {
 		policy := genesisPolicy{docHash: genesisDocPin, trustPeer: flagTrustPeerGenesis}
 		go func() {
@@ -1727,6 +1745,61 @@ func nodeKeyPassphrase() (string, error) {
 	return os.Getenv("SQC_NODE_KEY_PASS"), nil
 }
 
+func readRestrictedSecret(path string) (string, error) {
+	if err := qcrypto.CheckKeyFilePermissions(path); err != nil {
+		return "", err
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read secret file: %w", err)
+	}
+	secret := strings.TrimRight(string(b), "\r\n")
+	if secret == "" {
+		return "", fmt.Errorf("secret file %s is empty", path)
+	}
+	return secret, nil
+}
+
+func credentialSecret(name string) (string, bool, error) {
+	dir := os.Getenv("CREDENTIALS_DIRECTORY")
+	if dir == "" {
+		return "", false, nil
+	}
+	path := filepath.Join(dir, name)
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("stat credential %s: %w", name, err)
+	}
+	secret, err := readRestrictedSecret(path)
+	if err != nil {
+		return "", false, err
+	}
+	return secret, true, nil
+}
+
+// rpcAuthToken resolves the write-plane token. An explicit flag wins, then a
+// permission-checked file, then a systemd credential, then the environment.
+// Existing flag and environment callers keep working.
+func rpcAuthToken() (string, error) {
+	if flagRPCAuthToken != "" {
+		return flagRPCAuthToken, nil
+	}
+	if flagRPCAuthTokenFile != "" {
+		return readRestrictedSecret(flagRPCAuthTokenFile)
+	}
+	if path := os.Getenv("SQC_RPC_AUTH_TOKEN_FILE"); path != "" {
+		return readRestrictedSecret(path)
+	}
+	if secret, ok, err := credentialSecret("rpc-auth-token"); err != nil {
+		return "", err
+	} else if ok {
+		return secret, nil
+	}
+	return os.Getenv("SQC_RPC_AUTH_TOKEN"), nil
+}
+
 // validatorPassphrase resolves the wallet passphrase from, in order, a file,
 // the environment, or the command line.
 //
@@ -1747,6 +1820,11 @@ func validatorPassphrase() (string, error) {
 			return "", fmt.Errorf("--wallet-pass-file %s is empty", flagWalletPassFile)
 		}
 		return pass, nil
+	}
+	if secret, ok, err := credentialSecret("wallet-pass"); err != nil {
+		return "", err
+	} else if ok {
+		return secret, nil
 	}
 	if pass := os.Getenv("SQC_WALLET_PASS"); pass != "" {
 		return pass, nil
@@ -1812,6 +1890,39 @@ type genesisPolicy struct {
 // nonce back to their genesis values and then diverge on state root.
 func bootstrapsGenesisFromPeers(isValidator bool, peers []string, localGenesisPath string) bool {
 	return !isValidator && len(peers) > 0 && localGenesisPath == ""
+}
+
+type followerBootstrap struct {
+	isValidator     bool
+	stateSync       bool
+	chainEmpty      bool
+	peers           []string
+	peerPins        []string
+	requirePeerPins bool
+	localGenesis    string
+	trustedKey      []byte
+	genesisHash     *[32]byte
+	genesisDocHash  *[32]byte
+	trustPeer       bool
+}
+
+// validateFollowerBootstrap refuses configurations that cannot authenticate a
+// fresh follower. Restart of an already initialized chain keeps its stored
+// genesis identity and is not rechecked here.
+func validateFollowerBootstrap(cfg followerBootstrap) error {
+	if cfg.isValidator || !cfg.chainEmpty || cfg.stateSync || len(cfg.peers) == 0 {
+		return nil
+	}
+	if len(cfg.trustedKey) == 0 && cfg.genesisHash == nil {
+		return errors.New("follower needs --validator-pubkey-hex or --genesis-hash before it can authenticate peer blocks")
+	}
+	if cfg.requirePeerPins && len(cfg.peerPins) == 0 {
+		return errors.New("--require-peer-pins needs a --peer-pin for the configured peers")
+	}
+	if bootstrapsGenesisFromPeers(cfg.isValidator, cfg.peers, cfg.localGenesis) && cfg.genesisDocHash == nil && !cfg.trustPeer {
+		return fmt.Errorf("%w: set --genesis-doc-hash, or pass --genesis for a local document", errGenesisUnpinned)
+	}
+	return nil
 }
 
 // metaForksKey is where the schedule a chain was started under is persisted, in

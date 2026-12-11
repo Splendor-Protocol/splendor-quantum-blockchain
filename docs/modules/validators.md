@@ -26,7 +26,9 @@ All are `TxCall` to the module router, gated by `validators_v1`
 | `revoke` | an active validator | Withdraws that approval; does not touch an existing registration |
 
 `register` params: `{ "pubkey": "<hex or base64 ML-DSA-65 public key>" }`.
-`approve` / `revoke` params: `{ "address": "SQ:…" }`.
+`approve` / `revoke` params: `{ "address": "SQ:…" }` before `auth_policy_admission_v1`.
+After that fork, the same actions also require `params.proof`; see
+[`auth_policy.md`](auth_policy.md).
 
 ## Admission (`validators_admission_v1`)
 

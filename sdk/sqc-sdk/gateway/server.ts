@@ -48,7 +48,12 @@ export type GatewayConfig = {
   serviceSeed?: string;
   allowCustodialProxy?: boolean;
   apiKey?: string;
-  /** Bypass API key requirement for service-wallet (dev only). Env: ALLOW_INSECURE=1. */
+  /**
+   * Bypass the API key requirement for local development only.
+   * Keyless custody is refused unless the bind address is loopback and
+   * TRUST_PROXY is off. Do not forward or publish that listener.
+   * Env: ALLOW_INSECURE=1.
+   */
   allowInsecure?: boolean;
   corsOrigins?: string[];
   publicHealth?: boolean;
@@ -433,6 +438,11 @@ export function safeEqualString(a: string, b: string): boolean {
   return timingSafeEqual(ba, bb);
 }
 
+function isLoopbackHost(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '0:0:0:0:0:0:0:1';
+}
+
 function configFromEnv(): GatewayConfig {
   const netKey = process.env.SQC_NETWORK || process.env.NETWORK || undefined;
   const net = resolveNetwork(netKey, {
@@ -548,6 +558,21 @@ export async function buildServer(overrides: GatewayConfig = {}): Promise<BuiltG
     );
   }
 
+  // Resolve the listener before any signer is loaded. Keyless custody is a
+  // loopback development mode: a non-loopback bind, or trust in forwarded
+  // client addresses, would let an unauthenticated caller spend the wallet.
+  // Authenticated TLS termination stays valid when GATEWAY_API_KEY is set.
+  const LISTEN_HOST = overrides.host ?? process.env.GATEWAY_HOST ?? '127.0.0.1';
+  const keylessCustody =
+    !API_KEY &&
+    ALLOW_INSECURE &&
+    (MODE === 'service-wallet' || ALLOW_CUSTODIAL_PROXY);
+  if (keylessCustody && (!isLoopbackHost(LISTEN_HOST) || TRUST_PROXY)) {
+    throw new Error(
+      'ALLOW_INSECURE custody requires a loopback bind and TRUST_PROXY off; set GATEWAY_API_KEY before exposing the gateway',
+    );
+  }
+
   const wasmPinOpts = {
     wasmSha256: net.wasmSha256 || undefined,
     execSha256: net.execSha256 || undefined,
@@ -580,6 +605,7 @@ export async function buildServer(overrides: GatewayConfig = {}): Promise<BuiltG
       chainId: net.chainId,
       timeoutMs: net.timeoutMs,
       retries: net.retries,
+      genesisHash: net.genesisHash || undefined,
       ...wasmPinOpts,
     });
     await tmp.init();
@@ -616,6 +642,7 @@ export async function buildServer(overrides: GatewayConfig = {}): Promise<BuiltG
     chainId: net.chainId,
     timeoutMs: net.timeoutMs,
     retries: net.retries,
+    genesisHash: net.genesisHash || undefined,
     ...wasmPinOpts,
   });
   await bridge.init();
@@ -983,7 +1010,7 @@ export async function buildServer(overrides: GatewayConfig = {}): Promise<BuiltG
   const shouldListen = overrides.listen ?? false;
   if (shouldListen) {
     const port = overrides.port ?? env.port ?? net.gatewayPort;
-    const host = overrides.host ?? process.env.GATEWAY_HOST ?? '127.0.0.1';
+    const host = LISTEN_HOST;
     await app.listen({ port, host });
     if (logger) {
       const scheme = https ? 'https' : 'http';
