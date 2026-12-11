@@ -265,31 +265,75 @@ func TestAuthorityBlockAfterCheckpointMustExtendThePin(t *testing.T) {
 	}
 }
 
-// Up to H the historical rules hold, plus one: block H must be the pinned one.
-func TestAuthorityCheckpointBlockMustMatchThePin(t *testing.T) {
+// One checkpoint verdict on every path that can bring block H into a node:
+// apply, crash replay, start-up and snapshot import. The genuine checkpoint
+// passes everywhere; a record pinning another hash, state root or certificate
+// fails everywhere.
+func TestCheckpointVerdictIsTheSameOnEveryPath(t *testing.T) {
 	const h = 4
 	l := newSwitchLab(t, h, mainnetShapedForks(), nil)
-	for _, mutate := range []func(*authority.Spec){
-		func(s *authority.Spec) { s.BlockHash = hex.EncodeToString(l.blocks[h-1].Hash[:]) },
-		func(s *authority.Spec) { s.StateRoot = strings.Repeat("ab", 32) },
-	} {
+	other := strings.Repeat("ab", 32)
+	variants := map[string]func(*authority.Spec){
+		"genuine":     func(*authority.Spec) {},
+		"block hash":  func(s *authority.Spec) { s.BlockHash = other },
+		"state root":  func(s *authority.Spec) { s.StateRoot = other },
+		"certificate": func(s *authority.Spec) { s.VotesHash = other },
+	}
+	snap, err := l.node(h, false).ExportStateSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range variants {
 		spec := l.spec
 		mutate(&spec)
-		wrong, err := authority.Parse(spec)
+		a, err := authority.Parse(spec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		ex, _ := l.freshExecutor()
-		l.install(ex, wrong)
-		if err := ex.ExecuteBlock(l.genesis); err != nil {
-			t.Fatal(err)
+		amended := func(upTo uint64) *Executor {
+			ex, _ := l.freshExecutor()
+			l.install(ex, a)
+			if err := ex.ExecuteBlock(l.genesis); err != nil {
+				t.Fatal(err)
+			}
+			for height := uint64(1); height <= upTo; height++ {
+				if err := ex.ExecuteBlock(l.blocks[height]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return ex
 		}
-		for height := uint64(1); height < h; height++ {
-			if err := ex.ExecuteBlock(l.blocks[height]); err != nil {
-				t.Fatalf("historical block %d: %v", height, err)
+		paths := map[string]func() error{
+			"apply": func() error { return amended(h - 1).ExecuteBlock(l.blocks[h]) },
+			"replay": func() error {
+				ex := amended(h - 1)
+				if err := ex.storeBlock(l.blocks[h]); err != nil {
+					t.Fatal(err)
+				}
+				return ex.ReconcileState()
+			},
+			"restart": func() error {
+				ex := l.node(h, false)
+				l.install(ex, a)
+				return ex.VerifyAuthorityCheckpoint()
+			},
+			"snapshot": func() error {
+				ex, _ := newTestExecutor(t)
+				t.Cleanup(func() { _ = ex.Close() })
+				ex.SetForks(l.sched)
+				l.install(ex, a)
+				return ex.ImportStateSnapshot(snap)
+			},
+		}
+		for path, run := range paths {
+			err := run()
+			if name == "genuine" && err != nil {
+				t.Errorf("%s: genuine checkpoint refused: %v", path, err)
+			}
+			if name != "genuine" && (err == nil || !strings.Contains(err.Error(), "is not the pinned checkpoint")) {
+				t.Errorf("%s: record with another %s: %v", path, name, err)
 			}
 		}
-		wantErr(t, ex.ExecuteBlock(l.blocks[h]), "is not the pinned checkpoint")
 	}
 }
 
@@ -485,6 +529,12 @@ func TestAuthorityRegistryCannotRestoreTheRetiredKey(t *testing.T) {
 	certify(t, next, l.rep)
 	if err := f.ExecuteBlock(next); err != nil {
 		t.Fatalf("replacement block with the registry still listing the retired key: %v", err)
+	}
+	// /status reports the set that judges the head, not the registry's two.
+	hc := f.HeadConsensus()
+	if !hc.QCValid || hc.ValidatorSetSize != 1 || hc.QuorumRequired != 1 || hc.ValidatorSetSource != "authority_amendment" ||
+		len(hc.VotingSet) != 1 || hc.VotingSet[0] != l.rep.addr.String() {
+		t.Fatalf("head consensus with a two-member registry = %+v", hc)
 	}
 }
 

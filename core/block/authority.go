@@ -308,10 +308,7 @@ func (e *Executor) checkAuthorityCheckpoint(b *types.Block) error {
 		return fmt.Errorf("authority amendment %s: block 1 names parent %x, this network's genesis is %x",
 			a.Network, b.Header.PrevHash[:8], a.GenesisHash[:8])
 	case h == a.Height:
-		if b.Hash != a.BlockHash || b.Header.StateRoot != a.StateRoot {
-			return fmt.Errorf("authority amendment %s: block %d (hash %x, state root %x) is not the pinned checkpoint (hash %x, state root %x)",
-				a.Network, h, b.Hash[:8], b.Header.StateRoot[:8], a.BlockHash[:8], a.StateRoot[:8])
-		}
+		return checkpointVerdict(a, b)
 	case h == a.Height+1:
 		return e.requireCheckpointState(a)
 	}
@@ -354,17 +351,27 @@ func (e *Executor) checkSnapshotAuthority(b *types.Block) error {
 		// Peers still below H will reach it; this is worth a retry.
 		return fmt.Errorf("authority amendment %s: snapshot at %d is below the checkpoint %d", a.Network, b.Header.Height, a.Height)
 	}
-	if votes := types.ComputeQCRoot(b.Votes); b.Header.Height == a.Height && b.Hash == a.BlockHash &&
-		b.Header.StateRoot == a.StateRoot && votes != a.VotesHash {
-		return fmt.Errorf("%w: authority amendment %s: the checkpoint block's certificate (%x) is not the pinned one (%x)",
-			ErrSnapshotOutsideCheckpoint, a.Network, votes[:8], a.VotesHash[:8])
+	if err := checkpointVerdict(a, b); err != nil {
+		return fmt.Errorf("%w: a state snapshot is accepted only at the pinned checkpoint; "+
+			"import the checkpoint archive exported at height %d and sync forward from it: %v",
+			ErrSnapshotOutsideCheckpoint, a.Height, err)
 	}
-	if b.Header.Height != a.Height || b.Hash != a.BlockHash || b.Header.StateRoot != a.StateRoot {
-		return fmt.Errorf("%w: authority amendment %s: a state snapshot is accepted only at the pinned checkpoint "+
-			"(height %d, block %x, state root %x); this one is at height %d (block %x, state root %x). "+
-			"Import the checkpoint archive exported at height %d and sync forward from it",
-			ErrSnapshotOutsideCheckpoint, a.Network, a.Height, a.BlockHash[:8], a.StateRoot[:8],
-			b.Header.Height, b.Hash[:8], b.Header.StateRoot[:8], a.Height)
+	return nil
+}
+
+// checkpointVerdict is the one checkpoint check, used on apply, crash replay,
+// start-up and snapshot import or recovery: b is block H, its hash binds its
+// header, and its hash, state root and certificate are the pinned ones. The
+// certificate sits outside the block hash, so it is pinned separately.
+func checkpointVerdict(a *authority.Amendment, b *types.Block) error {
+	if err := b.Validate(); err != nil {
+		return fmt.Errorf("authority amendment %s: checkpoint block %d: %w", a.Network, b.Header.Height, err)
+	}
+	votes := types.ComputeQCRoot(b.Votes)
+	if b.Header.Height != a.Height || b.Hash != a.BlockHash || b.Header.StateRoot != a.StateRoot || votes != a.VotesHash {
+		return fmt.Errorf("authority amendment %s: block %d (hash %x, state root %x, certificate %x) is not the pinned checkpoint "+
+			"%d (hash %x, state root %x, certificate %x)", a.Network, b.Header.Height, b.Hash[:8], b.Header.StateRoot[:8], votes[:8],
+			a.Height, a.BlockHash[:8], a.StateRoot[:8], a.VotesHash[:8])
 	}
 	return nil
 }
@@ -450,12 +457,8 @@ func (e *Executor) VerifyAuthorityCheckpoint() error {
 	if err != nil {
 		return fail("this database holds no block at the checkpoint height (%v); rebuild it from the checkpoint archive", err)
 	}
-	if err := pinned.Validate(); err != nil {
-		return fail("stored checkpoint block is malformed: %v", err)
-	}
-	if pinned.Header.Height != a.Height || pinned.Hash != a.BlockHash || pinned.Header.StateRoot != a.StateRoot {
-		return fail("stored block (hash %x, state root %x) differs from the pin (hash %x, state root %x)",
-			pinned.Hash[:8], pinned.Header.StateRoot[:8], a.BlockHash[:8], a.StateRoot[:8])
+	if err := checkpointVerdict(a, pinned); err != nil {
+		return fail("%v; rebuild this node from the checkpoint archive", err)
 	}
 	if committed := e.state.CommittedView(); committed.HeightKnown && committed.Height == a.Height && committed.Root != a.StateRoot {
 		return fail("committed state at the checkpoint has root %x, the pin is %x", committed.Root[:8], a.StateRoot[:8])

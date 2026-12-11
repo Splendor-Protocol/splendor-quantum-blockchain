@@ -550,12 +550,12 @@ func (j *VoteJournal) CheckAuthority(checkpoint uint64, authorized func(height u
 			"Start once with --clear-vote-journal-at-height %d if this validator never signed at that height",
 			j.path, h, checkpoint, what, h)
 	}
+	// A lock without its body is left alone: an honest node stopped between
+	// writing the lock and the body has one, and the engine holds on it until
+	// the body arrives from peers.
 	if h, _, hash, ok := j.Last(); ok && h > checkpoint {
-		body, has := j.LoadProposal()
-		if !has || body.Header.Height != h || body.Hash != hash {
-			return refuse(h, "whose block body is missing, so its producer cannot be checked")
-		}
-		if !authorized(h, body.Header.ValidatorAddr) {
+		if body, has := j.LoadProposal(); has && body.Header.Height == h && body.Hash == hash &&
+			!authorized(h, body.Header.ValidatorAddr) {
 			return refuse(h, fmt.Sprintf("on a block sealed by %s", body.Header.ValidatorAddr))
 		}
 	}

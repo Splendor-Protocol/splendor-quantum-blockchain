@@ -576,6 +576,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if hc.RegistryKnown {
 		status["validator_set_size"] = hc.ValidatorSetSize
 	}
+	if hc.ValidatorSetSource != "" {
+		status["validator_set_source"] = hc.ValidatorSetSource
+		status["voting_set"] = hc.VotingSet
+	}
 	if len(s.validatorPK) > 0 {
 		if pub, err := qcrypto.PublicKeyFromBytes(s.validatorPK); err == nil {
 			status["local_validator"] = qcrypto.DeriveAddress(pub).String()

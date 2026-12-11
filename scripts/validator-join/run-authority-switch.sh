@@ -9,7 +9,8 @@
 # a deployed network.
 #
 # Usage: scripts/validator-join/run-authority-switch.sh
-# Env:   LAB, PORT_BASE, BLOCK_INTERVAL, H_TARGET, SHAPE (mainnet|hardened), KEEP
+# Env:   LAB, PORT_BASE, BLOCK_INTERVAL, H_TARGET, SHAPE (mainnet|hardened), KEEP,
+#        VOTERS (1, or 4: replacement set B C D E, quorum 3, one voter offline)
 
 set -euo pipefail
 
@@ -25,7 +26,9 @@ SHAPE=${SHAPE:-mainnet}
 WALLET_PASS=${WALLET_PASS:-labpass}
 TREASURY=A
 
-PORT_BASE=$(pick_port_base "$PORT_BASE" 11) ||
+VOTERS=${VOTERS:-1}
+[[ "$VOTERS" == 1 || "$VOTERS" == 4 ]] || { echo "VOTERS must be 1 or 4" >&2; exit 1; }
+PORT_BASE=$(pick_port_base "$PORT_BASE" 13) ||
 	{ echo "no free run of 11 ports from $PORT_BASE" >&2; exit 1; }
 PORT_A=$PORT_BASE
 PORT_B=$((PORT_BASE + 1))
@@ -36,6 +39,7 @@ PORT_R=$((PORT_BASE + 5))
 PORT_J=$((PORT_BASE + 6))
 PORT_K=$((PORT_BASE + 7))
 PORT_P=$((PORT_BASE + 9))
+PORT_C=$((PORT_BASE + 10)); PORT_D=$((PORT_BASE + 11)); PORT_E=$((PORT_BASE + 12))
 url() { echo "http://127.0.0.1:$1"; }
 URL_A=$(url "$PORT_A"); URL_B=$(url "$PORT_B"); URL_F1=$(url "$PORT_F1"); URL_F2=$(url "$PORT_F2")
 URL_X=$(url "$PORT_X"); URL_R=$(url "$PORT_R"); URL_J=$(url "$PORT_J")
@@ -171,7 +175,12 @@ chmod 600 "$LAB/run/wallet.pass"
 (cd "$REPO" && go build -o "$BIN/sqc-wallet" ./cmd/wallet) || die "build sqc-wallet"
 say "chain id: $CHAIN_ID   ports: $PORT_BASE..$((PORT_BASE + 9))   target H about $H_TARGET"
 
-for name in A B; do wallet_new "$name"; done
+EXTRA=()
+((VOTERS == 4)) && EXTRA=(C D E)
+for name in A B "${EXTRA[@]}"; do wallet_new "$name"; done
+REPL="$(wallet_addr B)"; KEYS="\"$(wallet_pubkey B)\""
+for name in "${EXTRA[@]}"; do REPL="$REPL,$(wallet_addr "$name")"; KEYS="$KEYS, \"$(wallet_pubkey "$name")\""; done
+QUORUM=$((VOTERS * 2 / 3 + 1))
 ADDR_A=$(wallet_addr A); PK_A=$(wallet_pubkey A)
 ADDR_B=$(wallet_addr B); PK_B=$(wallet_pubkey B)
 ok "A (genesis key, to be retired) = $ADDR_A"
@@ -248,7 +257,7 @@ write_amendment() {
   "block_hash": "$hash",
   "state_root": "$root",
   "votes_hash": "$H_VOTES",
-  "validators": ["$PK_B"]
+  "validators": [$KEYS]
 }
 EOF
 }
@@ -266,6 +275,7 @@ for u in "$URL_F2" "$URL_B"; do
 done
 ok "the chain is halted at H=$H on every node"
 node_stop A; node_stop F2; node_stop B
+for name in "${EXTRA[@]}"; do cp -R "$LAB/data/F2" "$LAB/data/$name"; done
 
 # ── 3. a wrong or incomplete amendment refuses to start ──────────────────────
 
@@ -278,9 +288,15 @@ ok "mismatched checkpoint: refused"
 
 # ── 4. upgrade and switch ────────────────────────────────────────────────────
 
-step "B and F2 restart at H on the amendment; B seals H+1 alone"
+step "B and F2 restart at H on the amendment; the $VOTERS-member replacement set seals H+1"
+VPEERS=(--peer "$URL_F2" --peer "$URL_B")
+for name in "${EXTRA[@]}"; do VPEERS+=(--peer "$(url "$(eval echo \$PORT_$name)")"); done
 amended F2 "$PORT_F2" "${FOLLOW[@]}" --allow-plaintext-p2p --peer "$URL_B"
-amended B "$PORT_B" --validator "${WALLET_B[@]}" "${FOLLOW[@]}" --peer "$URL_F2"
+amended B "$PORT_B" --validator "${WALLET_B[@]}" "${FOLLOW[@]}" "${VPEERS[@]}"
+for name in "${EXTRA[@]}"; do
+	amended "$name" "$(eval echo \$PORT_$name)" --validator --wallet "$LAB/keys/$name.sqwallet" \
+		--wallet-pass-file "$LAB/run/wallet.pass" "${FOLLOW[@]}" "${VPEERS[@]}"
+done
 H1=$((H + 1))
 
 # ── 5. restart at H+1 ────────────────────────────────────────────────────────
@@ -288,13 +304,21 @@ H1=$((H + 1))
 step "B and F2 stop the moment both hold H+1, and restart there"
 stop_all_at "$H1" B "$URL_B" F2 "$URL_F2"
 B_STOP=$(head_of B); F2_STOP=$(head_of F2)
-((B_STOP == H1 && F2_STOP == H1)) || die "B stopped at $B_STOP, F2 at $F2_STOP, not both at H+1=$H1"
-ok "B sealed H+1=$H1 alone; B stopped at $B_STOP, F2 at $F2_STOP"
-amended B "$PORT_B" --validator "${WALLET_B[@]}" "${FOLLOW[@]}" --peer "$URL_F2"
+# A sole validator stops at exactly H+1; with four, the others carry on meanwhile.
+((B_STOP == H1 && F2_STOP == H1 || VOTERS == 4 && B_STOP >= H1 && F2_STOP >= H1)) ||
+	die "B stopped at $B_STOP, F2 at $F2_STOP, not both at H+1=$H1"
+ok "the replacement set sealed H+1=$H1; B stopped at $B_STOP, F2 at $F2_STOP"
+amended B "$PORT_B" --validator "${WALLET_B[@]}" "${FOLLOW[@]}" "${VPEERS[@]}"
 amended F2 "$PORT_F2" "${FOLLOW[@]}" --allow-plaintext-p2p --peer "$URL_B"
 wait_for 90 "the chain moved past $((B_STOP + 2)) after the restart" height_at_least "$URL_B" $((B_STOP + 2)) ||
 	die "no blocks after restarting at H+1"
 wait_for 60 "F2 follows B" tracks_tip "$URL_F2" "$URL_B" 2 || die "F2 lost the chain"
+if ((VOTERS == 4)); then
+	node_stop E
+	h0=$(status_field "$URL_B" height)
+	wait_for 90 "3 of 4 voters finalize with E offline" height_at_least "$URL_B" $((h0 + 4)) ||
+		die "the set stalled with one voter offline"
+fi
 
 # ── 6. F1 from below H, and A on its old key ─────────────────────────────────
 
@@ -362,9 +386,11 @@ TIP=$(status_field "$URL_B" height)
 for u in "$URL_F1" "$URL_F2" "$URL_A" "$URL_R" "$URL_J"; do
 	wait_for 60 "$u at $TIP" height_at_least "$u" "$TIP" || die "$u fell behind"
 done
-python3 "$REPO/scripts/validator-join/observe.py" --from 1 --to "$TIP" --min-producers 2 --min-votes 1 \
+OBS=(--min-producers 2 --min-votes 1)
+((VOTERS == 4)) && OBS+=(--allow-qc-root-divergence) # several valid certificates per block
+python3 "$REPO/scripts/validator-join/observe.py" --from 1 --to "$TIP" "${OBS[@]}" \
 	"$URL_B" "$URL_F1" "$URL_F2" "$URL_A" "$URL_R" >/dev/null || die "nodes disagree on blocks 1..$TIP"
-python3 "$REPO/scripts/validator-join/observe.py" --from "$H" --to "$TIP" --min-producers 2 --min-votes 1 \
+python3 "$REPO/scripts/validator-join/observe.py" --from "$H" --to "$TIP" "${OBS[@]}" \
 	"$URL_J" "$URL_B" >/dev/null || die "the checkpoint joiner disagrees"
 producer() { jget "$URL_B/block/$1" "'SQ:'+bytes(d['header']['validator_addr']).hex()"; }
 voters() { jget "$URL_B/block/$1" "','.join(sorted({'SQ:'+bytes(v['validator_addr']).hex() for v in d['votes']}))"; }
@@ -372,12 +398,15 @@ for ((h = 1; h <= TIP; h++)); do
 	if ((h <= H)); then
 		[[ "$(producer "$h")" == "$ADDR_A" ]] || die "block $h was not sealed by A"
 	else
-		[[ "$(producer "$h")" == "$ADDR_B" && "$(voters "$h")" == "$ADDR_B" ]] || die "block $h is not B's with B's certificate"
+		[[ ",$REPL," == *",$(producer "$h"),"* ]] || die "block $h was not sealed by the replacement set"
+		IFS=, read -ra vs <<<"$(voters "$h")"
+		((${#vs[@]} >= QUORUM)) || die "block $h carries ${#vs[@]} votes, quorum is $QUORUM"
+		for v in "${vs[@]}"; do [[ ",$REPL," == *",$v,"* ]] || die "block $h has a vote from $v"; done
 	fi
 done
 [[ "$(block_hash_at "$URL_B" "$H")" == "$H_HASH" ]] || die "block H is not the pin"
 [[ "$(hex32 "$URL_B/block/$H1" "d['header']['prev_hash']")" == "$H_HASH" ]] || die "H+1 does not extend the pin"
-ok "blocks 1..$TIP agree on every node: A up to H, B with its own certificate above"
+ok "blocks 1..$TIP agree on every node: A up to H, the $VOTERS-member set with its quorum above"
 for n in A B F1 F2 R J; do
 	if grep -qE "panic|CRITICAL:" "$LAB/logs/$n.log"; then
 		grep -nE "panic|CRITICAL:" "$LAB/logs/$n.log" | tail -3 >&2

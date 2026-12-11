@@ -76,8 +76,8 @@ func TestEngineAppliesTheAuthorityAmendmentPerHeight(t *testing.T) {
 }
 
 // A journal locked above the checkpoint on a block the retired key sealed
-// (a data directory copied from the retired validator) is refused, and so is
-// a lock whose body is missing; the replacement's own lock passes.
+// (a data directory copied from the retired validator) is refused; the
+// replacement's own lock passes, with or without its saved body.
 func TestVoteJournalAboveTheCheckpointMustBeTheReplacementSets(t *testing.T) {
 	const checkpoint = 5
 	set, _ := testSet(t, 2)
@@ -105,7 +105,8 @@ func TestVoteJournalAboveTheCheckpointMustBeTheReplacementSets(t *testing.T) {
 	if err := lockOn(retired, true).CheckAuthority(checkpoint, authorized); err == nil {
 		t.Fatal("a lock on the retired key's block was accepted")
 	}
-	if err := lockOn(replacement, false).CheckAuthority(checkpoint, authorized); err == nil {
-		t.Fatal("a lock whose body is missing was accepted")
+	// An honest node stopped between the lock and its body must restart.
+	if err := lockOn(replacement, false).CheckAuthority(checkpoint, authorized); err != nil {
+		t.Fatalf("a lock whose body is missing: %v", err)
 	}
 }

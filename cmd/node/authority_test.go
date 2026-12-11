@@ -4,12 +4,10 @@ package main
 
 import (
 	"encoding/hex"
-	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/splendor-protocol/splendor-quantum-blockchain/core/authority"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/forks"
@@ -33,29 +31,23 @@ func authorityTestExecutor(t *testing.T) *block.Executor {
 	return ex
 }
 
-func mainnetGenesis(t *testing.T) *[32]byte {
-	t.Helper()
-	for _, s := range authority.Compiled() {
-		if s.Network == "mainnet" {
-			raw, err := hex.DecodeString(s.GenesisHash)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var g [32]byte
-			copy(g[:], raw)
-			return &g
-		}
-	}
-	t.Fatal("no mainnet record")
-	return nil
-}
+var mainnetGenesis = func() *[32]byte {
+	raw, _ := hex.DecodeString("d865193d3bd88fb4446626940e63b5658275342a0153638079cf9e962332a257")
+	var g [32]byte
+	copy(g[:], raw)
+	return &g
+}()
 
-// A mainnet node on a build that still carries the placeholder values must
-// refuse to start, never run without the amendment.
-func TestMainnetRefusesToStartOnPlaceholderAmendment(t *testing.T) {
-	_, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", mainnetGenesis(t), "", nil, "")
-	if !errors.Is(err, authority.ErrIncomplete) {
-		t.Fatalf("mainnet on placeholder values = %v, want ErrIncomplete", err)
+// An ordinary build carries no mainnet record: a mainnet node keeps the
+// historical rules, unless it is configured for the switch, in which case it
+// refuses to start without the complete record.
+func TestOrdinaryBuildRunsMainnetUnlessConfiguredForTheSwitch(t *testing.T) {
+	if a, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", mainnetGenesis, "", nil, ""); err != nil || a != nil {
+		t.Fatalf("ordinary start on mainnet = %v, %v; want the historical rules", a, err)
+	}
+	if _, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", mainnetGenesis, "", nil, "mainnet"); err == nil ||
+		!strings.Contains(err.Error(), "carries no amendment") {
+		t.Fatalf("--authority-network mainnet without the record: %v", err)
 	}
 }
 

@@ -2597,10 +2597,14 @@ type HeadConsensus struct {
 	// Reason names the first check that failed when QCValid is false; empty
 	// when it is true.
 	Reason string `json:"reason,omitempty"`
-	// ValidatorSetSize and ValidatorSetHeight describe the live registry.
-	ValidatorSetSize   int    `json:"validator_set_size"`
-	ValidatorSetHeight uint64 `json:"validator_set_height"`
-	RegistryKnown      bool   `json:"-"`
+	// ValidatorSetSize and ValidatorSetHeight describe the set that judges the
+	// head: the live registry, or above an authority checkpoint the compiled
+	// replacement set, which ValidatorSetSource and VotingSet then name.
+	ValidatorSetSource string   `json:"validator_set_source,omitempty"`
+	VotingSet          []string `json:"voting_set,omitempty"`
+	ValidatorSetSize   int      `json:"validator_set_size"`
+	ValidatorSetHeight uint64   `json:"validator_set_height"`
+	RegistryKnown      bool     `json:"-"`
 	// QCValidatorSetHeight names the parent state used to verify a hardened
 	// head certificate. It is unknown when this node imported a snapshot head.
 	QCValidatorSetHeight *uint64 `json:"qc_validator_set_height,omitempty"`
@@ -2657,6 +2661,10 @@ func (e *Executor) HeadConsensus() HeadConsensus {
 		// against the replacement set, not the registry.
 		hc.QuorumRequired = a.Quorum()
 		hc.ValidatorSetHeight = committed.Height
+		hc.ValidatorSetSize, hc.RegistryKnown, hc.ValidatorSetSource = a.Size(), true, "authority_amendment"
+		for _, m := range a.Members() {
+			hc.VotingSet = append(hc.VotingSet, m.Address.String())
+		}
 		switch {
 		case !committed.HeightKnown || committed.Height != hc.Height || committed.Root != head.Header.StateRoot:
 			hc.Reason = "head state has not committed"

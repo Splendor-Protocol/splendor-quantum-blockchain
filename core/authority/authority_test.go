@@ -155,34 +155,12 @@ func TestResolveSelectsByGenesisThenByKey(t *testing.T) {
 	}
 }
 
-// The compiled mainnet record carries placeholders. A mainnet node on such a
-// build must refuse to start, never run without the amendment; every other
-// chain is untouched by it.
-func TestCompiledMainnetRecordRefusesUntilFilledIn(t *testing.T) {
-	specs := Compiled()
-	var mainnet *Spec
-	for i := range specs {
-		if specs[i].Network == "mainnet" {
-			mainnet = &specs[i]
+// Every compiled record must be complete: a release never ships one that
+// would stop the nodes it matches.
+func TestCompiledRecordsAreComplete(t *testing.T) {
+	for _, s := range Compiled() {
+		if _, err := Parse(s); err != nil {
+			t.Errorf("compiled record %q: %v", s.Network, err)
 		}
-	}
-	if mainnet == nil {
-		t.Fatal("no mainnet record compiled in")
-	}
-	genesis, err := parseHash32("genesis_hash", mainnet.GenesisHash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Resolve(Identity{ChainID: "splendor-quantum-1", GenesisHash: &genesis}, specs); !errors.Is(err, ErrIncomplete) {
-		t.Fatalf("mainnet with placeholder values: %v, want ErrIncomplete", err)
-	}
-	other := [32]byte{1}
-	if a, err := Resolve(Identity{ChainID: "splendor-quantum-1", GenesisHash: &other}, specs); err != nil || a != nil {
-		t.Fatalf("a chain with the mainnet chain id but another genesis: %v, %v", a, err)
-	}
-	// Compiled returns a copy.
-	specs[0].Validators[0] = "changed"
-	if Compiled()[0].Validators[0] == "changed" {
-		t.Fatal("Compiled exposes the registry")
 	}
 }
