@@ -35,6 +35,46 @@ func TestEarlyRoundChangesKeepTheCurrentRoundQuorum(t *testing.T) {
 	}
 }
 
+func TestDistantRoundChangesResynchronizeWithoutUnlocking(t *testing.T) {
+	set, keys := testSet(t, 4)
+	eng := twoPhaseFor(t, set, keys, 0, BFTConfig{})
+	const height = 12
+	eng.SetHeight(height)
+	eng.hasPOL = true
+	eng.polHeight = height
+	eng.polHash = [32]byte{1}
+	send := func(member int, height uint64, round uint32, signedBy int) {
+		t.Helper()
+		rc := &RoundChange{Height: height, Round: round, LockedRound: -1, ValidatorAddr: set[member].Address}
+		if err := rc.Sign(keys[signedBy]); err != nil {
+			t.Fatal(err)
+		}
+		eng.handleRoundChange(rc)
+	}
+	send(1, height, 660, 1)
+	send(1, height, 661, 1)
+	send(2, height+1, 635, 2)
+	send(2, height, 635, 3)
+	if eng.Round() != 0 {
+		t.Fatal("one signer, another height, or an invalid signature advanced the round")
+	}
+	send(2, height, 635, 2)
+	if eng.Round() != 635 || eng.CanPropose() {
+		t.Fatalf("round=%d, can propose=%t; want round 635 without a quorum", eng.Round(), eng.CanPropose())
+	}
+	if !eng.hasPOL || eng.polHeight != height || eng.polHash != ([32]byte{1}) {
+		t.Fatal("catch-up changed the existing lock")
+	}
+	send(3, height, 635, 3)
+	if !eng.CanPropose() || eng.rcQCRound != 635 {
+		t.Fatal("full round-change quorum at the recovered round was not accepted")
+	}
+	eng.SetHeight(height + 1)
+	if len(eng.futureRoundChange) != 0 {
+		t.Fatal("future evidence survived a height change")
+	}
+}
+
 // A signed round-change can advertise any lock round. Only a prevote quorum
 // that VERIFIES for the advertised (height, round, hash) justifies that lock,
 // so a fabricated high round must not out-rank a lower round that really
