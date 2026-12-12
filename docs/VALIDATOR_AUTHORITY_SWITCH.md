@@ -12,8 +12,14 @@ start unless its binary carries that record and its chain matches it.
 Rules: up to H the old rules, and block H must be the pinned block with the
 pinned certificate (one check on apply, replay, restart and snapshot). Above H
 only the new set proposes, votes and certifies, every block needs a certificate,
-H+1 must extend the pinned H, and the old key cannot register, approve or
-revoke. `/status` reports `validator_set_source`, `voting_set` and the quorum.
+H+1 must extend the pinned H, and the old key cannot register. `/status`
+reports `validator_set_source`, `voting_set` and the quorum.
+
+Scope: this is a fixed-set emergency switch. Above H the voters are exactly the
+pinned record. Only replacement validators may approve or revoke registrations,
+and an approval grants no vote: a key votes only once a new record lists it,
+in a later release. Two-key admission and on-chain onboarding are a separate
+governance release (issue #121).
 
 ## Cutover
 
@@ -71,29 +77,6 @@ revoke. `/status` reports `validator_set_source`, `voting_set` and the quorum.
   correct the record and release again. Do not roll back to the old binary: under
   the old rules the old key is accepted again. A valid but unintended public key
   is not caught by any check, hence the possession proof in step 1.
-
-## Membership after cutover (not implemented, decision needed)
-
-A. **Epoch records (recommended).** Each change of the voting set is a new
-   record entry: an activation height Hn and the new set, shipped in a release
-   before Hn. Unlike H, Hn needs no stop: the current set certifies every block
-   up to Hn, and the entry is anchored to the already pinned checkpoint. Pros:
-   small change, every set reviewed before use. Cons: a release and a
-   coordinated roll per change; no on-chain entry. Code: the record holds a
-   list of (height, set) entries and the executor picks the one for a height.
-
-B. **Registry hand-over with set-signed admission.** Above H, approve and revoke
-   need k-of-n signatures of the current set (two-key approval); the registry
-   becomes the voting set once it holds m members admitted after H; the old key
-   stays excluded. Pros: on-chain, no release per change. Cons: largest
-   consensus change (staking admission, set selection, hand-over height), needs
-   its own fork and review. Code: staking module, executor set selection and a
-   new fork.
-
-C. **Hybrid.** The registry handles candidacy and bonds (approve by the
-   current set); a release promotes candidates to voters as in A. Pros: bonds and
-   candidates on-chain, promotion still reviewed. Cons: two mechanisms, still a
-   release per promotion. Code: A plus a staking approval rule.
 
 ## Devnet rehearsal (to run after the go)
 
