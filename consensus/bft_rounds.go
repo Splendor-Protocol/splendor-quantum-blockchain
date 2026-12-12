@@ -731,11 +731,12 @@ func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 	}
 }
 
-// A round fence bounds proposal and vote buffering. A node far behind still
-// needs to hear authenticated round changes: f+1 active validators at or
-// beyond a round imply at least one honest validator has entered it. This only
-// moves the local view. Proposing still requires the full round-change quorum,
-// and the existing POL and durable vote-lock checks still govern voting.
+// A round fence bounds proposal and vote buffering. A lagging node still needs
+// to hear authenticated round changes: f+1 active validators at or beyond a
+// round imply at least one honest validator has entered it. Keep a nearby view
+// that already has a quorum until its timer fires. Proposing at the new round
+// still requires a full round-change quorum. The existing POL and durable
+// vote-lock checks still govern voting.
 func (e *BFTEngine) trackFutureRoundChangeLocked(rc *RoundChange, active []ValidatorInfo) {
 	if e.futureRoundChange == nil {
 		e.futureRoundChange = make(map[qcrypto.Address]*RoundChange)
@@ -755,7 +756,7 @@ func (e *BFTEngine) trackFutureRoundChangeLocked(rc *RoundChange, active []Valid
 	}
 	slices.Sort(rounds)
 	target := rounds[len(rounds)-needed]
-	if target-e.currentRound <= MaxRoundAdvance {
+	if target-e.currentRound <= MaxRoundAdvance && e.rcQCRound == int32(e.currentRound) {
 		return
 	}
 	for _, member := range active {

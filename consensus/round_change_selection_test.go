@@ -75,6 +75,24 @@ func TestDistantRoundChangesResynchronizeWithoutUnlocking(t *testing.T) {
 	}
 }
 
+func TestNearbyRoundChangesResynchronizeWithoutCurrentQuorum(t *testing.T) {
+	set, keys := testSet(t, 4)
+	eng := twoPhaseFor(t, set, keys, 0, BFTConfig{})
+	const height, target = 12, 3
+	eng.SetHeight(height)
+	eng.handleTimeout()
+	for i := 1; i <= 2; i++ {
+		rc := &RoundChange{Height: height, Round: target, LockedRound: -1, ValidatorAddr: set[i].Address}
+		if err := rc.Sign(keys[i]); err != nil {
+			t.Fatal(err)
+		}
+		eng.handleRoundChange(rc)
+	}
+	if eng.Round() != target || !eng.CanPropose() {
+		t.Fatalf("nearby peers could not restore a quorum: round %d, quorum round %d", eng.Round(), eng.rcQCRound)
+	}
+}
+
 // A signed round-change can advertise any lock round. Only a prevote quorum
 // that VERIFIES for the advertised (height, round, hash) justifies that lock,
 // so a fabricated high round must not out-rank a lower round that really
