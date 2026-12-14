@@ -313,8 +313,8 @@ type BFTEngine struct {
 
 	voteTimeout  time.Duration
 	roundTimeout time.Duration
-	// proposalWait is added to roundTimeout while the engine waits for a
-	// REMOTE leader's first proposal at a view. A leader proposes on its own
+	// proposalWait is added to roundTimeout while the engine waits for the
+	// leader's first proposal at a view. A leader proposes on its own
 	// block-interval tick after it has applied the previous block, so the
 	// wait for its proposal is one interval longer than the wait for votes on
 	// a proposal that already exists. MultiValidator sets it to the block
@@ -738,15 +738,14 @@ func (e *BFTEngine) isMember() bool {
 
 // Run drives proposals, votes, timeouts, and commits until ctx is cancelled.
 //
-// The round timer is armed only while the engine is waiting on a peer: for
-// votes on a proposal it holds open, or for a remote leader's proposal at the
-// current view. It is disarmed by a commit and never fires for a view the
-// engine has already left. It used to run continuously — armed at start and
-// reset to the full round timeout after every proposal, committed or not — so
-// a sole validator whose block apply took longer than the timeout logged a
-// "round timeout, view change" on a height it had already sealed, and a
-// leader whose commit arrived by vote saw the stale deadline fire the moment
-// the apply returned.
+// The round timer is armed only while a set of two or more has work open: votes
+// on a proposal, or the leader's proposal at the current view. It is disarmed
+// by a commit and never fires for a view the engine has already left. It used
+// to run continuously — armed at start and reset to the full round timeout
+// after every proposal, committed or not — so a sole validator whose block
+// apply took longer than the timeout logged a "round timeout, view change" on a
+// height it had already sealed, and a leader whose commit arrived by vote saw
+// the stale deadline fire the moment the apply returned.
 func (e *BFTEngine) Run(ctx context.Context) error {
 	log.Info().Str("addr", e.localAddr.String()).Msg("BFT: multi-validator engine starting")
 	e.stateMu.Lock()
@@ -829,10 +828,13 @@ func (rt *roundTimer) disarm() {
 // for at its current view:
 //
 //   - a proposal held open, waiting for a quorum: roundTimeout;
-//   - no proposal, with a remote leader or a local leader waiting for a
-//     round-change quorum: roundTimeout + proposalWait;
-//   - anything else — a sole validator, a height just committed, a view this
-//     node leads itself: no timer at all.
+//   - no proposal yet at a view of two or more members, whoever leads it:
+//     roundTimeout + proposalWait;
+//   - a sole validator with no open proposal: no timer at all.
+//
+// The leader's own view is timed too: it may be holding its proposal (not
+// synced, --vote-only, missing the body it is locked to), and two-phase rounds
+// need its round-change to reach the next leader.
 //
 // A deadline belongs to a view. Once armed it is left alone until the view
 // changes, except that a NEWLY adopted proposal at the same view renews it:
@@ -848,16 +850,13 @@ func (e *BFTEngine) syncRoundTimer(rt *roundTimer, renew bool) {
 	e.stateMu.Lock()
 	h, r := e.currentHeight, e.currentRound
 	open := e.voteSet != nil && e.proposal != nil
-	waitingForRoundChange := r > 0 && e.roundsV1(h) && e.rcQCRound != int32(r)
 	e.stateMu.Unlock()
 
 	var wait time.Duration
 	switch {
 	case open:
 		wait = e.roundTimeout
-	case e.awaitingRemoteLeader(h, r):
-		wait = e.roundTimeout + e.proposalWait
-	case waitingForRoundChange && e.activeCount() > 1:
+	case e.activeCount() > 1:
 		wait = e.roundTimeout + e.proposalWait
 	default:
 		rt.disarm()
@@ -867,16 +866,6 @@ func (e *BFTEngine) syncRoundTimer(rt *roundTimer, renew bool) {
 		return
 	}
 	rt.arm(wait, h, r)
-}
-
-// awaitingRemoteLeader reports whether the engine, holding no proposal at
-// (height, round), is waiting for another member to propose there.
-func (e *BFTEngine) awaitingRemoteLeader(height uint64, round uint32) bool {
-	if e.activeCount() <= 1 {
-		return false
-	}
-	leader, ok := e.LeaderAddress(height, round)
-	return ok && leader != e.localAddr
 }
 
 // expireRound is the timer firing for view (height, round). The view change
