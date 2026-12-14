@@ -310,8 +310,9 @@ func (b *Broadcaster) sendBlock(peerURL string, blockData []byte) error {
 	return nil
 }
 
-// BroadcastSealed pushes a sealed write-plane payload (vote, proposal, …) to peers.
-func (b *Broadcaster) BroadcastSealed(kind string, data []byte) {
+// BroadcastSealed pushes sealed write-plane payloads (vote, proposal, …) to
+// peers: to each peer one after the other, up to its first failure.
+func (b *Broadcaster) BroadcastSealed(kind string, payloads ...[]byte) {
 	b.mu.RLock()
 	peers := make([]string, 0, len(b.peers))
 	for peer := range b.peers {
@@ -320,8 +321,11 @@ func (b *Broadcaster) BroadcastSealed(kind string, data []byte) {
 	b.mu.RUnlock()
 	for _, peer := range peers {
 		go func(peerURL string) {
-			if err := b.identities.SendSealed(peerURL, "", kind, data); err != nil {
-				log.Debug().Err(err).Str("peer", peerURL).Str("kind", kind).Msg("sealed push failed")
+			for _, data := range payloads {
+				if err := b.identities.SendSealed(peerURL, "", kind, data); err != nil {
+					log.Debug().Err(err).Str("peer", peerURL).Str("kind", kind).Msg("sealed push failed")
+					return
+				}
 			}
 		}(peer)
 	}
