@@ -125,7 +125,7 @@ func newRelayNode(t *testing.T, peers ...string) *relayNode {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { sdb.Close() })
+	t.Cleanup(func() { _ = sdb.Close() })
 	pub, priv, err := qcrypto.GenerateKeypair()
 	if err != nil {
 		t.Fatal(err)
@@ -330,7 +330,7 @@ func newSealingNode(t *testing.T, sdb *state.StateDB) *sealingNode {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ex.Close(); receipts.Close() })
+	t.Cleanup(func() { _, _ = ex.Close(), receipts.Close() })
 	ex.WithTxIndex(receipts)
 	return &sealingNode{sdb: sdb, executor: ex, receipts: receipts}
 }
@@ -347,7 +347,7 @@ func TestForwardedTransactionKeepsReceiptAndNonceAcrossASignerRestart(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { sdb.Close() })
+	t.Cleanup(func() { _ = sdb.Close() })
 	funded, err := client.sdb.CommittedAccount(client.from)
 	if err != nil {
 		t.Fatal(err)
