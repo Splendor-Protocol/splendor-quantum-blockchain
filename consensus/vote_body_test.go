@@ -2,8 +2,10 @@ package consensus
 
 import (
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
@@ -159,5 +161,78 @@ func TestRefusedVoteKeepsTheLockedBody(t *testing.T) {
 	}
 	if got, ok := j.LoadProposal(); !ok || got.Hash != next.Hash {
 		t.Fatal("the new lock has no body")
+	}
+}
+
+// While only the lock write fails, every round brings another block. None of
+// them is locked, so none of their bodies may stay behind.
+func TestFailedLocksLeaveNoBodiesBehind(t *testing.T) {
+	set, keys := testSet(t, 1)
+	path := filepath.Join(t.TempDir(), "vote-journal.json")
+	j, err := OpenVoteJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := engineFor(t, set, keys, 0, BFTConfig{VoteJournal: j})
+	allow := blockWrites(t, path+".tmp")
+	for round := uint32(0); round < 3; round++ {
+		if _, err := eng.castVote(proposalAt(t, set, keys, 5, round, int64(round)+1).Block, round); err == nil {
+			t.Fatal("voted without recording the lock")
+		}
+	}
+	if left, _ := filepath.Glob(path + ".proposal*"); len(left) != 0 {
+		t.Fatalf("bodies left on disk: %v", left)
+	}
+
+	// A lock write can also reach the disk and still report an error. Then the
+	// block is locked after a restart, so its body has to stay.
+	allow()
+	body := proposalAt(t, set, keys, 5, 3, 4).Block
+	err = j.lockBody(body, func() error {
+		if err := j.write(&journalEntry{Height: 5, Round: 3, BlockHash: hex.EncodeToString(body.Hash[:])}); err != nil {
+			t.Fatal(err)
+		}
+		return errors.New("directory not synced")
+	})
+	if err == nil {
+		t.Fatal("the failed lock was not reported")
+	}
+	if j, err = OpenVoteJournal(path); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := j.LoadProposal(); !ok || got.Hash != body.Hash {
+		t.Fatal("the restarted validator is locked on a block it no longer has")
+	}
+}
+
+// Only files this journal wrote are cleaned up, never a copy made by hand.
+func TestCleanupKeepsFilesItDidNotWrite(t *testing.T) {
+	set, keys := testSet(t, 1)
+	path := filepath.Join(t.TempDir(), "vote-journal.json")
+	j, err := OpenVoteJournal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := engineFor(t, set, keys, 0, BFTConfig{VoteJournal: j})
+	body := proposalAt(t, set, keys, 5, 0, 1).Block
+	ours := j.stagedPath(strings.Repeat("ab", 32))
+	mine := []string{path + ".proposal.bak", j.stagedPath(hex.EncodeToString(body.Hash[:])) + ".bak"}
+	for _, file := range append([]string{ours, ours + ".tmp"}, mine...) {
+		if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := eng.castVote(body, 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range mine {
+		if _, err := os.Stat(file); err != nil {
+			t.Errorf("removed a file it did not write: %v", err)
+		}
+	}
+	for _, file := range []string{ours, ours + ".tmp"} {
+		if _, err := os.Stat(file); err == nil {
+			t.Errorf("left %s behind", filepath.Base(file))
+		}
 	}
 }

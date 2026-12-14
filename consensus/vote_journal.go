@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sync"
 	"time"
 
@@ -469,17 +470,33 @@ func (j *VoteJournal) stagedPath(hashHex string) string { return j.proposalPath(
 // lockBody writes b under its own hash and only then records the lock, so a
 // lock found after a crash always has its body: a sole validator locked on a
 // block it no longer has can never finish that height. A body that cannot be
-// written therefore holds the vote back. When the lock fails, the staged body
-// stays, because it may be the only copy of the block this node is locked on.
+// written therefore holds the vote back. When the lock fails, the body goes
+// too, unless this node may be locked on that block all the same.
 func (j *VoteJournal) lockBody(b *types.Block, record func() error) error {
 	raw, err := json.Marshal(b)
 	if err != nil {
 		return err
 	}
-	if err := persist.WriteFileAtomic(j.stagedPath(hex.EncodeToString(b.Hash[:])), raw, 0o600); err != nil {
+	hash := hex.EncodeToString(b.Hash[:])
+	if err := persist.WriteFileAtomic(j.stagedPath(hash), raw, 0o600); err != nil {
 		return fmt.Errorf("vote journal: save the block before locking on it: %w", err)
 	}
-	return record()
+	err = record()
+	if err != nil && !j.mayBeLockedOn(hash) {
+		_ = os.Remove(j.stagedPath(hash))
+	}
+	return err
+}
+
+// mayBeLockedOn asks the lock file, not j.last: a write that failed after its
+// rename has left a lock there, and a restart would find it.
+func (j *VoteJournal) mayBeLockedOn(hash string) bool {
+	raw, err := os.ReadFile(j.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	var e journalEntry
+	return err != nil || json.Unmarshal(raw, &e) != nil || e.BlockHash == hash
 }
 
 // promoteStaged moves the locked block's staged body to proposalPath and
@@ -500,10 +517,15 @@ func (j *VoteJournal) promoteStaged() (bool, error) {
 	return promoted, nil
 }
 
+// stagedName matches what lockBody writes, and nothing an operator put there.
+var stagedName = regexp.MustCompile(`\.proposal\.[0-9a-f]{64}(\.tmp)?$`)
+
 func (j *VoteJournal) removeStaged() {
-	staged, _ := filepath.Glob(j.proposalPath() + ".*")
-	for _, path := range staged {
-		_ = os.Remove(path)
+	files, _ := filepath.Glob(j.proposalPath() + ".*")
+	for _, path := range files {
+		if stagedName.MatchString(path) {
+			_ = os.Remove(path)
+		}
 	}
 }
 
@@ -555,6 +577,7 @@ func (j *VoteJournal) LoadProposal() (*types.Block, bool) {
 
 func (j *VoteJournal) removeProposalFile() {
 	_ = os.Remove(j.proposalPath())
+	_ = os.Remove(j.proposalPath() + ".tmp")
 	j.removeStaged()
 	j.clearPrevoteLocked()
 	j.clearPOLLocked()
