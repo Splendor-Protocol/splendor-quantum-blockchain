@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
+	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/persist"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
@@ -597,4 +598,27 @@ func (j *VoteJournal) clearPOLLocked() {
 	_ = os.Remove(j.polPath())
 	_ = os.Remove(j.polPath() + ".tmp")
 	j.cert = nil
+}
+
+// CheckAuthority refuses a journal whose lock, at a height the validator
+// authority amendment governs, is on a block the replacement set did not seal.
+// The journal records no signer, and one copied with the retired validator's
+// data directory can hold that key's own block: the replacement would restore
+// the lock as its own and stall on a block no node accepts. A lock without its
+// body is left alone (the engine holds on it until peers supply the body), and
+// a proof-of-lock is verified against the set when the engine restores it.
+func (j *VoteJournal) CheckAuthority(keyAt func(height uint64, addr qcrypto.Address) (key []byte, governed bool)) error {
+	h, _, _, _ := j.Last()
+	body, ok := j.LoadProposal()
+	if !ok {
+		return nil
+	}
+	key, governed := keyAt(h, body.Header.ValidatorAddr)
+	if !governed || len(key) > 0 && body.Validate() == nil && body.VerifySignature(key) == nil {
+		return nil
+	}
+	return fmt.Errorf("vote journal %s holds a lock at height %d, above the authority checkpoint, on a block not sealed by "+
+		"the replacement set (producer %s): it was written under another validator key. "+
+		"Start once with --clear-vote-journal-at-height %d if this validator never signed at that height",
+		j.path, h, body.Header.ValidatorAddr, h)
 }

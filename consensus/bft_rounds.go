@@ -268,7 +268,7 @@ func (e *BFTEngine) proposalRoundTwoPhase(p *pendingProposal) (uint32, error) {
 		return 0, fmt.Errorf("envelope leader %s is not scheduled for height %d round %d",
 			env.LeaderAddr, env.Height, env.Round)
 	}
-	pk := e.findValidatorPubKey(env.LeaderAddr)
+	pk := e.keyAt(env.Height, env.LeaderAddr)
 	if pk == nil {
 		return 0, fmt.Errorf("envelope leader %s is not in this node's validator set", env.LeaderAddr)
 	}
@@ -288,7 +288,7 @@ func (e *BFTEngine) proposalRoundTwoPhase(p *pendingProposal) (uint32, error) {
 
 func (e *BFTEngine) admitRemoteValue(p *pendingProposal, round uint32) error {
 	b := p.block
-	pk := e.findValidatorPubKey(b.Header.ValidatorAddr)
+	pk := e.keyAt(b.Header.Height, b.Header.ValidatorAddr)
 	if pk == nil {
 		return fmt.Errorf("no key for the original producer %s", b.Header.ValidatorAddr)
 	}
@@ -325,7 +325,7 @@ func (e *BFTEngine) verifyPOL(height uint64, round uint32, hash [32]byte, votes 
 		if v == nil || v.Kind != types.VoteKindPrevote || v.Height != height || v.Round != round || v.BlockHash != hash {
 			return false
 		}
-		pk := e.findValidatorPubKey(v.ValidatorAddr)
+		pk := e.keyAt(v.Height, v.ValidatorAddr)
 		if pk == nil || v.Verify(pk) != nil {
 			return false
 		}
@@ -438,7 +438,7 @@ func (e *BFTEngine) onPrevoteQuorum(b *types.Block, round uint32) {
 }
 
 func (e *BFTEngine) handleVoteTwoPhase(vote *Vote) {
-	pubKey := e.findValidatorPubKey(vote.ValidatorAddr)
+	pubKey := e.keyAt(vote.Height, vote.ValidatorAddr)
 	if pubKey == nil {
 		log.Warn().Str("from", vote.ValidatorAddr.String()).Msg("BFT: vote from unknown validator")
 		return
@@ -718,15 +718,10 @@ func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 	}
 	e.validatorsMu.RLock()
 	active := e.activeLocked()
-	var pk []byte
-	for _, member := range active {
-		if member.Address == rc.ValidatorAddr {
-			pk = member.PublicKey
-			break
-		}
-	}
 	e.validatorsMu.RUnlock()
-	if pk == nil {
+	sender := func(v ValidatorInfo) bool { return v.Address == rc.ValidatorAddr }
+	pk := e.keyAt(rc.Height, rc.ValidatorAddr)
+	if pk == nil || !slices.ContainsFunc(active, sender) {
 		return
 	}
 	if err := rc.Verify(pk); err != nil {
@@ -814,7 +809,7 @@ func (e *BFTEngine) restorePOLOnceLocked(height uint64) {
 	e.polHash = hash
 	e.polVotes = votes
 	if body != nil && body.Header.Height == h && body.Hash == hash && body.Validate() == nil {
-		if key := e.findValidatorPubKey(body.Header.ValidatorAddr); key != nil && body.VerifySignature(key) == nil {
+		if key := e.keyAt(body.Header.Height, body.Header.ValidatorAddr); key != nil && body.VerifySignature(key) == nil {
 			if !e.hasVoted || e.votedHeight != h || e.votedRound <= r {
 				e.lockedProposal = body
 			}

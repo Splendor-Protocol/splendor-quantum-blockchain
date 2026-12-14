@@ -46,6 +46,9 @@ type PeerPool struct {
 	peers   map[string]*PeerInfo // addr → info
 	maxSize int
 
+	// refused holds peers whose reported heights are ignored until the time stored.
+	refused map[string]time.Time
+
 	// self is this node's own announced address (excluded from outbound connections)
 	self string
 
@@ -60,6 +63,7 @@ func NewPeerPool(self string, maxSize int) *PeerPool {
 	}
 	return &PeerPool{
 		peers:   make(map[string]*PeerInfo),
+		refused: make(map[string]time.Time),
 		maxSize: maxSize,
 		self:    self,
 		client: &http.Client{
@@ -103,7 +107,7 @@ func (p *PeerPool) Add(info *PeerInfo) {
 	if existing, ok := p.peers[addr]; ok {
 		// Update existing peer info
 		existing.LastSeen = info.LastSeen
-		if info.Height > existing.Height {
+		if info.Height > existing.Height && !p.isRefusedLocked(addr) {
 			existing.Height = info.Height
 		}
 		if info.Version != "" {
@@ -113,6 +117,9 @@ func (p *PeerPool) Add(info *PeerInfo) {
 	}
 	cp := *info
 	cp.Addr = addr
+	if p.isRefusedLocked(addr) {
+		cp.Height = 0
+	}
 	p.peers[addr] = &cp
 	log.Debug().Str("peer", addr).Msg("peer added to pool")
 }
@@ -353,12 +360,26 @@ func (p *PeerPool) UpdatePeerHeight(addr string, height uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if info, ok := p.peers[addr]; ok {
-		if height > info.Height {
+		if height > info.Height && !p.isRefusedLocked(addr) {
 			info.Height = height
 		}
 		info.LastSeen = time.Now().Unix()
 	}
 }
+
+// Refuse forgets addr's height, which belongs to a chain this node rejects, and
+// ignores the ones it reports for hold. Forgetting it matters after the hold: a
+// peer that was stopped or rebuilt on a shorter chain never corrects it.
+func (p *PeerPool) Refuse(addr string, hold time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.refused[addr] = time.Now().Add(hold)
+	if info, ok := p.peers[addr]; ok {
+		info.Height = 0
+	}
+}
+
+func (p *PeerPool) isRefusedLocked(addr string) bool { return time.Now().Before(p.refused[addr]) }
 
 // BestPeerHeight returns the maximum known chain height among all peers.
 // Useful for detecting whether this node is behind.
