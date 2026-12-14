@@ -365,6 +365,7 @@ type BFTEngine struct {
 	// re-verified once per height rather than on every lockAt.
 	polRestoredHeight uint64
 	rcByRound         map[uint32]map[qcrypto.Address]*RoundChange
+	rcReached         map[qcrypto.Address]uint32
 	rcQCRound         int32
 	// rcValue* is the safe value selected from the current round-change quorum:
 	// the one with the highest locked round, plus its certificate. A leader must

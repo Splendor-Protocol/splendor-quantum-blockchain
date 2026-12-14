@@ -512,15 +512,24 @@ func (e *BFTEngine) quorumReachedRoundLocked() bool {
 	if e.currentRound == 0 || e.proposal != nil {
 		return true // nothing to wait for, or the round's leader had its quorum
 	}
-	reached := make(map[qcrypto.Address]struct{})
-	for round, byAddr := range e.rcByRound {
+	n := 0
+	for _, round := range e.rcReached {
 		if round >= e.currentRound {
-			for addr := range byAddr {
-				reached[addr] = struct{}{}
-			}
+			n++
 		}
 	}
-	return len(reached) >= (e.activeCount()*2)/3+1
+	return n >= (e.activeCount()*2)/3+1
+}
+
+// noteRoundReachedLocked keeps the highest round each member has announced at
+// this height, also one too far ahead to act on.
+func (e *BFTEngine) noteRoundReachedLocked(rc *RoundChange) {
+	if e.rcReached == nil {
+		e.rcReached = make(map[qcrypto.Address]uint32)
+	}
+	if rc.Round > e.rcReached[rc.ValidatorAddr] {
+		e.rcReached[rc.ValidatorAddr] = rc.Round
+	}
 }
 
 func (e *BFTEngine) viewChangeTwoPhaseLocked() bool {
@@ -548,6 +557,7 @@ func (e *BFTEngine) broadcastLocalRoundChangeLocked() {
 		log.Error().Err(err).Msg("BFT: failed to sign round-change")
 		return
 	}
+	e.noteRoundReachedLocked(rc)
 	e.addRoundChangeLocked(rc)
 	if e.broadcastRC != nil {
 		e.broadcastRC(rc)
@@ -580,6 +590,7 @@ func (e *BFTEngine) signRoundChange(height uint64, round uint32) (*RoundChange, 
 
 func (e *BFTEngine) clearRoundChangeLocked() {
 	e.rcByRound = make(map[uint32]map[qcrypto.Address]*RoundChange)
+	e.rcReached = nil
 	e.resetRoundChangeSelectionLocked()
 }
 
@@ -719,6 +730,7 @@ func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 	if rc.Height != e.currentHeight {
 		return
 	}
+	e.noteRoundReachedLocked(rc)
 	if rc.Round < e.currentRound || rc.Round > e.currentRound+MaxRoundAdvance {
 		return
 	}

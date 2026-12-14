@@ -83,3 +83,35 @@ func TestValidatorsThatStartApartMeetAtARound(t *testing.T) {
 		run(3)
 	})
 }
+
+// A validator that restarts at round 0 while the others are far ahead climbs
+// after them. Their round-changes are too far ahead to act on, but they still
+// say that a quorum has passed the rounds in between.
+func TestRestartedValidatorClimbsToAFarRound(t *testing.T) {
+	set, keys := testSet(t, 4)
+	sent := 0
+	eng := twoPhaseFor(t, set, keys, 0, BFTConfig{BroadcastRoundChange: func(*RoundChange) { sent++ }})
+	eng.SetHeight(1)
+	if !eng.expireRound(1, 0) || eng.expireRound(1, 1) {
+		t.Fatalf("alone: at round %d, want to leave round 0 and wait at round 1", eng.Round())
+	}
+	if sent != 2 {
+		t.Fatalf("%d round-changes sent, want one on entering round 1 and one again while waiting", sent)
+	}
+	for _, other := range []int{1, 3} {
+		rc := &RoundChange{Height: 1, Round: 2 * MaxRoundAdvance, LockedRound: -1, ValidatorAddr: set[other].Address, Timestamp: 1}
+		if err := rc.Sign(keys[other]); err != nil {
+			t.Fatal(err)
+		}
+		eng.handleRoundChange(rc)
+	}
+	for r := uint32(1); r < 2*MaxRoundAdvance; r++ {
+		if !eng.expireRound(1, r) {
+			t.Fatalf("stuck at round %d with two others at round %d", r, 2*MaxRoundAdvance)
+		}
+	}
+	eng.SetHeight(2)
+	if !eng.expireRound(2, 0) || eng.expireRound(2, 1) {
+		t.Fatal("round-changes of height 1 counted at height 2")
+	}
+}
