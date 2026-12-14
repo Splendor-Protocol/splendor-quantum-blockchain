@@ -1283,7 +1283,7 @@ func runNode(cmd *cobra.Command, args []string) error {
 		return nodeReadyStatus(executor, stateDB, syncer, stateSyncPending.Load(), bftEngine)
 	}
 
-	relay := newTxRelay(pool, flagIsValidator, func(txs ...[]byte) { broadcaster.BroadcastSealed(network.KindTx, txs...) })
+	relay := newTxRelay(pool, broadcaster, flagIsValidator)
 	go relay.run(ctx)
 
 	// Core RPC server (handles /tx/submit, /block/*, /balance/*, /status, etc.)

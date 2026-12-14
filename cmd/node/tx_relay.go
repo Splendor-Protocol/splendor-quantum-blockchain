@@ -10,13 +10,14 @@ import (
 
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/mempool"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
+	"github.com/splendor-protocol/splendor-quantum-blockchain/network"
 )
 
 const (
 	relayTick  = 2 * time.Second  // how often the pool is checked
 	relayAgain = 5 * time.Second  // a transaction still pending is sent again after this long
 	relayFor   = 10 * time.Minute // and given up after this long
-	relayBatch = 256              // transactions sent again in one go
+	relayBatch = 128              // transactions sent again in one go
 )
 
 // txRelay passes the transactions clients submit to this node on to its peers,
@@ -28,7 +29,8 @@ const (
 // A validator sends once: it puts what its own pool holds into a block itself.
 type txRelay struct {
 	pool *mempool.Mempool
-	send func(txs ...[]byte) // to every peer
+	send func(tx []byte)    // to every peer, without waiting
+	push func(txs [][]byte) // to every peer, until done or out of time
 
 	mu      sync.Mutex
 	waiting map[[32]byte]relayed // nil on a validator
@@ -36,8 +38,12 @@ type txRelay struct {
 
 type relayed struct{ first, last time.Time }
 
-func newTxRelay(pool *mempool.Mempool, validator bool, send func(txs ...[]byte)) *txRelay {
-	r := &txRelay{pool: pool, send: send}
+func newTxRelay(pool *mempool.Mempool, b *network.Broadcaster, validator bool) *txRelay {
+	r := &txRelay{
+		pool: pool,
+		send: func(tx []byte) { b.BroadcastSealed(network.KindTx, tx) },
+		push: func(txs [][]byte) { b.PushSealed(network.KindTx, txs, relayAgain) },
+	}
 	if !validator {
 		r.waiting = make(map[[32]byte]relayed)
 	}
@@ -80,7 +86,8 @@ func (r *txRelay) run(ctx context.Context) {
 }
 
 // tick forgets what the chain has passed, which nothing else does on a node
-// without a validator, and sends the rest again.
+// without a validator, and sends the rest again. It waits for that to end, so
+// there is never more than one batch on its way to a peer.
 func (r *txRelay) tick(now time.Time) {
 	r.pool.PruneStale()
 	var again [][]byte
@@ -106,6 +113,6 @@ func (r *txRelay) tick(now time.Time) {
 	r.mu.Unlock()
 	if len(again) > 0 {
 		log.Warn().Int("transactions", len(again)).Msg("relay: not in a block yet, sent to the peers again")
-		r.send(again...)
+		r.push(again)
 	}
 }
