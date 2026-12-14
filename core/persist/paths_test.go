@@ -56,8 +56,8 @@ func TestDurablePathsUseHelper(t *testing.T) {
 	}
 }
 
-// Snapshot marker/staging already dirsync; C3 must not rewrite that path.
-func TestSnapshotMarkerDirsyncUnchanged(t *testing.T) {
+// Snapshot marker and staging creation and cleanup each flush the directory.
+func TestSnapshotMarkerAndStagingSyncDir(t *testing.T) {
 	root := filepath.Join("..", "..")
 	b, err := os.ReadFile(filepath.Join(root, "core", "block", "state_snapshot.go"))
 	if err != nil {
@@ -65,13 +65,14 @@ func TestSnapshotMarkerDirsyncUnchanged(t *testing.T) {
 	}
 	src := string(b)
 	for _, want := range []string{
-		"func syncDir(dir string) error",
-		"if err := syncDir(filepath.Dir(path)); err != nil {",
 		"writeSnapshotMarker",
 		"writeSnapshotStaging",
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("snapshot marker/staging dirsync changed: missing %q", want)
 		}
+	}
+	if n := strings.Count(src, "if err := persist.SyncDir(filepath.Dir(path)); err != nil {"); n != 4 {
+		t.Errorf("snapshot marker/staging directory flush count = %d, want 4", n)
 	}
 }
