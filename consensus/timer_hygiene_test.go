@@ -90,9 +90,8 @@ func TestCommitByVoteDropsTheRoundDeadline(t *testing.T) {
 		},
 		OnViewChange: func(uint64, uint32) { viewChanges.Add(1) },
 	})
-	// Height 2: set[2] leads round 0. Height 3 gets a deadline of its own, far
-	// beyond this test, so a view change can only come from height 2's.
-	eng.proposalWait = time.Hour
+	// Height 2: set[2] leads round 0. Height 3: set[0], this node, leads, so
+	// after the commit nothing is awaited from anyone.
 	eng.SetHeight(2)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -175,7 +174,7 @@ func TestRoundTimerFollowsWhatTheEngineWaitsFor(t *testing.T) {
 
 	// Three members and a remote leader: waiting for its proposal, for the
 	// round timeout plus the interval it proposes on; the same view asked
-	// again keeps its deadline; a view this node leads is timed the same way.
+	// again keeps its deadline; a view this node leads waits for nobody.
 	set, keys := testSet(t, 3)
 	eng = engineFor(t, set, keys, 0, BFTConfig{RoundTimeout: time.Hour})
 	eng.proposalWait = time.Minute
@@ -196,11 +195,8 @@ func TestRoundTimerFollowsWhatTheEngineWaitsFor(t *testing.T) {
 	}
 	eng.SetHeight(3) // set[0], this node, leads round 0
 	eng.syncRoundTimer(rt2, false)
-	if !rt2.armed || rt2.height != 3 || rt2.round != 0 {
-		t.Fatalf("leading and holding the proposal: armed=%v for %d/%d, want 3/0", rt2.armed, rt2.height, rt2.round)
-	}
-	if left := time.Until(rt2.deadline); left < time.Hour+30*time.Second {
-		t.Fatalf("this node's own proposal is allowed %v, want roundTimeout+proposalWait", left)
+	if rt2.armed {
+		t.Fatal("armed while this node leads the view and has proposed nothing")
 	}
 
 	// An open proposal: the round timeout, renewed only by a rebroadcast at

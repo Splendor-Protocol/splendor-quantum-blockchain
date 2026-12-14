@@ -3,6 +3,8 @@ package consensus
 import (
 	"bytes"
 	"fmt"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -512,33 +514,19 @@ func (e *BFTEngine) quorumReachedRoundLocked() bool {
 	if e.currentRound == 0 || e.proposal != nil {
 		return true // nothing to wait for, or the round's leader had its quorum
 	}
-	n := 0
-	for _, round := range e.rcReached {
-		if round >= e.currentRound {
+	here := e.rcByRound[e.currentRound]
+	n := len(here)
+	for addr, rc := range e.futureRoundChange {
+		if here[addr] == nil && rc.Round >= e.currentRound {
 			n++
 		}
 	}
 	return n >= (e.activeCount()*2)/3+1
 }
 
-// noteRoundReachedLocked keeps the highest round each member has announced at
-// this height, also one too far ahead to act on.
-func (e *BFTEngine) noteRoundReachedLocked(rc *RoundChange) {
-	if e.rcReached == nil {
-		e.rcReached = make(map[qcrypto.Address]uint32)
-	}
-	if rc.Round > e.rcReached[rc.ValidatorAddr] {
-		e.rcReached[rc.ValidatorAddr] = rc.Round
-	}
-}
-
 func (e *BFTEngine) viewChangeTwoPhaseLocked() bool {
-	e.enterTwoPhaseRoundLocked(e.currentRound + 1)
-	e.voteSet = nil
-	e.precommits = nil
-	e.proposal = nil
+	e.startTwoPhaseRoundLocked(e.currentRound + 1)
 	h, r := e.currentHeight, e.currentRound
-	e.broadcastLocalRoundChangeLocked()
 	log.Warn().Uint64("height", h).Uint32("round", r).
 		Msg("BFT: round timeout, two-phase view change")
 	cb := e.onViewChange
@@ -546,6 +534,14 @@ func (e *BFTEngine) viewChangeTwoPhaseLocked() bool {
 		go cb(h, r)
 	}
 	return true
+}
+
+func (e *BFTEngine) startTwoPhaseRoundLocked(round uint32) {
+	e.enterTwoPhaseRoundLocked(round)
+	e.voteSet = nil
+	e.precommits = nil
+	e.proposal = nil
+	e.broadcastLocalRoundChangeLocked()
 }
 
 func (e *BFTEngine) broadcastLocalRoundChangeLocked() {
@@ -557,7 +553,6 @@ func (e *BFTEngine) broadcastLocalRoundChangeLocked() {
 		log.Error().Err(err).Msg("BFT: failed to sign round-change")
 		return
 	}
-	e.noteRoundReachedLocked(rc)
 	e.addRoundChangeLocked(rc)
 	if e.broadcastRC != nil {
 		e.broadcastRC(rc)
@@ -590,7 +585,7 @@ func (e *BFTEngine) signRoundChange(height uint64, round uint32) (*RoundChange, 
 
 func (e *BFTEngine) clearRoundChangeLocked() {
 	e.rcByRound = make(map[uint32]map[qcrypto.Address]*RoundChange)
-	e.rcReached = nil
+	e.futureRoundChange = nil
 	e.resetRoundChangeSelectionLocked()
 }
 
@@ -716,10 +711,20 @@ func (e *BFTEngine) ensureSoloRoundChangeQCLocked() {
 func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
-	if rc == nil || !e.roundChangeAllowed(rc.Height) {
+	if rc == nil || rc.Height != e.currentHeight || rc.Round < e.currentRound ||
+		rc.Round > math.MaxInt32 || !e.roundChangeAllowed(rc.Height) {
 		return
 	}
-	pk := e.findValidatorPubKey(rc.ValidatorAddr)
+	e.validatorsMu.RLock()
+	active := e.activeLocked()
+	var pk []byte
+	for _, member := range active {
+		if member.Address == rc.ValidatorAddr {
+			pk = member.PublicKey
+			break
+		}
+	}
+	e.validatorsMu.RUnlock()
 	if pk == nil {
 		return
 	}
@@ -727,12 +732,13 @@ func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 		log.Warn().Err(err).Msg("BFT: invalid round-change")
 		return
 	}
-	if rc.Height != e.currentHeight {
-		return
-	}
-	e.noteRoundReachedLocked(rc)
-	if rc.Round < e.currentRound || rc.Round > e.currentRound+MaxRoundAdvance {
-		return
+	if rc.Round > e.currentRound {
+		if e.roundsV1(rc.Height) {
+			e.trackFutureRoundChangeLocked(rc, active)
+		}
+		if rc.Round < e.currentRound || rc.Round-e.currentRound > MaxRoundAdvance {
+			return
+		}
 	}
 	e.addRoundChangeLocked(rc)
 	if rc.Round == e.currentRound && e.rcQCRound == int32(e.currentRound) && e.IsLeader(e.currentHeight, e.currentRound) {
@@ -741,6 +747,44 @@ func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 			go cb(h, r)
 		}
 	}
+}
+
+// A round fence bounds proposal and vote buffering. A lagging node still needs
+// to hear authenticated round changes: f+1 active validators at or beyond a
+// round imply at least one honest validator has entered it. Keep a nearby view
+// that already has a quorum until its timer fires. Proposing at the new round
+// still requires a full round-change quorum. The existing POL and durable
+// vote-lock checks still govern voting.
+func (e *BFTEngine) trackFutureRoundChangeLocked(rc *RoundChange, active []ValidatorInfo) {
+	if e.futureRoundChange == nil {
+		e.futureRoundChange = make(map[qcrypto.Address]*RoundChange)
+	}
+	if previous := e.futureRoundChange[rc.ValidatorAddr]; previous == nil || rc.Round > previous.Round {
+		e.futureRoundChange[rc.ValidatorAddr] = rc
+	}
+	rounds := make([]uint32, 0, len(active))
+	for _, member := range active {
+		if latest := e.futureRoundChange[member.Address]; latest != nil && latest.Round > e.currentRound {
+			rounds = append(rounds, latest.Round)
+		}
+	}
+	needed := (len(active)-1)/3 + 1
+	if len(rounds) < needed {
+		return
+	}
+	slices.Sort(rounds)
+	target := rounds[len(rounds)-needed]
+	if target-e.currentRound <= MaxRoundAdvance && e.rcQCRound == int32(e.currentRound) {
+		return
+	}
+	for _, member := range active {
+		if latest := e.futureRoundChange[member.Address]; latest != nil && latest.Round == target {
+			e.addRoundChangeLocked(latest)
+		}
+	}
+	log.Info().Uint64("height", rc.Height).Uint32("from_round", e.currentRound).Uint32("round", target).
+		Msg("BFT: catching up to authenticated peer rounds")
+	e.startTwoPhaseRoundLocked(target)
 }
 
 // restorePOLOnceLocked re-hydrates the POL certificate this node witnessed in a
