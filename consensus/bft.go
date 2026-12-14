@@ -673,7 +673,8 @@ func (e *BFTEngine) CommitCh() <-chan *types.Block {
 // reaches the wire.
 func (e *BFTEngine) castVote(b *types.Block, round uint32) (*Vote, error) {
 	if e.journal != nil {
-		if err := e.journal.Record(b.Header.Height, round, b.Hash); err != nil {
+		record := func() error { return e.journal.Record(b.Header.Height, round, b.Hash) }
+		if err := e.journal.lockBody(b, record); err != nil {
 			return nil, err
 		}
 	}
