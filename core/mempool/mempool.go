@@ -586,6 +586,17 @@ func (m *Mempool) PruneStale() int {
 	return removed
 }
 
+// Get returns the pending transaction with the given hash.
+func (m *Mempool) Get(hash [32]byte) (*types.Transaction, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	e, ok := m.txs[hash]
+	if !ok {
+		return nil, false
+	}
+	return e.tx, true
+}
+
 // Size returns the current number of pending transactions.
 func (m *Mempool) Size() int {
 	m.mu.RLock()

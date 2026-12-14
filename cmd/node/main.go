@@ -1249,6 +1249,9 @@ func runNode(cmd *cobra.Command, args []string) error {
 		return nodeReadyStatus(executor, stateDB, syncer, stateSyncPending.Load(), bftEngine)
 	}
 
+	relay := newTxRelay(pool, flagIsValidator, func(txs ...[]byte) { broadcaster.BroadcastSealed(network.KindTx, txs...) })
+	go relay.run(ctx)
+
 	// Core RPC server (handles /tx/submit, /block/*, /balance/*, /status, etc.)
 	coreRPC := rpc.New(
 		rpc.Config{
@@ -1262,13 +1265,8 @@ func runNode(cmd *cobra.Command, args []string) error {
 			// to any node that was not about to lead simply never landed —
 			// which is what an operator registering a validator through an RPC
 			// node saw. Relaying is one hop: peers admit but do not re-relay.
-			RelayTx: func(tx *types.Transaction) {
-				data, err := json.Marshal(tx)
-				if err != nil {
-					return
-				}
-				broadcaster.BroadcastSealed(network.KindTx, data)
-			},
+			// A node that is no validator keeps at it until they are in a block.
+			RelayTx:           relay.submit,
 			PeerCount:         peerPool.Count, // wire live peer count from peerPool
 			AuthToken:         authToken,
 			AllowPlaintextP2P: flagAllowPlaintextP2P,
