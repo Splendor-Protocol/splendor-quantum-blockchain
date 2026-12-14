@@ -688,11 +688,6 @@ func (e *Executor) validateSnapshotHead(b *types.Block) error {
 	if err := e.verifyChainIdentity(b); err != nil {
 		return fmt.Errorf("state snapshot head block: %w", err)
 	}
-	// On a chain with a validator authority amendment the only trusted
-	// snapshot is the pinned checkpoint: its block hash and state root are
-	// compiled into this binary, and the importer recomputes the root from the
-	// leaves before adopting it. Every later block and certificate is then
-	// verified one by one.
 	if err := e.checkSnapshotAuthority(b); err != nil {
 		return err
 	}

@@ -80,23 +80,20 @@ governance release (issue #121).
 
 ## Devnet rehearsal (to run after the go)
 
-Voters: the devnet node and the 3 spot servers, four new keys, quorum 3.
+Run the cutover steps on the devnet node and the 3 spot servers: four new keys,
+quorum 3, the PR image deployed by digest, a devnet record (never in the mainnet
+release) and `--authority-network devnet`. In addition:
 
-1. Build the PR image and note its digest. Generate four keys and node
-   identities, one per host.
-2. Stop every validator and settle H as in cutover step 2. With several voters,
-   copies of H can carry different valid certificates: export from one node,
-   verify that certificate (cutover step 5), then rebuild the other nodes' chain
-   and state from its archive, keeping their journals (this rehearses recovery).
-3. Backup before any rebuild, as in cutover step 3.
-4. Build a rehearsal release with a devnet record (never in the mainnet
-   release), deploy by digest with `--authority-network devnet`.
-5. Restart one validator at H before the set starts, and one at H+1 after.
-6. Join a fresh follower from the H archive, and one by full replay.
-7. Stop one of the four voters: the other three keep finalizing; restart it and
+1. After the backup, rebuild the other nodes' chain and state from the exporting
+   node's archive, keeping their journals. This rehearses recovery, and copies of
+   H that carry different valid certificates.
+2. Restart one validator at H before the set starts, and one at H+1 after.
+3. Join a fresh follower from the H archive, and one by full replay.
+4. Stop one of the four voters: the other three keep finalizing; restart it and
    check it catches up.
-8. Pass: above H every block is sealed and certified by the four keys only,
-   `/status` shows `validator_set_source=authority_amendment` and the four keys,
-   all nodes agree on every height.
+
+Pass: above H every block is sealed and certified by the four keys only,
+`/status` shows `validator_set_source=authority_amendment` and the four keys, and
+all nodes agree on every height.
 
 Local equivalent: `VOTERS=4 SHAPE=hardened scripts/validator-join/run-authority-switch.sh`.

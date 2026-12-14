@@ -46,6 +46,9 @@ type PeerPool struct {
 	peers   map[string]*PeerInfo // addr → info
 	maxSize int
 
+	// refused holds peers left out of sync targets until the time stored.
+	refused map[string]time.Time
+
 	// self is this node's own announced address (excluded from outbound connections)
 	self string
 
@@ -59,6 +62,7 @@ func NewPeerPool(self string, maxSize int) *PeerPool {
 	}
 	return &PeerPool{
 		peers:   make(map[string]*PeerInfo),
+		refused: make(map[string]time.Time),
 		maxSize: maxSize,
 		self:    self,
 		client: &http.Client{
@@ -334,14 +338,21 @@ func (p *PeerPool) UpdatePeerHeight(addr string, height uint64) {
 	}
 }
 
+// Refuse leaves addr out of BestPeerHeight and PeersAboveHeight for hold.
+func (p *PeerPool) Refuse(addr string, hold time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.refused[addr] = time.Now().Add(hold)
+}
+
 // BestPeerHeight returns the maximum known chain height among all peers.
 // Useful for detecting whether this node is behind.
 func (p *PeerPool) BestPeerHeight() uint64 {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	var best uint64
-	for _, info := range p.peers {
-		if info.Height > best {
+	for addr, info := range p.peers {
+		if info.Height > best && time.Now().After(p.refused[addr]) {
 			best = info.Height
 		}
 	}
@@ -355,7 +366,7 @@ func (p *PeerPool) PeersAboveHeight(height uint64) []string {
 	defer p.mu.RUnlock()
 	var result []string
 	for addr, info := range p.peers {
-		if info.Height > height {
+		if info.Height > height && time.Now().After(p.refused[addr]) {
 			result = append(result, addr)
 		}
 	}

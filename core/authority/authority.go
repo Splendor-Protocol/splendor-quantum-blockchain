@@ -1,17 +1,16 @@
-// Package authority holds validator authority amendments: compiled-in,
-// per-network records that move a running chain from the key that sealed its
-// block 0 to a replacement set at a pinned checkpoint height H, without
-// rewriting any history. Up to H the historical rules apply and block H must
-// be the pinned block; above H only the replacement set seals and certifies.
-// A matching record with a missing or inconsistent value stops the node.
+// Package authority holds validator authority amendments: compiled-in records
+// that move a running chain from the key that sealed its block 0 to a
+// replacement set at a pinned checkpoint height H. Up to H the historical rules
+// apply and block H must be the pinned block; above H only the replacement set
+// seals and certifies. A matching record with a bad value stops the node.
 package authority
 
 import (
-	"bytes"
-	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
@@ -20,27 +19,25 @@ import (
 // MaxValidators bounds the replacement set a record may name.
 const MaxValidators = 64
 
-// Spec is the source form of an amendment, as it is written in the compiled
-// registry and in lab profiles: hex strings and an SQ: address, so a reviewer
-// can compare each value with the chain it was read from.
+// Spec is the source form of an amendment: hex strings and an SQ: address, so
+// a reviewer can compare each value with the chain it was read from.
 type Spec struct {
-	// Network is a short name for logs and for the operator assertion flag.
+	// Network is a short name for logs and for --authority-network.
 	Network string `json:"network"`
 	// ChainID is the chain id the network's genesis document names.
 	ChainID string `json:"chain_id"`
 	// GenesisHash is the hash of block 0, as /status reports genesis_hash.
 	GenesisHash string `json:"genesis_hash"`
-	// GenesisValidator is the SQ: address of the key that sealed block 0, the
-	// key this amendment retires.
+	// GenesisValidator is the SQ: address of the key that sealed block 0, which
+	// this amendment retires.
 	GenesisValidator string `json:"genesis_validator"`
 	// Height is H, the last block sealed under the historical rules.
 	Height uint64 `json:"height"`
 	// BlockHash and StateRoot are block H's hash and the state root it commits.
 	BlockHash string `json:"block_hash"`
 	StateRoot string `json:"state_root"`
-	// VotesHash commits to block H's certificate (types.ComputeQCRoot of its
-	// votes, the votes_hash export-checkpoint prints). The block hash does not
-	// cover the certificate, so a snapshot head at H is checked against it.
+	// VotesHash commits to block H's certificate, which the block hash does not
+	// cover: types.ComputeQCRoot of its votes, as export-checkpoint prints it.
 	VotesHash string `json:"votes_hash"`
 	// Validators are the replacement ML-DSA-65 public keys, hex encoded.
 	Validators []string `json:"validators"`
@@ -64,59 +61,59 @@ type Amendment struct {
 	StateRoot        [32]byte
 	VotesHash        [32]byte
 
-	members []Member
-	byAddr  map[qcrypto.Address][]byte
+	members     []Member
+	byAddr      map[qcrypto.Address][]byte
+	fingerprint [32]byte
 }
 
 // ErrIncomplete marks a record with a missing or placeholder value.
 var ErrIncomplete = errors.New("authority amendment is incomplete")
 
+func missing(field string) error { return fmt.Errorf("%w: no value for %s", ErrIncomplete, field) }
+
 // Parse validates a Spec and returns the amendment it describes.
 func Parse(s Spec) (*Amendment, error) {
-	name := s.Network
-	if strings.TrimSpace(name) == "" {
-		name = "(unnamed)"
+	a, err := parse(s)
+	if err != nil {
+		return nil, fmt.Errorf("authority amendment %q: %w", s.Network, err)
 	}
-	fail := func(format string, args ...any) error {
-		return fmt.Errorf("authority amendment %s: %s", name, fmt.Sprintf(format, args...))
-	}
-	missing := func(field string) error {
-		return fmt.Errorf("authority amendment %s: %w: no value for %s", name, ErrIncomplete, field)
-	}
+	return a, nil
+}
+
+func parse(s Spec) (*Amendment, error) {
 	if strings.TrimSpace(s.Network) == "" {
 		return nil, missing("network")
 	}
 	if strings.TrimSpace(s.ChainID) == "" {
 		return nil, missing("chain_id")
 	}
-	a := &Amendment{Network: s.Network, ChainID: s.ChainID, Height: s.Height}
-	var err error
-	if a.GenesisHash, err = parseHash32("genesis_hash", s.GenesisHash); err != nil {
-		return nil, wrapField(name, err)
-	}
-	if a.GenesisValidator, err = parseAddress("genesis_validator", s.GenesisValidator); err != nil {
-		return nil, wrapField(name, err)
-	}
 	if s.Height == 0 {
 		return nil, missing("height")
 	}
-	if a.BlockHash, err = parseHash32("block_hash", s.BlockHash); err != nil {
-		return nil, wrapField(name, err)
+	a := &Amendment{Network: s.Network, ChainID: s.ChainID, Height: s.Height}
+	var err error
+	if a.GenesisValidator, err = parseAddress("genesis_validator", s.GenesisValidator); err != nil {
+		return nil, err
 	}
-	if a.StateRoot, err = parseHash32("state_root", s.StateRoot); err != nil {
-		return nil, wrapField(name, err)
-	}
-	if a.VotesHash, err = parseHash32("votes_hash", s.VotesHash); err != nil {
-		return nil, wrapField(name, err)
+	for _, f := range []struct {
+		name, value string
+		out         *[32]byte
+	}{
+		{"genesis_hash", s.GenesisHash, &a.GenesisHash}, {"block_hash", s.BlockHash, &a.BlockHash},
+		{"state_root", s.StateRoot, &a.StateRoot}, {"votes_hash", s.VotesHash, &a.VotesHash},
+	} {
+		if *f.out, err = parseHash32(f.name, f.value); err != nil {
+			return nil, err
+		}
 	}
 	if a.BlockHash == a.GenesisHash {
-		return nil, fail("block_hash at height %d equals the genesis hash", s.Height)
+		return nil, fmt.Errorf("block_hash at height %d equals the genesis hash", s.Height)
 	}
 	if len(s.Validators) == 0 {
 		return nil, missing("validators")
 	}
 	if len(s.Validators) > MaxValidators {
-		return nil, fail("names %d validators, at most %d are allowed", len(s.Validators), MaxValidators)
+		return nil, fmt.Errorf("names %d validators, at most %d are allowed", len(s.Validators), MaxValidators)
 	}
 	a.byAddr = make(map[qcrypto.Address][]byte, len(s.Validators))
 	for i, v := range s.Validators {
@@ -125,28 +122,28 @@ func Parse(s Spec) (*Amendment, error) {
 		}
 		raw, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(v), "0x"))
 		if err != nil {
-			return nil, fail("validators[%d] is not hex: %v", i, err)
+			return nil, fmt.Errorf("validators[%d] is not hex: %w", i, err)
 		}
 		pub, err := qcrypto.PublicKeyFromBytes(raw)
 		if err != nil {
-			return nil, fail("validators[%d] is not an ML-DSA-65 public key: %v", i, err)
+			return nil, fmt.Errorf("validators[%d] is not an ML-DSA-65 public key: %w", i, err)
 		}
 		addr := qcrypto.DeriveAddress(pub)
 		if addr == a.GenesisValidator {
-			return nil, fail("validators[%d] is the genesis validator %s it retires", i, addr)
+			return nil, fmt.Errorf("validators[%d] is the genesis validator %s it retires", i, addr)
 		}
 		if _, dup := a.byAddr[addr]; dup {
-			return nil, fail("validators[%d] repeats %s", i, addr)
+			return nil, fmt.Errorf("validators[%d] repeats %s", i, addr)
 		}
-		key := append([]byte(nil), raw...)
-		a.byAddr[addr] = key
-		a.members = append(a.members, Member{Address: addr, PublicKey: key})
+		a.byAddr[addr] = raw
+		a.members = append(a.members, Member{Address: addr, PublicKey: raw})
 	}
+	record, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	a.fingerprint = qcrypto.Hash32(record)
 	return a, nil
-}
-
-func wrapField(network string, err error) error {
-	return fmt.Errorf("authority amendment %s: %w", network, err)
 }
 
 func isPlaceholder(v string) bool {
@@ -157,7 +154,7 @@ func isPlaceholder(v string) bool {
 func parseHash32(field, v string) ([32]byte, error) {
 	var out [32]byte
 	if isPlaceholder(v) {
-		return out, fmt.Errorf("%w: no value for %s", ErrIncomplete, field)
+		return out, missing(field)
 	}
 	raw, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(v), "0x"))
 	if err != nil {
@@ -175,7 +172,7 @@ func parseHash32(field, v string) ([32]byte, error) {
 
 func parseAddress(field, v string) (qcrypto.Address, error) {
 	if isPlaceholder(v) {
-		return qcrypto.Address{}, fmt.Errorf("%w: no value for %s", ErrIncomplete, field)
+		return qcrypto.Address{}, missing(field)
 	}
 	addr, err := qcrypto.AddressFromString(strings.TrimSpace(v))
 	if err != nil {
@@ -211,11 +208,7 @@ func (a *Amendment) Quorum() int { return (len(a.members)*2)/3 + 1 }
 
 // Key returns addr's public key when addr is in the replacement set.
 func (a *Amendment) Key(addr qcrypto.Address) []byte {
-	key, ok := a.byAddr[addr]
-	if !ok {
-		return nil
-	}
-	return append([]byte(nil), key...)
+	return append([]byte(nil), a.byAddr[addr]...)
 }
 
 // Keys returns the replacement set as an address to key map (a fresh copy).
@@ -225,11 +218,6 @@ func (a *Amendment) Keys() map[qcrypto.Address][]byte {
 		out[addr] = append([]byte(nil), key...)
 	}
 	return out
-}
-
-// Retired reports whether addr is the key the amendment retires.
-func (a *Amendment) Retired(addr qcrypto.Address) bool {
-	return a != nil && addr == a.GenesisValidator
 }
 
 // Identity is what a node knows about the chain it runs on when it selects an
@@ -256,14 +244,12 @@ type Identity struct {
 	StoredBlock func(height uint64) ([32]byte, bool)
 }
 
-// Resolve selects the amendment for id among specs.
-//
-// A record matches on the genesis hash when the node knows it, and otherwise
-// on the genesis validator key. No match returns nil and no error: the chain
-// keeps its historical rules. A match whose values are missing or
-// inconsistent, a match on the genesis hash whose genesis validator differs
-// from a configured trusted key, a chain id that differs from the node's, or
-// more than one match all return an error, and the node must not start.
+// Resolve selects the amendment for id among specs. A record matches on the
+// genesis hash when the node knows it, and otherwise on the genesis validator
+// key or the stored checkpoint. No match returns nil and no error: the chain
+// keeps its historical rules. An incomplete match, one that contradicts the
+// trusted key or the chain id, or more than one match returns an error, and the
+// node must not start.
 func Resolve(id Identity, specs []Spec) (*Amendment, error) {
 	var explicit *qcrypto.Address
 	var keys []qcrypto.Address
@@ -280,43 +266,29 @@ func Resolve(id Identity, specs []Spec) (*Amendment, error) {
 			keys = append(keys, addr)
 		}
 	}
-	keyIs := func(v qcrypto.Address) bool {
-		for _, k := range keys {
-			if k == v {
-				return true
-			}
-		}
-		return false
-	}
 	var match *Spec
 	for i := range specs {
 		s := &specs[i]
 		g, gErr := parseHash32("genesis_hash", s.GenesisHash)
 		v, vErr := parseAddress("genesis_validator", s.GenesisValidator)
 		if gErr != nil || vErr != nil {
-			// A record that cannot even say which chain it is for would
-			// silently never match. Refuse instead.
+			// It would silently never match. Refuse instead.
 			return nil, fmt.Errorf("authority amendment %q: unreadable chain identity: %v",
 				s.Network, errors.Join(gErr, vErr))
 		}
 		var hit bool
 		if id.GenesisHash != nil {
 			hit = *id.GenesisHash == g
-			if hit && explicit != nil && *explicit != v {
-				return nil, fmt.Errorf("authority amendment %s: this chain's genesis validator is %s, "+
-					"but the configured trusted key derives to %s", s.Network, v, *explicit)
-			}
-			// The key this record retires vouches for this node's chain, but
-			// the database holds another genesis. Without a pin naming that
-			// other chain on purpose, running it under the historical rules
-			// would trust the retired key again.
-			if !hit && !id.GenesisHashPinned && keyIs(v) {
+			// This node trusts the key the record retires, on another genesis.
+			// Unless a pin names that other chain on purpose, the historical
+			// rules would trust the retired key again.
+			if !hit && !id.GenesisHashPinned && slices.Contains(keys, v) {
 				return nil, fmt.Errorf("authority amendment %s: this node's genesis %x is not the %s chain's %x, "+
 					"yet its genesis validator is the key that amendment retires; pin --genesis-hash to run a separate chain",
 					s.Network, id.GenesisHash[:8], s.Network, g[:8])
 			}
 		} else {
-			hit = keyIs(v)
+			hit = slices.Contains(keys, v)
 			if !hit && id.StoredBlock != nil {
 				if pin, err := parseHash32("block_hash", s.BlockHash); err == nil && s.Height > 0 {
 					stored, ok := id.StoredBlock(s.Height)
@@ -358,30 +330,7 @@ func addressOfKey(key []byte) (qcrypto.Address, error) {
 	return qcrypto.DeriveAddress(pub), nil
 }
 
-// Fingerprint commits to every value of the record. A durable note that
+// Fingerprint commits to every value of the record. The durable note that
 // blocks were verified under an amendment is bound to it, so a different
 // record never inherits it.
-func (a *Amendment) Fingerprint() [32]byte {
-	var buf bytes.Buffer
-	write := func(b []byte) {
-		var n [8]byte
-		binary.BigEndian.PutUint64(n[:], uint64(len(b)))
-		buf.Write(n[:])
-		buf.Write(b)
-	}
-	write([]byte("SPLENDOR-AUTHORITY-AMENDMENT-v1"))
-	write([]byte(a.Network))
-	write([]byte(a.ChainID))
-	write(a.GenesisHash[:])
-	write(a.GenesisValidator[:])
-	var h [8]byte
-	binary.BigEndian.PutUint64(h[:], a.Height)
-	write(h[:])
-	write(a.BlockHash[:])
-	write(a.StateRoot[:])
-	write(a.VotesHash[:])
-	for _, m := range a.members {
-		write(m.PublicKey)
-	}
-	return qcrypto.Hash32(buf.Bytes())
-}
+func (a *Amendment) Fingerprint() [32]byte { return a.fingerprint }

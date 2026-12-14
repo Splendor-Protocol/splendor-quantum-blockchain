@@ -32,47 +32,32 @@ func authorityTestExecutor(t *testing.T) *block.Executor {
 	return ex
 }
 
-var mainnetGenesis = func() *[32]byte {
-	raw, _ := hex.DecodeString("d865193d3bd88fb4446626940e63b5658275342a0153638079cf9e962332a257")
-	var g [32]byte
-	copy(g[:], raw)
-	return &g
-}()
-
-// An ordinary build carries no mainnet record: a mainnet node keeps the
-// historical rules, unless it is configured for the switch, in which case it
-// refuses to start without the complete record.
-func TestOrdinaryBuildRunsMainnetUnlessConfiguredForTheSwitch(t *testing.T) {
-	if len(authority.Compiled()) > 0 {
-		t.Skip("this is a cutover build: it carries a record")
-	}
-	if a, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", mainnetGenesis, "", nil, ""); err != nil || a != nil {
-		t.Fatalf("ordinary start on mainnet = %v, %v; want the historical rules", a, err)
-	}
-	if _, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", mainnetGenesis, "", nil, "mainnet"); err == nil ||
-		!strings.Contains(err.Error(), "carries no amendment") {
-		t.Fatalf("--authority-network mainnet without the record: %v", err)
-	}
-}
-
-func TestAuthorityNetworkAssertion(t *testing.T) {
+// A build without a record keeps the historical rules on every chain, unless it
+// is configured for the switch: then it refuses to start. A cutover build does
+// the same on every chain but its own.
+func TestNodeWithoutAMatchingRecord(t *testing.T) {
+	var mainnet [32]byte
+	_, _ = hex.Decode(mainnet[:], []byte("d865193d3bd88fb4446626940e63b5658275342a0153638079cf9e962332a257"))
 	other := [32]byte{42}
-	if a, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", &other, "", nil, ""); err != nil || a != nil {
-		t.Fatalf("a chain no record covers = %v, %v; want the historical rules", a, err)
-	}
-	if _, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", &other, "", nil, "mainnet"); err == nil ||
-		!strings.Contains(err.Error(), "carries no amendment") {
-		t.Fatalf("--authority-network on a chain without a record: %v", err)
-	}
-	// Neither the genesis nor the genesis validator is known: the assertion
-	// cannot be confirmed, so the node does not start.
-	if _, err := installAuthority(authorityTestExecutor(t), "", nil, "", nil, "mainnet"); err == nil {
-		t.Fatal("--authority-network accepted with no chain identity")
-	}
-	// A trusted key that is not mainnet's selects nothing.
 	pub, _, _ := qcrypto.GenerateKeypair()
-	if a, err := installAuthority(authorityTestExecutor(t), "", nil, hex.EncodeToString(pub.Bytes()), nil, ""); err != nil || a != nil {
-		t.Fatalf("unrelated trusted key = %v, %v", a, err)
+	for name, tc := range map[string]struct {
+		genesis      *[32]byte
+		key, network string
+	}{
+		"mainnet":                     {genesis: &mainnet},
+		"another chain":               {genesis: &other},
+		"unrelated trusted key":       {key: hex.EncodeToString(pub.Bytes())},
+		"mainnet, asserted":           {genesis: &mainnet, network: "mainnet"},
+		"another chain, asserted":     {genesis: &other, network: "mainnet"},
+		"no chain identity, asserted": {network: "mainnet"},
+	} {
+		if tc.genesis == &mainnet && len(authority.Compiled()) > 0 {
+			continue
+		}
+		a, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", tc.genesis, tc.key, nil, tc.network)
+		if a != nil || (err != nil) != (tc.network != "") || err != nil && !strings.Contains(err.Error(), "carries no amendment") {
+			t.Errorf("%s: %v, %v", name, a, err)
+		}
 	}
 }
 

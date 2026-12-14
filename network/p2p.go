@@ -64,11 +64,10 @@ var ErrProducerNotYetKnown = errors.New("block producer is not yet in the local 
 var ErrProducerNotAuthorized = errors.New("block producer is not authorized at this height")
 
 // ProducerAuthority is the height-aware producer rule of a validator
-// authority amendment (block.Executor.ProducerKeyAt). governed=false leaves
-// the height to the historical rule below. governed=true decides it: key is
-// the only key that may have sealed the block, nil when the address may not
-// seal at that height at all. The pinned genesis key and the registry are not
-// consulted for a governed height.
+// authority amendment (block.Executor.ProducerKeyAt). governed=false leaves the
+// height to the historical rule. governed=true decides it alone, before the
+// pinned genesis key and the registry: key is the only one that may have sealed
+// the block, nil when the address may not seal at that height at all.
 type ProducerAuthority func(height uint64, addr qcrypto.Address) (key []byte, governed bool)
 
 // VerifyBlockProducer is VerifyBlockProducerAt with no authority amendment.
@@ -76,10 +75,7 @@ func VerifyBlockProducer(b *types.Block, trustedPK []byte, lookup ProducerKeyLoo
 	return VerifyBlockProducerAt(b, trustedPK, lookup, nil)
 }
 
-// VerifyBlockProducerAt authenticates a block's sealer. Where an authority
-// amendment governs the block's height, the amendment's key for the sealer is
-// the only one tried: the genesis pin, which every earlier block verifies
-// under, is no longer a shortcut there.
+// VerifyBlockProducerAt is VerifyBlockProducer under an authority amendment.
 func VerifyBlockProducerAt(b *types.Block, trustedPK []byte, lookup ProducerKeyLookup, authority ProducerAuthority) error {
 	if authority != nil && b.Header.Height > 0 {
 		if key, governed := authority(b.Header.Height, b.Header.ValidatorAddr); governed {
@@ -87,11 +83,7 @@ func VerifyBlockProducerAt(b *types.Block, trustedPK []byte, lookup ProducerKeyL
 				return fmt.Errorf("%w: block %d producer %s is not in the replacement validator set",
 					ErrProducerNotAuthorized, b.Header.Height, b.Header.ValidatorAddr)
 			}
-			if err := b.VerifySignature(key); err != nil {
-				return fmt.Errorf("block %d: invalid signature from replacement validator %s: %w",
-					b.Header.Height, b.Header.ValidatorAddr, err)
-			}
-			return nil
+			return b.VerifySignature(key)
 		}
 	}
 	if len(trustedPK) == 0 {

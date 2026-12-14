@@ -625,9 +625,8 @@ func runNode(cmd *cobra.Command, args []string) error {
 	}
 	executor.WithForks(forkSchedule)
 	pool.SetAuthPolicyChain(executor)
-	// The validator authority amendment is selected once the chain's identity
-	// is known as far as it can be at start-up, and before crash recovery,
-	// so a block replayed below is judged under it exactly as on first apply.
+	// Selected before crash recovery, so a block replayed below is judged under
+	// the validator authority amendment exactly as on first apply.
 	authorityChainID := flagChainID
 	if headBlock != nil || pendingAnchor != nil {
 		authorityChainID = types.ChainID
@@ -673,8 +672,6 @@ func runNode(cmd *cobra.Command, args []string) error {
 	// so peers that pinned them on first contact keep matching across restarts.
 	identityPub, identityPriv := validatorPub, validatorPriv
 	if flagSeparateNodeKey {
-		// The consensus key signs blocks and votes only; the sealed
-		// transport and announcements use the node's own persisted key.
 		identityPub, identityPriv = nil, nil
 	}
 	nodeIdentity, err := loadNodeIdentity(flagDataDir, identityPub, identityPriv)
@@ -765,8 +762,6 @@ func runNode(cmd *cobra.Command, args []string) error {
 	// validator other than the genesis one; the registry is the second key
 	// ring. ExecuteBlock still verifies the certificate.
 	syncCfg.LookupProducerKey = executor.ActiveValidatorKey
-	// Above a validator authority amendment's checkpoint only the replacement
-	// set authenticates a pulled block; the genesis pin no longer does.
 	syncCfg.Authority = executor.ProducerKeyAt
 	if genesisHashPin != nil {
 		syncCfg.GenesisHash = *genesisHashPin
@@ -834,9 +829,7 @@ func runNode(cmd *cobra.Command, args []string) error {
 	} else if err := executor.ReconcileState(); err != nil {
 		return fmt.Errorf("state reconciliation failed: %w", err)
 	} else if err := executor.VerifyAuthorityCheckpoint(); err != nil {
-		// The database must prove the pinned checkpoint before this node
-		// serves, votes or seals anything on an amended chain.
-		return err
+		return err // an amended chain must prove its checkpoint before anything is served or signed
 	} else {
 		// The tx-index walk is not a precondition for serving or sealing: it
 		// only moves /readyz, and on a node upgraded from a build with no
@@ -1085,17 +1078,8 @@ func runNode(cmd *cobra.Command, args []string) error {
 		if h, r, _, ok := voteJournal.Last(); ok {
 			log.Info().Uint64("height", h).Uint32("round", r).Msg("vote journal: last signed vote restored")
 		}
-		// Above an authority amendment's checkpoint, refuse to resume a lock
-		// the replacement set could not have signed.
-		if a, aerr := executor.Authority(); aerr != nil {
-			return aerr
-		} else if a != nil {
-			if err := voteJournal.CheckAuthority(a.Height, func(h uint64, addr qcrypto.Address) []byte {
-				key, _ := executor.ProducerKeyAt(h, addr)
-				return key
-			}); err != nil {
-				return err
-			}
+		if err := voteJournal.CheckAuthority(executor.ProducerKeyAt); err != nil {
+			return err
 		}
 
 		// The BFT half is configured now and used whenever the producer needs
@@ -1125,8 +1109,6 @@ func runNode(cmd *cobra.Command, args []string) error {
 			ValidatorHardeningV1: func(h uint64) bool {
 				return executor.ForkActive(forks.ValidatorsHardeningV1, h) || executor.ForkActive(forks.QCRoundV1, h)
 			},
-			// Above an authority amendment's checkpoint the replacement set
-			// alone may propose, vote or change rounds.
 			AuthorityKey: executor.ProducerKeyAt,
 			Broadcast: func(vote *consensus.Vote) {
 				data, err := json.Marshal(vote)
@@ -1241,6 +1223,13 @@ func runNode(cmd *cobra.Command, args []string) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				// The genesis document or block 0 can arrive after start-up and
+				// contradict the authority amendment. The executor then refuses
+				// every block, so stop rather than serve a chain it cannot follow.
+				if _, err := executor.Authority(); err != nil {
+					cancel()
+					return
+				}
 				if stateSyncPending.Load() || !pullsBlocks() {
 					continue
 				}
@@ -1607,29 +1596,6 @@ func runNode(cmd *cobra.Command, args []string) error {
 		httpServer.Shutdown(shutCtx)
 	}()
 
-	// A validator authority amendment can fail to bind after start-up (the
-	// genesis document or block 0 arrives later and contradicts it). The
-	// executor then refuses every block; the node stops rather than serve a
-	// chain it cannot follow.
-	var authorityFault atomic.Pointer[error]
-	go func() {
-		t := time.NewTicker(2 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				if _, err := executor.Authority(); err != nil {
-					log.Error().Err(err).Msg("validator authority amendment: stopping the node")
-					authorityFault.Store(&err)
-					cancel()
-					return
-				}
-			}
-		}
-	}()
-
 	log.Info().
 		Str("rpc_addr", flagRPCAddr).
 		Str("metrics_addr", flagMetricsAddr).
@@ -1664,8 +1630,8 @@ func runNode(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	if fault := authorityFault.Load(); fault != nil {
-		return *fault
+	if _, err := executor.Authority(); err != nil {
+		return err
 	}
 	log.Info().Msg("Node stopped")
 	return nil
@@ -2035,13 +2001,7 @@ func persistForkSchedule(stateDB *state.StateDB, executor *block.Executor, s for
 		return err
 	}
 	executor.SetForks(s)
-	// A document adopted after start-up must agree with the validator
-	// authority amendment selected at start-up: same chain, and BFT in force
-	// above the checkpoint (SetForks halts block apply otherwise).
-	if err := executor.CheckAuthorityChain(types.ChainID); err != nil {
-		return err
-	}
-	return nil
+	return executor.RecheckAuthorityChain(types.ChainID)
 }
 
 // forkPolicy carries what loadForkSchedule needs to judge a --genesis file

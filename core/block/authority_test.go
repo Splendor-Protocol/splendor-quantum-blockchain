@@ -44,7 +44,6 @@ func newLabKey(t *testing.T) labKey {
 // checkpoint H, and the amendment that hands it to a replacement key there.
 type switchLab struct {
 	t        *testing.T
-	sched    forks.Schedule
 	prepare  func(*state.StateDB)
 	old, rep labKey
 	genesis  *types.Block
@@ -52,17 +51,11 @@ type switchLab struct {
 	producer *Executor      // historical rules, no amendment: the old binary
 	spec     authority.Spec
 	amd      *authority.Amendment
-	h        uint64
 }
 
-func newSwitchLab(t *testing.T, h uint64, sched forks.Schedule, prepare func(*state.StateDB)) *switchLab {
+func newSwitchLab(t *testing.T, h uint64) *switchLab {
 	t.Helper()
-	return newSwitchLabWithKey(t, h, sched, prepare, newLabKey(t))
-}
-
-func votesHashHex(b *types.Block) string {
-	root := types.ComputeQCRoot(b.Votes)
-	return hex.EncodeToString(root[:])
+	return newSwitchLabWithKey(t, h, nil, newLabKey(t))
 }
 
 func (l *switchLab) emptyExecutor() (*Executor, *state.StateDB) {
@@ -70,7 +63,7 @@ func (l *switchLab) emptyExecutor() (*Executor, *state.StateDB) {
 	ex, sdb := newTestExecutor(l.t)
 	l.t.Cleanup(func() { _ = sdb.Close() })
 	l.t.Cleanup(func() { _ = ex.Close() })
-	ex.SetForks(l.sched)
+	ex.SetForks(mainnetShapedForks())
 	return ex, sdb
 }
 
@@ -116,14 +109,24 @@ func certify(t *testing.T, b *types.Block, voters ...labKey) {
 	}
 }
 
-// node is an executor that applied the canonical chain up to upTo, with the
-// amendment installed from the start when amended is true.
-func (l *switchLab) node(upTo uint64, amended bool) *Executor {
+// amendment is the lab's record after mutate.
+func (l *switchLab) amendment(mutate func(*authority.Spec)) *authority.Amendment {
+	l.t.Helper()
+	spec := l.spec
+	mutate(&spec)
+	a, err := authority.Parse(spec)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return a
+}
+
+// node is an executor that applied the canonical chain up to upTo, with a
+// installed from the start (nil: the historical rules).
+func (l *switchLab) node(upTo uint64, a *authority.Amendment) *Executor {
 	l.t.Helper()
 	ex, _ := l.freshExecutor()
-	if amended {
-		l.install(ex, l.amd)
-	}
+	l.install(ex, a)
 	if err := ex.ExecuteBlock(l.genesis); err != nil {
 		l.t.Fatalf("genesis: %v", err)
 	}
@@ -151,8 +154,8 @@ func wantErr(t *testing.T, err error, substr string) {
 
 func TestAuthorityResolverAtCheckpointBoundary(t *testing.T) {
 	const h = 6
-	l := newSwitchLab(t, h, mainnetShapedForks(), nil)
-	f := l.node(h-1, true)
+	l := newSwitchLab(t, h)
+	f := l.node(h-1, l.amd)
 
 	for _, tc := range []struct {
 		height       uint64
@@ -192,7 +195,7 @@ func TestAuthorityResolverAtCheckpointBoundary(t *testing.T) {
 
 func TestAuthorityRefusesRetiredKeyAndCertificatelessBlocksAfterCheckpoint(t *testing.T) {
 	const h = 5
-	l := newSwitchLab(t, h, mainnetShapedForks(), nil)
+	l := newSwitchLab(t, h)
 
 	// The retired key's block H+1 is valid under the historical rules: the
 	// old binary seals and applies it with a one-vote certificate.
@@ -201,7 +204,7 @@ func TestAuthorityRefusesRetiredKeyAndCertificatelessBlocksAfterCheckpoint(t *te
 		t.Fatalf("historical rules should accept the retired key's block: %v", err)
 	}
 
-	f := l.node(h, true)
+	f := l.node(h, l.amd)
 	wantErr(t, f.ValidateProposal(retired), "retired genesis validator")
 	wantErr(t, f.ExecuteBlock(retired), "retired genesis validator")
 	if _, err := f.BuildProposal(nil, l.old.addr, l.old.pub.Bytes(), l.old.priv, l.blocks[h].Hash, h+1); err == nil ||
@@ -227,7 +230,7 @@ func TestAuthorityRefusesRetiredKeyAndCertificatelessBlocksAfterCheckpoint(t *te
 		t.Fatalf("replacement block with its own certificate: %v", err)
 	}
 	// The historical node cannot follow: the switch is a coordinated upgrade.
-	stale := l.node(h, false)
+	stale := l.node(h, nil)
 	wantErr(t, stale.ExecuteBlock(next), "neither in the active validator set")
 
 	// The single path never seals above the checkpoint.
@@ -256,8 +259,8 @@ func TestAuthorityRefusesRetiredKeyAndCertificatelessBlocksAfterCheckpoint(t *te
 // other parent cannot be applied even by a node whose head is that parent.
 func TestAuthorityBlockAfterCheckpointMustExtendThePin(t *testing.T) {
 	const h = 4
-	l := newSwitchLab(t, h, mainnetShapedForks(), nil)
-	f := l.node(h, true)
+	l := newSwitchLab(t, h)
+	f := l.node(h, l.amd)
 	next, err := f.BuildProposal(nil, l.rep.addr, l.rep.pub.Bytes(), l.rep.priv, l.blocks[h].Hash, h+1)
 	if err != nil {
 		t.Fatal(err)
@@ -278,7 +281,7 @@ func TestAuthorityBlockAfterCheckpointMustExtendThePin(t *testing.T) {
 // fails everywhere.
 func TestCheckpointVerdictIsTheSameOnEveryPath(t *testing.T) {
 	const h = 4
-	l := newSwitchLab(t, h, mainnetShapedForks(), nil)
+	l := newSwitchLab(t, h)
 	other := strings.Repeat("ab", 32)
 	variants := map[string]func(*authority.Spec){
 		"genuine":     func(*authority.Spec) {},
@@ -286,7 +289,7 @@ func TestCheckpointVerdictIsTheSameOnEveryPath(t *testing.T) {
 		"state root":  func(s *authority.Spec) { s.StateRoot = other },
 		"certificate": func(s *authority.Spec) { s.VotesHash = other },
 	}
-	snap, err := l.node(h, false).ExportStateSnapshot()
+	snap, err := l.node(h, nil).ExportStateSnapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,42 +299,24 @@ func TestCheckpointVerdictIsTheSameOnEveryPath(t *testing.T) {
 	tampered.Header.QCRoot = nil
 	variants["header qc_root"] = func(*authority.Spec) {}
 	for name, mutate := range variants {
-		spec := l.spec
-		mutate(&spec)
+		a := l.amendment(mutate)
 		blockH := l.blocks[h]
 		if name == "header qc_root" {
 			blockH = &tampered
 		}
 		snapH := *snap
 		snapH.Block = blockH
-		a, err := authority.Parse(spec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		amended := func(upTo uint64) *Executor {
-			ex, _ := l.freshExecutor()
-			l.install(ex, a)
-			if err := ex.ExecuteBlock(l.genesis); err != nil {
-				t.Fatal(err)
-			}
-			for height := uint64(1); height <= upTo; height++ {
-				if err := ex.ExecuteBlock(l.blocks[height]); err != nil {
-					t.Fatal(err)
-				}
-			}
-			return ex
-		}
 		paths := map[string]func() error{
-			"apply": func() error { return amended(h - 1).ExecuteBlock(blockH) },
+			"apply": func() error { return l.node(h-1, a).ExecuteBlock(blockH) },
 			"replay": func() error {
-				ex := amended(h - 1)
+				ex := l.node(h-1, a)
 				if err := ex.storeBlock(blockH); err != nil {
 					t.Fatal(err)
 				}
 				return ex.ReconcileState()
 			},
 			"restart": func() error {
-				ex := l.node(h, false)
+				ex := l.node(h, nil)
 				if err := ex.storeBlock(blockH); err != nil {
 					t.Fatal(err)
 				}
@@ -358,33 +343,20 @@ func TestCheckpointVerdictIsTheSameOnEveryPath(t *testing.T) {
 
 func TestVerifyAuthorityCheckpointAtStartup(t *testing.T) {
 	const h = 4
-	l := newSwitchLab(t, h, mainnetShapedForks(), nil)
+	l := newSwitchLab(t, h)
 
-	if err := l.node(h-1, true).VerifyAuthorityCheckpoint(); err != nil {
+	if err := l.node(h-1, l.amd).VerifyAuthorityCheckpoint(); err != nil {
 		t.Fatalf("head below the checkpoint: %v", err)
 	}
-	atH := l.node(h, true)
+	atH := l.node(h, l.amd)
 	if err := atH.VerifyAuthorityCheckpoint(); err != nil {
 		t.Fatalf("head at the checkpoint: %v", err)
-	}
-
-	// Mismatched checkpoint: the node refuses to start.
-	spec := l.spec
-	spec.BlockHash = strings.Repeat("cd", 32)
-	wrong, err := authority.Parse(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mismatched := l.node(h, false)
-	l.install(mismatched, wrong)
-	if err := mismatched.VerifyAuthorityCheckpoint(); !errors.Is(err, ErrAuthorityCheckpoint) {
-		t.Fatalf("mismatched checkpoint: %v", err)
 	}
 
 	// A follower that applied the retired key's block H+1 on the old binary,
 	// then upgraded, refuses to start on that database.
 	retired := l.seal(l.producer, l.old, h+1, l.old)
-	upgraded := l.node(h, false)
+	upgraded := l.node(h, nil)
 	if err := upgraded.ExecuteBlock(retired); err != nil {
 		t.Fatal(err)
 	}
@@ -424,9 +396,9 @@ func TestVerifyAuthorityCheckpointAtStartup(t *testing.T) {
 // re-judged under the amendment before it is re-executed.
 func TestAuthorityReplayJudgesStoredBlocks(t *testing.T) {
 	const h = 4
-	l := newSwitchLab(t, h, mainnetShapedForks(), nil)
+	l := newSwitchLab(t, h)
 
-	good := l.node(h, true)
+	good := l.node(h, l.amd)
 	next := l.seal(good, l.rep, h+1, l.rep)
 	if err := good.storeBlock(next); err != nil {
 		t.Fatal(err)
@@ -438,13 +410,13 @@ func TestAuthorityReplayJudgesStoredBlocks(t *testing.T) {
 		t.Fatalf("state after replay = %+v, want height %d", view, h+1)
 	}
 
-	bad := l.node(h, true)
+	bad := l.node(h, l.amd)
 	if err := bad.storeBlock(l.seal(l.producer, l.old, h+1, l.old)); err != nil {
 		t.Fatal(err)
 	}
 	wantErr(t, bad.ReconcileState(), "retired genesis validator")
 
-	uncertified := l.node(h, true)
+	uncertified := l.node(h, l.amd)
 	plain := l.seal(uncertified, l.rep, h+1)
 	if err := uncertified.storeBlock(plain); err != nil {
 		t.Fatal(err)
@@ -456,11 +428,11 @@ func TestAuthorityReplayJudgesStoredBlocks(t *testing.T) {
 // checkpoint, whose root the importer recomputes from the leaves.
 func TestAuthoritySnapshotOnlyAtThePinnedCheckpoint(t *testing.T) {
 	const h = 4
-	l := newSwitchLab(t, h, mainnetShapedForks(), nil)
+	l := newSwitchLab(t, h)
 
 	snapAt := func(height uint64) *types.StateSnapshot {
 		t.Helper()
-		src := l.node(height, false)
+		src := l.node(height, nil)
 		snap, err := src.ExportStateSnapshot()
 		if err != nil {
 			t.Fatal(err)
@@ -470,16 +442,16 @@ func TestAuthoritySnapshotOnlyAtThePinnedCheckpoint(t *testing.T) {
 		}
 		return snap
 	}
-	joiner := func(a *authority.Amendment) *Executor {
+	joiner := func() *Executor {
 		t.Helper()
 		ex, _ := l.emptyExecutor()
-		l.install(ex, a)
+		l.install(ex, l.amd)
 		return ex
 	}
 
-	wantErr(t, joiner(l.amd).ImportStateSnapshot(snapAt(h-1)), "below the checkpoint")
+	wantErr(t, joiner().ImportStateSnapshot(snapAt(h-1)), "below the checkpoint")
 
-	j := joiner(l.amd)
+	j := joiner()
 	if err := j.ImportStateSnapshot(snapAt(h)); err != nil {
 		t.Fatalf("snapshot at the pinned checkpoint: %v", err)
 	}
@@ -494,21 +466,7 @@ func TestAuthoritySnapshotOnlyAtThePinnedCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantErr(t, joiner(l.amd).ImportStateSnapshot(above), "accepted only at the pinned checkpoint")
-
-	spec := l.spec
-	spec.StateRoot = strings.Repeat("ef", 32)
-	wrong, err := authority.Parse(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantErr(t, joiner(wrong).ImportStateSnapshot(snapAt(h)), "accepted only at the pinned checkpoint")
-	spec = l.spec
-	spec.VotesHash = strings.Repeat("ef", 32)
-	if wrong, err = authority.Parse(spec); err != nil {
-		t.Fatal(err)
-	}
-	wantErr(t, joiner(wrong).ImportStateSnapshot(snapAt(h)), "certificate")
+	wantErr(t, joiner().ImportStateSnapshot(above), "accepted only at the pinned checkpoint")
 }
 
 // The registry has no say above the checkpoint: two registered validators,
@@ -523,9 +481,9 @@ func TestAuthorityRegistryCannotRestoreTheRetiredKey(t *testing.T) {
 		registerValidatorNoCommit(t, sdb, old.pub)
 		registerValidatorNoCommit(t, sdb, x.pub)
 	}
-	l := newSwitchLabWithKey(t, h, mainnetShapedForks(), prepare, old, x)
+	l := newSwitchLabWithKey(t, h, prepare, old, x)
 
-	f := l.node(h, true)
+	f := l.node(h, l.amd)
 	if active, err := f.CommittedActiveValidators(); err != nil || len(active) != 2 {
 		t.Fatalf("registry = %v, %v; want the retired key and X active", active, err)
 	}
@@ -577,9 +535,9 @@ func registerValidatorNoCommit(t *testing.T, sdb *state.StateDB, pub *qcrypto.Pu
 
 // newSwitchLabWithKey builds the chain with a chosen genesis key, sealing the
 // historical blocks with a certificate from the given registry members.
-func newSwitchLabWithKey(t *testing.T, h uint64, sched forks.Schedule, prepare func(*state.StateDB), old labKey, cosigners ...labKey) *switchLab {
+func newSwitchLabWithKey(t *testing.T, h uint64, prepare func(*state.StateDB), old labKey, cosigners ...labKey) *switchLab {
 	t.Helper()
-	l := &switchLab{t: t, sched: sched, prepare: prepare, old: old, rep: newLabKey(t), h: h}
+	l := &switchLab{t: t, prepare: prepare, old: old, rep: newLabKey(t)}
 	var sdb *state.StateDB
 	l.producer, sdb = l.freshExecutor()
 	l.genesis = mintGenesis(t, sdb, l.old.pub, l.old.priv)
@@ -595,19 +553,17 @@ func newSwitchLabWithKey(t *testing.T, h uint64, sched forks.Schedule, prepare f
 		}
 		l.blocks = append(l.blocks, b)
 	}
+	votes := types.ComputeQCRoot(l.blocks[h].Votes)
 	l.spec = authority.Spec{
 		Network: "unit", ChainID: types.ChainID,
 		GenesisHash:      hex.EncodeToString(l.genesis.Hash[:]),
 		GenesisValidator: l.old.addr.String(), Height: h,
 		BlockHash:  hex.EncodeToString(l.blocks[h].Hash[:]),
 		StateRoot:  hex.EncodeToString(l.blocks[h].Header.StateRoot[:]),
-		VotesHash:  votesHashHex(l.blocks[h]),
+		VotesHash:  hex.EncodeToString(votes[:]),
 		Validators: []string{hex.EncodeToString(l.rep.pub.Bytes())},
 	}
-	var err error
-	if l.amd, err = authority.Parse(l.spec); err != nil {
-		t.Fatal(err)
-	}
+	l.amd = l.amendment(func(*authority.Spec) {})
 	return l
 }
 
@@ -615,7 +571,7 @@ func newSwitchLabWithKey(t *testing.T, h uint64, sched forks.Schedule, prepare f
 // is known is checked against the hash as soon as the node learns it.
 func TestAuthorityBindsToTheGenesisLearnedLater(t *testing.T) {
 	const h = 3
-	l := newSwitchLab(t, h, mainnetShapedForks(), nil)
+	l := newSwitchLab(t, h)
 
 	ex, _ := l.freshExecutor()
 	l.install(ex, l.amd)
@@ -629,7 +585,7 @@ func TestAuthorityBindsToTheGenesisLearnedLater(t *testing.T) {
 		t.Fatalf("amendment after its own genesis: %v, %v", a, err)
 	}
 
-	other := newSwitchLab(t, h, mainnetShapedForks(), nil)
+	other := newSwitchLab(t, h)
 	ex2, _ := other.freshExecutor()
 	l.install(ex2, l.amd) // this chain's record, another chain's node
 	wantErr(t, ex2.ExecuteBlock(other.genesis), "is not this network's genesis")
@@ -658,8 +614,8 @@ func TestAuthorityBindsToTheGenesisLearnedLater(t *testing.T) {
 // same block refuses it and the head stays where it was.
 func TestInterruptedCheckpointImportRecoveryUsesTheVerdict(t *testing.T) {
 	const h = 4
-	l := newSwitchLab(t, h, mainnetShapedForks(), nil)
-	snap, err := l.node(h, false).ExportStateSnapshot()
+	l := newSwitchLab(t, h)
+	snap, err := l.node(h, nil).ExportStateSnapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -675,12 +631,7 @@ func TestInterruptedCheckpointImportRecoveryUsesTheVerdict(t *testing.T) {
 	if err := d.AppendPage(snap.Leaves, nil, true, ""); err != nil {
 		t.Fatal(err)
 	}
-	spec := l.spec
-	spec.VotesHash = strings.Repeat("ab", 32)
-	otherCert, err := authority.Parse(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
+	otherCert := l.amendment(func(s *authority.Spec) { s.VotesHash = strings.Repeat("ab", 32) })
 	for name, a := range map[string]*authority.Amendment{"genuine": l.amd, "other certificate": otherCert} {
 		stateDir, chainDir := t.TempDir(), t.TempDir()
 		open := func() (*Executor, *state.StateDB) {
@@ -694,7 +645,7 @@ func TestInterruptedCheckpointImportRecoveryUsesTheVerdict(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = ex.Close() })
-			ex.SetForks(l.sched)
+			ex.SetForks(mainnetShapedForks())
 			return ex, sdb
 		}
 		ex, sdb := open()

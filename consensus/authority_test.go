@@ -9,6 +9,16 @@ import (
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
 
+// onlyAbove is the rule of a one-member replacement set above checkpoint.
+func onlyAbove(checkpoint uint64, member ValidatorInfo) func(uint64, qcrypto.Address) ([]byte, bool) {
+	return func(height uint64, addr qcrypto.Address) ([]byte, bool) {
+		if height > checkpoint && addr == member.Address {
+			return member.PublicKey, true
+		}
+		return nil, height > checkpoint
+	}
+}
+
 // An engine whose set is still the retired genesis key (it has not refreshed
 // for the height after the checkpoint yet) must already refuse that key's
 // votes and round-changes there, and admit the replacement key's. At the
@@ -20,15 +30,7 @@ func TestEngineAppliesTheAuthorityAmendmentPerHeight(t *testing.T) {
 	eng, err := NewBFTEngine(BFTConfig{
 		LocalAddr: retired.Address, LocalPubKey: retired.PublicKey, LocalPrivKey: keys[0],
 		RoundTimeout: time.Hour,
-		AuthorityKey: func(height uint64, addr qcrypto.Address) ([]byte, bool) {
-			if height <= checkpoint {
-				return nil, false
-			}
-			if addr == replacement.Address {
-				return replacement.PublicKey, true
-			}
-			return nil, true
-		},
+		AuthorityKey: onlyAbove(checkpoint, replacement),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -82,13 +84,6 @@ func TestEngineAppliesTheAuthorityAmendmentPerHeight(t *testing.T) {
 func TestVoteJournalAboveTheCheckpointMustBeTheReplacementSets(t *testing.T) {
 	const checkpoint = 5
 	set, keys := testSet(t, 2)
-	replacement := set[1]
-	keyAt := func(h uint64, a qcrypto.Address) []byte {
-		if a == replacement.Address {
-			return replacement.PublicKey
-		}
-		return nil
-	}
 	lockOn := func(signer int, withBody bool) *VoteJournal {
 		j, err := OpenVoteJournal(filepath.Join(t.TempDir(), "vote-journal.json"))
 		if err != nil {
@@ -113,59 +108,13 @@ func TestVoteJournalAboveTheCheckpointMustBeTheReplacementSets(t *testing.T) {
 		}
 		return j
 	}
-	if err := lockOn(1, true).CheckAuthority(checkpoint, keyAt); err != nil {
+	if err := lockOn(1, true).CheckAuthority(onlyAbove(checkpoint, set[1])); err != nil {
 		t.Fatalf("the replacement's own lock: %v", err)
 	}
-	if err := lockOn(1, false).CheckAuthority(checkpoint, keyAt); err != nil {
+	if err := lockOn(1, false).CheckAuthority(onlyAbove(checkpoint, set[1])); err != nil {
 		t.Fatalf("a lock whose body is missing: %v", err)
 	}
-	if err := lockOn(0, true).CheckAuthority(checkpoint, keyAt); err == nil {
+	if err := lockOn(0, true).CheckAuthority(onlyAbove(checkpoint, set[1])); err == nil {
 		t.Fatal("a lock on the retired key's block was accepted")
-	}
-}
-
-// The body is staged under its own hash before the lock: a refused
-// conflicting vote leaves the lock's body intact, and a crash between the
-// lock and the promotion still finds the body.
-func TestStagedBodyNeverReplacesTheLockedOne(t *testing.T) {
-	j, err := OpenVoteJournal(filepath.Join(t.TempDir(), "vote-journal.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	block := func(h uint64, tag byte) *types.Block {
-		return &types.Block{Header: types.BlockHeader{Height: h}, Hash: [32]byte{tag}}
-	}
-	vote := func(b *types.Block, promote bool) error {
-		if err := j.StageProposal(b); err != nil {
-			return err
-		}
-		if err := j.Record(b.Header.Height, 0, b.Hash); err != nil {
-			j.DropStaged(b.Hash)
-			return err
-		}
-		if promote {
-			if err := j.SaveProposal(b); err != nil {
-				return err
-			}
-			j.DropStaged(b.Hash)
-		}
-		return nil
-	}
-	a := block(7, 1)
-	if err := vote(a, true); err != nil {
-		t.Fatal(err)
-	}
-	if err := vote(block(7, 2), true); err == nil {
-		t.Fatal("a conflicting lock at the same height and round was recorded")
-	}
-	if got, ok := j.LoadProposal(); !ok || got.Hash != a.Hash {
-		t.Fatal("the refused vote replaced the locked body")
-	}
-	c := block(8, 3)
-	if err := vote(c, false); err != nil { // crash before promotion
-		t.Fatal(err)
-	}
-	if got, ok := j.LoadProposal(); !ok || got.Hash != c.Hash {
-		t.Fatal("the staged body of the recorded lock was not found")
 	}
 }

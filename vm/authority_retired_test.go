@@ -18,70 +18,58 @@ func TestRetiredGenesisValidatorHoldsNoAdmissionPower(t *testing.T) {
 	sdb := newAdmissionState(t)
 	sched := admissionForks(1)
 	retired, retiredPK := fundedValidator(t, sdb)
-	other, otherPK := fundedValidator(t, sdb)
+	member, memberPK := fundedValidator(t, sdb) // the replacement set
+	third, thirdPK := fundedValidator(t, sdb)
+	fourth, _ := fundedValidator(t, sdb)
 
 	// Historical rules: the genesis validator self-registers as producer.
 	if err := register(t, sdb, ctxProduced(retired, retired, 1, 10, sched), retiredPK); err != nil {
 		t.Fatalf("below the checkpoint the producer registers itself: %v", err)
 	}
-
-	above := func(caller sealedCall, nonce uint64) ModuleContext {
-		c := ctxProduced(caller.addr, caller.producer, nonce, 41, sched)
-		c.RetiredValidator = retired
-		c.Admitters = []qcrypto.Address{other} // the replacement set
+	nonce := uint64(1)
+	above := func(caller, producer qcrypto.Address) ModuleContext {
+		nonce++
+		c := ctxProduced(caller, producer, nonce, 41, sched)
+		c.RetiredValidator, c.Admitters = retired, []qcrypto.Address{member}
 		return c
 	}
-	approveData := moduleData(t, "validators", "approve", map[string]string{"address": other.String()})
-	err := DispatchModuleCall(sdb, above(sealedCall{retired, retired}, 2), approveData, &types.Receipt{})
-	if err == nil || IsHardModuleError(err) || !strings.Contains(err.Error(), "retired") {
-		t.Fatalf("retired key approving above the checkpoint = %v, want a soft refusal", err)
+	call := func(c ModuleContext, action string, target qcrypto.Address) error {
+		data := moduleData(t, "validators", action, map[string]string{"address": target.String()})
+		return DispatchModuleCall(sdb, c, data, &types.Receipt{})
 	}
-	if ok, _ := NewStakingContract(sdb, DeployStaking(nil)).IsApproved(other); ok {
+	refused := func(what string, err error, want string) {
+		t.Helper()
+		if err == nil || IsHardModuleError(err) || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s = %v, want a soft refusal naming %q", what, err, want)
+		}
+	}
+	refused("retired key approves", call(above(retired, retired), "approve", member), "retired")
+	refused("retired key revokes", call(above(retired, retired), "revoke", member), "retired")
+	refused("retired key registers", register(t, sdb, above(retired, retired), retiredPK), "retired")
+	if ok, _ := NewStakingContract(sdb, DeployStaking(nil)).IsApproved(member); ok {
 		t.Fatal("the retired key's approval landed")
-	}
-	revokeData := moduleData(t, "validators", "revoke", map[string]string{"address": other.String()})
-	if err := DispatchModuleCall(sdb, above(sealedCall{retired, retired}, 3), revokeData, &types.Receipt{}); err == nil {
-		t.Fatal("the retired key revoked above the checkpoint")
-	}
-	if err := register(t, sdb, above(sealedCall{retired, retired}, 4), retiredPK); err == nil {
-		t.Fatal("the retired key registered above the checkpoint")
 	}
 
 	// Fixed set: a replacement validator approves without being registered;
 	// a registered validator outside the set cannot.
-	third, thirdPK := fundedValidator(t, sdb)
-	approveThird := moduleData(t, "validators", "approve", map[string]string{"address": third.String()})
-	if err := DispatchModuleCall(sdb, above(sealedCall{other, other}, 1), approveThird, &types.Receipt{}); err != nil {
+	if err := call(above(member, member), "approve", third); err != nil {
 		t.Fatalf("an unregistered replacement validator approves: %v", err)
 	}
-	if err := register(t, sdb, above(sealedCall{third, other}, 1), thirdPK); err != nil {
+	if err := register(t, sdb, above(third, member), thirdPK); err != nil {
 		t.Fatalf("an approved key registers: %v", err)
 	}
-	fourth, _ := fundedValidator(t, sdb)
-	approveFourth := moduleData(t, "validators", "approve", map[string]string{"address": fourth.String()})
-	if err := DispatchModuleCall(sdb, above(sealedCall{third, other}, 2), approveFourth, &types.Receipt{}); err == nil ||
-		!strings.Contains(err.Error(), "only the replacement validators") {
-		t.Fatalf("a registered validator outside the set approved: %v", err)
-	}
-	revokeThird := moduleData(t, "validators", "revoke", map[string]string{"address": third.String()})
-	if err := DispatchModuleCall(sdb, above(sealedCall{other, other}, 2), revokeThird, &types.Receipt{}); err != nil {
+	refused("registered validator outside the set approves", call(above(third, member), "approve", fourth), "only the replacement validators")
+	if err := call(above(member, member), "revoke", third); err != nil {
 		t.Fatalf("a replacement validator revokes: %v", err)
 	}
-	if err := register(t, sdb, above(sealedCall{other, other}, 3), otherPK); err != nil {
+	if err := register(t, sdb, above(member, member), memberPK); err != nil {
 		t.Fatalf("replacement producer self-registers above the checkpoint: %v", err)
 	}
-	approveRetired := moduleData(t, "validators", "approve", map[string]string{"address": retired.String()})
-	if err := DispatchModuleCall(sdb, above(sealedCall{other, other}, 4), approveRetired, &types.Receipt{}); err == nil ||
-		!strings.Contains(err.Error(), "retired") {
-		t.Fatalf("approving the retired key above the checkpoint = %v", err)
-	}
+	refused("retired key is approved", call(above(member, member), "approve", retired), "retired")
 
-	// Without the field (every chain without an amendment, and every height
+	// Without the fields (every chain without an amendment, and every height
 	// at or below the checkpoint) nothing changes.
-	if err := DispatchModuleCall(sdb, ctxProduced(retired, retired, 5, 41, sched), approveData, &types.Receipt{}); err != nil {
+	if err := call(ctxProduced(retired, retired, 20, 41, sched), "approve", member); err != nil {
 		t.Fatalf("historical rule: an active validator approves: %v", err)
 	}
 }
-
-// sealedCall is a module call by addr inside a block sealed by producer.
-type sealedCall struct{ addr, producer qcrypto.Address }

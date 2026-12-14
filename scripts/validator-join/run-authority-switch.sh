@@ -80,21 +80,6 @@ stop_now() {
 	rm -f "$LAB/run/$1.pid"
 }
 
-# stop_at NAME URL HEIGHT: stop NAME the moment it reports HEIGHT or more.
-stop_at() {
-	local name="$1" u="$2" want="$3" h deadline=$((SECONDS + 120))
-	while ((SECONDS < deadline)); do
-		h=$(status_field "$u" height 2>/dev/null || echo 0)
-		if ((h >= want)); then
-			kill -STOP "$(node_pid "$name")" 2>/dev/null || true
-			stop_now "$name"
-			return 0
-		fi
-		sleep 0.1
-	done
-	die "$name never reached height $want"
-}
-
 # stop_all_at HEIGHT NAME URL [NAME URL...]: freeze every NAME the moment all
 # of them report HEIGHT or more, then stop them.
 stop_all_at() {
@@ -118,12 +103,15 @@ stop_all_at() {
 	die "${names[*]} never all reached height $want"
 }
 
+# field TEXT NAME: the value of NAME=value in export-checkpoint's output line.
+field() { printf '%s\n' "$1" | tr ' ' '\n' | sed -n "s/^$2=//p"; }
+
 # head_of NAME: the stored head of a STOPPED node, read from its data dir.
 head_of() {
 	local out
 	out=$("$BIN/sqc-node" export-checkpoint "$LAB/data/$1" "$LAB/tmp/head-$1-$RANDOM" 2>/dev/null) ||
 		die "cannot read $1's stored head"
-	printf '%s\n' "$out" | tr ' ' '\n' | sed -n 's/^height=//p'
+	field "$out" height
 }
 
 block_hash_at() { hex32 "$1/block/$2" "d['hash']"; }
@@ -230,15 +218,13 @@ done
 # ── 2. stop below H, stop at H, read the checkpoint ──────────────────────────
 
 step "F1 stops below the checkpoint, then the producer stops: its head is H"
-stop_at F1 "$URL_F1" $((H_TARGET - 1))
+stop_all_at $((H_TARGET - 1)) F1 "$URL_F1"
 F1_STOP=$(head_of F1)
-stop_at A "$URL_A" $((F1_STOP + 1))
+stop_all_at $((F1_STOP + 1)) A "$URL_A"
 CHECKPOINT_OUT=$("$BIN/sqc-node" export-checkpoint "$LAB/data/A" "$LAB/checkpoint-H") ||
 	die "export-checkpoint on the stopped producer failed"
-H=$(printf '%s\n' "$CHECKPOINT_OUT" | tr ' ' '\n' | sed -n 's/^height=//p')
-H_HASH=$(printf '%s\n' "$CHECKPOINT_OUT" | tr ' ' '\n' | sed -n 's/^block_hash=//p')
-H_VOTES=$(printf '%s\n' "$CHECKPOINT_OUT" | tr ' ' '\n' | sed -n 's/^votes_hash=//p')
-H_ROOT=$(printf '%s\n' "$CHECKPOINT_OUT" | tr ' ' '\n' | sed -n 's/^state_root=//p')
+H=$(field "$CHECKPOINT_OUT" height); H_HASH=$(field "$CHECKPOINT_OUT" block_hash)
+H_VOTES=$(field "$CHECKPOINT_OUT" votes_hash); H_ROOT=$(field "$CHECKPOINT_OUT" state_root)
 [[ -n "$H" && -n "$H_HASH" && -n "$H_ROOT" ]] || die "unreadable checkpoint: $CHECKPOINT_OUT"
 ((F1_STOP < H)) || die "F1 stopped at $F1_STOP, not below H=$H"
 ok "H=$H block=${H_HASH:0:16}… root=${H_ROOT:0:16}… (F1 stopped at $F1_STOP = H-$((H - F1_STOP)))"

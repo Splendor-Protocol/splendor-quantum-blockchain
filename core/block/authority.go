@@ -1,7 +1,6 @@
 package block
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,19 +15,14 @@ import (
 )
 
 // AuthorityResolver selects the amendment for a genesis hash the executor has
-// just learned. It is consulted at most once, when the genesis hash first
-// becomes known; cmd/node wires it to authority.Resolve over the compiled
-// records.
+// just learned (authority.Resolve over the compiled records).
 type AuthorityResolver func(genesis [32]byte) (*authority.Amendment, error)
 
-// authorityState is immutable once published.
-//
-//   - amendment is the record in force (nil = historical rules only).
-//   - err is a configuration fault: every block is refused until restart.
-//   - bound is true once the amendment has been checked against this node's
-//     own genesis hash. Before that, a record selected by the genesis
-//     validator key is already applied (the safe direction), and is checked
-//     as soon as the genesis hash is known.
+// authorityState is immutable once published. amendment is the record in force
+// (nil = historical rules only); err is a configuration fault, under which
+// every block is refused until restart; bound is true once the amendment has
+// been checked against this node's own genesis hash. Until then a record
+// selected by the genesis validator key already applies, the safe direction.
 type authorityState struct {
 	amendment *authority.Amendment
 	err       error
@@ -38,60 +32,25 @@ type authorityState struct {
 
 // WithAuthority installs the validator authority amendment for this chain, or
 // nil for none, plus a resolver for a genesis hash learned after start-up.
-//
-// It refuses an amendment whose replacement set could never seal a block: the
-// set is BFT-only (every block above H carries a certificate), so
-// multi_validator must be in force from H+1.
 func (e *Executor) WithAuthority(a *authority.Amendment, resolve AuthorityResolver) error {
-	if a != nil {
-		if err := checkAuthoritySchedule(a, e.schedule()); err != nil {
-			return err
-		}
-	}
-	st := &authorityState{amendment: a, resolve: resolve}
-	if g, ok := e.GenesisHash(); ok {
-		st.bound = true
-		if a != nil && a.GenesisHash != g {
-			return fmt.Errorf("authority amendment %s is for genesis %x, this node's chain is %x",
-				a.Network, a.GenesisHash[:8], g[:8])
-		}
-		if a == nil && resolve != nil {
-			resolved, err := resolve(g)
-			if err != nil {
-				return err
-			}
-			if resolved != nil {
-				if err := checkAuthoritySchedule(resolved, e.schedule()); err != nil {
-					return err
-				}
-			}
-			st.amendment = resolved
-		}
-	}
-	if err := e.checkAuthorityGenesisValidator(st.amendment); err != nil {
+	if err := checkAuthoritySchedule(a, e.schedule()); err != nil {
 		return err
 	}
-	e.authority.Store(st)
-	if st.amendment != nil {
-		log.Info().Str("network", st.amendment.Network).Uint64("checkpoint", st.amendment.Height).Bool("genesis_confirmed", st.bound).
-			Msg("Validator authority amendment installed")
-	}
-	return nil
+	e.authority.Store(&authorityState{amendment: a, resolve: resolve})
+	_, err := e.Authority() // binds now when the genesis hash is known
+	return err
 }
 
-// checkAuthoritySchedule is skipped while no schedule is installed (a joiner
-// whose genesis document arrives from a peer); SetForks does not revisit it,
-// but such a schedule can only make the replacement set unable to seal, never
-// let anyone else seal.
+// checkAuthoritySchedule refuses an amendment whose replacement set could never
+// seal: every block above H carries a certificate, so multi_validator must be
+// in force from H+1. A joiner may have no schedule yet; see
+// RecheckAuthorityChain.
 func checkAuthoritySchedule(a *authority.Amendment, sched forks.Schedule) error {
-	if sched == nil {
+	if a == nil || sched == nil || sched.Active(forks.MultiValidator, a.Height+1) {
 		return nil
 	}
-	if !sched.Active(forks.MultiValidator, a.Height+1) {
-		return fmt.Errorf("authority amendment %s needs %s in force at height %d: the replacement set seals every block above %d through BFT",
-			a.Network, forks.MultiValidator, a.Height+1, a.Height)
-	}
-	return nil
+	return fmt.Errorf("authority amendment %s needs %s in force at height %d: the replacement set seals every block above %d through BFT",
+		a.Network, forks.MultiValidator, a.Height+1, a.Height)
 }
 
 // checkAuthorityGenesisValidator compares the record's retired address with
@@ -99,103 +58,66 @@ func checkAuthoritySchedule(a *authority.Amendment, sched forks.Schedule) error 
 // record naming the wrong address would leave the real genesis key its
 // powers. Nodes without block 0 (snapshot joiners) cannot check it here.
 func (e *Executor) checkAuthorityGenesisValidator(a *authority.Amendment) error {
-	if a == nil {
-		return nil
-	}
 	g, err := e.GetBlockByHeight(0)
-	if err != nil || g == nil {
+	if err != nil || g == nil || g.Header.ValidatorAddr == a.GenesisValidator {
 		return nil
 	}
-	if g.Header.ValidatorAddr != a.GenesisValidator {
-		return fmt.Errorf("authority amendment %s retires %s, but block 0 of this chain was sealed by %s",
-			a.Network, a.GenesisValidator, g.Header.ValidatorAddr)
-	}
-	return nil
+	return fmt.Errorf("authority amendment %s retires %s, but block 0 of this chain was sealed by %s",
+		a.Network, a.GenesisValidator, g.Header.ValidatorAddr)
 }
 
-// recheckAuthority re-judges the amendment after the fork schedule changed
-// (a joiner learns it from a peer's genesis document after start-up). A
-// schedule under which the replacement set could not seal halts block apply.
-func (e *Executor) recheckAuthority() {
-	st := e.authority.Load()
-	if st == nil || st.amendment == nil || st.err != nil {
-		return
-	}
-	if err := checkAuthoritySchedule(st.amendment, e.schedule()); err != nil {
-		next := *st
-		next.err = err
-		e.authority.CompareAndSwap(st, &next)
-		log.Error().Err(err).Msg("validator authority amendment: refusing to apply blocks")
-	}
-}
-
-// CheckAuthorityChain reports an error when an amendment is in force for a
-// chain other than chainID, or the node cannot apply blocks under it. The
-// node calls it when it adopts a genesis document after start-up.
-func (e *Executor) CheckAuthorityChain(chainID string) error {
-	a, err := e.currentAuthority()
+// RecheckAuthorityChain re-judges the amendment against a genesis document
+// adopted after start-up: its chain id, and the fork schedule it installed. A
+// mismatch is latched: block apply stops and the node shuts down.
+func (e *Executor) RecheckAuthorityChain(chainID string) error {
+	a, err := e.Authority()
 	if err != nil || a == nil {
 		return err
 	}
 	if a.ChainID != chainID {
-		err := fmt.Errorf("authority amendment %s is for chain %q, the genesis document names %q", a.Network, a.ChainID, chainID)
-		if st := e.authority.Load(); st != nil {
-			next := *st
-			next.err = err
-			e.authority.Store(&next) // latched: block apply stops and the node shuts down
-		}
-		return err
+		err = fmt.Errorf("authority amendment %s is for chain %q, the genesis document names %q", a.Network, a.ChainID, chainID)
+	} else {
+		err = checkAuthoritySchedule(a, e.schedule())
 	}
-	return nil
+	if err != nil {
+		e.authority.Store(&authorityState{amendment: a, err: err})
+	}
+	return err
 }
 
-// Authority returns the amendment in force, or nil. A non-nil error means the
+// Authority returns the amendment in force, or nil, binding it to this node's
+// genesis hash the first time that hash is known. A non-nil error means the
 // node is misconfigured and must not apply blocks.
 func (e *Executor) Authority() (*authority.Amendment, error) {
-	return e.currentAuthority()
-}
-
-// currentAuthority returns the amendment in force, binding it to this node's
-// genesis hash the first time that hash is known.
-func (e *Executor) currentAuthority() (*authority.Amendment, error) {
 	st := e.authority.Load()
-	if st != nil && (st.bound || st.err != nil) {
+	if st == nil {
+		return nil, nil
+	}
+	if st.bound || st.err != nil {
 		return st.amendment, st.err
 	}
 	g, known := e.GenesisHash()
 	if !known {
-		if st == nil {
-			return nil, nil
-		}
-		return st.amendment, st.err
+		return st.amendment, nil
 	}
-	next := &authorityState{bound: true}
-	if st != nil {
-		next.resolve = st.resolve
-		next.amendment = st.amendment
+	next := &authorityState{amendment: st.amendment, bound: true}
+	if next.amendment == nil && st.resolve != nil {
+		next.amendment, next.err = st.resolve(g)
 	}
-	switch {
-	case next.amendment != nil:
-		if next.amendment.GenesisHash != g {
+	if a := next.amendment; a != nil && next.err == nil {
+		if a.GenesisHash != g {
 			next.err = fmt.Errorf("authority amendment %s is for genesis %x, this node's chain is %x: refusing every block",
-				next.amendment.Network, next.amendment.GenesisHash[:8], g[:8])
+				a.Network, a.GenesisHash[:8], g[:8])
+		} else if next.err = checkAuthoritySchedule(a, e.schedule()); next.err == nil {
+			next.err = e.checkAuthorityGenesisValidator(a)
 		}
-	case next.resolve != nil:
-		next.amendment, next.err = next.resolve(g)
-		if next.err == nil && next.amendment != nil {
-			next.err = checkAuthoritySchedule(next.amendment, e.schedule())
-		}
-	}
-	if next.err == nil {
-		next.err = e.checkAuthorityGenesisValidator(next.amendment)
 	}
 	if !e.authority.CompareAndSwap(st, next) {
-		cur := e.authority.Load()
-		return cur.amendment, cur.err
+		return e.Authority()
 	}
 	if next.err != nil {
 		log.Error().Err(next.err).Msg("validator authority amendment: refusing to apply blocks")
-	} else if next.amendment != nil && (st == nil || st.amendment == nil) {
+	} else if next.amendment != nil && st.amendment == nil {
 		log.Info().Str("network", next.amendment.Network).Uint64("checkpoint", next.amendment.Height).
 			Msg("Validator authority amendment installed on learning the genesis hash")
 	}
@@ -203,41 +125,24 @@ func (e *Executor) currentAuthority() (*authority.Amendment, error) {
 }
 
 // governingAuthority returns the amendment and whether it decides who may
-// seal height. A configuration fault governs every height: the node cannot
-// tell where the historical rules end, so it judges nothing.
+// seal height.
 func (e *Executor) governingAuthority(height uint64) (*authority.Amendment, bool, error) {
-	a, err := e.currentAuthority()
-	if err != nil {
-		return nil, true, err
-	}
-	return a, a.Governs(height), nil
+	a, err := e.Authority()
+	return a, a.Governs(height), err
 }
 
-// ProducerKeyAt is the height-aware producer rule for every ingress that
-// authenticates a block, proposal, vote or round-change before the executor
-// sees it. governed=false means the amendment has nothing to say about height
+// ProducerKeyAt is the one producer rule for every ingress that authenticates
+// a block, proposal, vote or round-change before the executor. governed=false means the amendment has nothing to say about height
 // and the caller keeps its historical rule. governed=true with a nil key
-// means addr may not seal, vote or certify at height.
+// means addr may not seal, vote or certify at height; a configuration fault
+// answers that for every height, because the node cannot tell where the
+// historical rules end.
 func (e *Executor) ProducerKeyAt(height uint64, addr qcrypto.Address) (key []byte, governed bool) {
 	a, governed, err := e.governingAuthority(height)
-	if err != nil {
-		return nil, true
-	}
-	if !governed {
-		return nil, false
+	if err != nil || !governed {
+		return nil, err != nil
 	}
 	return a.Key(addr), true
-}
-
-// authorityVoters is the replacement set as registry records, in the order
-// the amendment lists them.
-func authorityVoters(a *authority.Amendment) []vm.ValidatorRecord {
-	members := a.Members()
-	out := make([]vm.ValidatorRecord, 0, len(members))
-	for _, m := range members {
-		out = append(out, vm.ValidatorRecord{Address: m.Address, PublicKey: m.PublicKey, Status: vm.ValidatorActive})
-	}
-	return out
 }
 
 // verifyAuthorityBlock is verifyProducerAndQC for a height the amendment
@@ -260,7 +165,7 @@ func (e *Executor) verifyAuthorityBlock(b *types.Block, a *authority.Amendment, 
 	key := a.Key(b.Header.ValidatorAddr)
 	if len(key) == 0 {
 		what := "is not in the replacement validator set"
-		if a.Retired(b.Header.ValidatorAddr) {
+		if b.Header.ValidatorAddr == a.GenesisValidator {
 			what = "is the retired genesis validator"
 		}
 		return 0, fmt.Errorf("authority amendment %s: producer %s %s at height %d (the set seals every block above %d)",
@@ -276,8 +181,12 @@ func (e *Executor) verifyAuthorityBlock(b *types.Block, a *authority.Amendment, 
 	if len(b.Header.QCRoot) == 0 || len(b.Votes) == 0 {
 		return 0, fmt.Errorf("authority amendment %s: block %d requires a quorum certificate", a.Network, h)
 	}
+	// The set has no history to stay compatible with, so its certificates are
+	// always judged strictly (one round, one vote kind, well-formed votes).
+	strict := cloneSchedule(e.schedule())
+	strict[forks.QCRoundV1] = 1
 	need := a.Quorum()
-	if err := verifyCertificateVotesStrict(b, a.Keys(), need, e.schedule(), true); err != nil {
+	if err := verifyCertificateVotes(b, a.Keys(), need, strict); err != nil {
 		return 0, fmt.Errorf("authority amendment %s: %w", a.Network, err)
 	}
 	return need, nil
@@ -288,7 +197,7 @@ func (e *Executor) verifyAuthorityBlock(b *types.Block, a *authority.Amendment, 
 // names it, block H is the pinned block, and H+1 is applied or built only on
 // the complete pinned state at H.
 func (e *Executor) checkAuthorityCheckpoint(b *types.Block) error {
-	a, err := e.currentAuthority()
+	a, err := e.Authority()
 	if err != nil {
 		return err
 	}
@@ -316,10 +225,9 @@ func (e *Executor) checkAuthorityCheckpoint(b *types.Block) error {
 	return nil
 }
 
-// requireCheckpointState refuses to build or apply block H+1 unless the
-// committed state is the complete pinned state at H. An interrupted
-// checkpoint import stores block H before all its leaves; sealing H+1 on that
-// would certify a block every complete node refuses.
+// requireCheckpointState refuses block H+1 unless the committed state is the
+// complete pinned state at H: an interrupted checkpoint import stores block H
+// before all its leaves, and H+1 sealed on that is one every other node refuses.
 func (e *Executor) requireCheckpointState(a *authority.Amendment) error {
 	view := e.state.CommittedView()
 	if !view.HeightKnown || view.Height != a.Height || view.Root != a.StateRoot {
@@ -331,17 +239,15 @@ func (e *Executor) requireCheckpointState(a *authority.Amendment) error {
 }
 
 // ErrSnapshotOutsideCheckpoint refuses a state snapshot on an amended chain
-// that is not the pinned checkpoint. No peer serving its live head can offer
-// one, so a node that gets it must import the checkpoint archive instead of
-// retrying.
+// that is not the pinned checkpoint. Peers serve their live head, so retrying
+// cannot help: the node must import the checkpoint archive.
 var ErrSnapshotOutsideCheckpoint = errors.New("state snapshot is not the pinned authority checkpoint")
 
 // checkSnapshotAuthority admits a state snapshot on an amended chain only at
-// the pinned checkpoint. Below it, a snapshot head is authenticated by the
-// retired key alone, which no longer proves anything; above it, the node must
-// verify every block and certificate from the checkpoint up.
+// the pinned checkpoint: a head below it rests on the retired key alone, and
+// above it the node must verify every block and certificate itself.
 func (e *Executor) checkSnapshotAuthority(b *types.Block) error {
-	a, err := e.currentAuthority()
+	a, err := e.Authority()
 	if err != nil {
 		return err
 	}
@@ -361,33 +267,24 @@ func (e *Executor) checkSnapshotAuthority(b *types.Block) error {
 }
 
 // checkpointVerdict is the one checkpoint check, used on apply, crash replay,
-// start-up and snapshot import or recovery: b is block H, its hash binds its
-// header, and its hash, state root and certificate are the pinned ones. The
-// certificate sits outside the block hash, so it is pinned separately.
+// start-up and snapshot import or recovery: b is block H, with the pinned hash,
+// state root and certificate (which the block hash does not cover).
 func (e *Executor) checkpointVerdict(a *authority.Amendment, b *types.Block) error {
 	if err := b.Validate(); err != nil {
 		return fmt.Errorf("authority amendment %s: checkpoint block %d: %w", a.Network, b.Header.Height, err)
 	}
-	votes := types.ComputeQCRoot(b.Votes)
-	if b.Header.Height != a.Height || b.Hash != a.BlockHash || b.Header.StateRoot != a.StateRoot || votes != a.VotesHash {
-		return fmt.Errorf("authority amendment %s: block %d (hash %x, state root %x, certificate %x) is not the pinned checkpoint "+
-			"%d (hash %x, state root %x, certificate %x)", a.Network, b.Header.Height, b.Hash[:8], b.Header.StateRoot[:8], votes[:8],
-			a.Height, a.BlockHash[:8], a.StateRoot[:8], a.VotesHash[:8])
+	if b.Header.Height != a.Height || b.Hash != a.BlockHash || b.Header.StateRoot != a.StateRoot {
+		return fmt.Errorf("authority amendment %s: block %d (hash %x, state root %x) is not the pinned checkpoint %d (hash %x, state root %x)",
+			a.Network, b.Header.Height, b.Hash[:8], b.Header.StateRoot[:8], a.Height, a.BlockHash[:8], a.StateRoot[:8])
 	}
-	if len(b.Votes) > 0 && !bytes.Equal(b.Header.QCRoot, votes[:]) {
-		return fmt.Errorf("authority amendment %s: block %d is not the pinned checkpoint: its qc_root does not cover its votes", a.Network, b.Header.Height)
+	// The proof archive import uses. A block that carries no producer key is
+	// judged under the key this node knows for that address.
+	sealed := *b
+	if len(sealed.ValidatorPubKey) == 0 {
+		sealed.ValidatorPubKey = e.knownProducerKey(b.Header.ValidatorAddr)
 	}
-	// The producer's seal, under the key the block carries or, when it
-	// carries none, the key this node knows for that address (block 0's or
-	// the registry's). Either must derive to the producer the pinned header
-	// names.
-	key := b.ValidatorPubKey
-	if len(key) == 0 {
-		key = e.knownProducerKey(b.Header.ValidatorAddr)
-	}
-	pub, err := qcrypto.PublicKeyFromBytes(key)
-	if err != nil || qcrypto.DeriveAddress(pub) != b.Header.ValidatorAddr || b.VerifySignature(key) != nil {
-		return fmt.Errorf("authority amendment %s: block %d is not the pinned checkpoint: its producer seal does not verify", a.Network, b.Header.Height)
+	if err := verifyCheckpointProof(&sealed, a.VotesHash); err != nil {
+		return fmt.Errorf("authority amendment %s: block %d is not the pinned checkpoint: %w", a.Network, b.Header.Height, err)
 	}
 	return nil
 }
@@ -413,16 +310,20 @@ func (e *Executor) knownProducerKey(addr qcrypto.Address) []byte {
 var ErrAuthorityCheckpoint = errors.New("authority checkpoint not proven")
 
 // keyAuthorityVerified records how far above the checkpoint every stored block
-// has been verified under the amendment it names: either applied by this
-// binary through ExecuteBlock (written in the same batch as the block), or
-// checked at start-up. It lets a restart skip blocks already proven without
-// trusting blocks some other binary stored.
+// has been verified under the amendment it names: applied by ExecuteBlock
+// (written in the same batch as the block) or checked at start-up. It lets a
+// restart skip those without trusting blocks some other binary stored.
 const keyAuthorityVerified = "authority-verified"
 
 type authorityVerified struct {
 	Fingerprint [32]byte `json:"fingerprint"`
 	Height      uint64   `json:"height"`
 	Hash        [32]byte `json:"hash"`
+}
+
+func verifiedRecord(a *authority.Amendment, height uint64, hash [32]byte) []byte {
+	data, _ := json.Marshal(authorityVerified{Fingerprint: a.Fingerprint(), Height: height, Hash: hash}) // plain values: cannot fail
+	return data
 }
 
 func (e *Executor) readAuthorityVerified(a *authority.Amendment) (authorityVerified, bool) {
@@ -437,10 +338,9 @@ func (e *Executor) readAuthorityVerified(a *authority.Amendment) (authorityVerif
 	return v, true
 }
 
-// authorityVerifiedAfter is the record to store with block b, which this
-// binary has just verified under the amendment: only when it extends a
-// verified prefix (b is H+1, or the record ends at b's parent), so the record
-// never covers a block nobody checked.
+// authorityVerifiedAfter is the record to store with block b, which was just
+// verified under the amendment: only when b extends a verified prefix, so the
+// record never covers a block nobody checked.
 func (e *Executor) authorityVerifiedAfter(b *types.Block) []byte {
 	a, governed, err := e.governingAuthority(b.Header.Height)
 	if err != nil || !governed {
@@ -452,11 +352,7 @@ func (e *Executor) authorityVerifiedAfter(b *types.Block) []byte {
 			return nil
 		}
 	}
-	data, err := json.Marshal(authorityVerified{Fingerprint: a.Fingerprint(), Height: b.Header.Height, Hash: b.Hash})
-	if err != nil {
-		return nil
-	}
-	return data
+	return verifiedRecord(a, b.Header.Height, b.Hash)
 }
 
 // VerifyAuthorityCheckpoint is the start-up proof: when the head is at or
@@ -467,7 +363,7 @@ func (e *Executor) authorityVerifiedAfter(b *types.Block) []byte {
 func (e *Executor) VerifyAuthorityCheckpoint() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	a, err := e.currentAuthority()
+	a, err := e.Authority()
 	if err != nil {
 		return err
 	}
@@ -495,12 +391,6 @@ func (e *Executor) VerifyAuthorityCheckpoint() error {
 	if committed := e.state.CommittedView(); committed.HeightKnown && committed.Height == a.Height && committed.Root != a.StateRoot {
 		return fail("committed state at the checkpoint has root %x, the pin is %x", committed.Root[:8], a.StateRoot[:8])
 	}
-	if head.Height == a.Height {
-		if head.Hash != fmt.Sprintf("%x", a.BlockHash[:]) {
-			return fail("the recorded head is not the pinned block")
-		}
-		return nil
-	}
 	from, prevHash := a.Height+1, a.BlockHash
 	if v, ok := e.readAuthorityVerified(a); ok && v.Height <= head.Height {
 		if b, err := e.GetBlockByHeight(v.Height); err == nil && b.Hash == v.Hash {
@@ -524,11 +414,7 @@ func (e *Executor) VerifyAuthorityCheckpoint() error {
 	if fmt.Sprintf("%x", prevHash[:]) != head.Hash {
 		return fail("the block indexed at the head height is not the recorded head")
 	}
-	data, err := json.Marshal(authorityVerified{Fingerprint: a.Fingerprint(), Height: head.Height, Hash: prevHash})
-	if err != nil {
-		return err
-	}
-	if err := e.chainDB.Put([]byte(keyAuthorityVerified), data, nil); err != nil {
+	if err := e.chainDB.Put([]byte(keyAuthorityVerified), verifiedRecord(a, head.Height, prevHash), nil); err != nil {
 		return fmt.Errorf("authority checkpoint: record verified head: %w", err)
 	}
 	if from <= head.Height {

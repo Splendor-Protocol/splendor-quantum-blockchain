@@ -73,16 +73,12 @@ type ModuleContext struct {
 	ChainID     string
 	GenesisHash [32]byte
 	PrimaryKey  []byte
-	// RetiredValidator is the genesis validator a validator authority
-	// amendment has retired, set by the executor only for blocks above the
-	// amendment's checkpoint. That address holds no admission power there:
-	// it may not register, approve or revoke, and may not be approved.
-	// Zero (every other case) changes nothing.
+	// Set by the executor only above a validator authority amendment's
+	// checkpoint. There RetiredValidator may not register or be approved, and
+	// only Admitters, the replacement set, may approve or revoke, registered or
+	// not. An approval grants no vote: voters are the pinned record.
 	RetiredValidator qcrypto.Address
-	// Admitters is the replacement set, set with RetiredValidator. Above the
-	// checkpoint only these addresses may approve or revoke, registered or
-	// not, and an approval grants no vote: voters are the pinned record.
-	Admitters []qcrypto.Address
+	Admitters        []qcrypto.Address
 
 	authPolicy *verifiedAuthPolicy
 }

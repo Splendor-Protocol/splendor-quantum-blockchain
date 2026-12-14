@@ -247,17 +247,6 @@ func (s *StakingContract) setApproval(addr qcrypto.Address, approved bool) error
 	return s.stateDB.SetStorageValue(s.contract, stakingApprovalSlot(addr), v)
 }
 
-// mayAdmit applies the fixed-set rule above an authority checkpoint: only a
-// replacement validator approves or revokes.
-func mayAdmit(ctx ModuleContext, who qcrypto.Address) bool {
-	for _, a := range ctx.Admitters {
-		if a == who {
-			return true
-		}
-	}
-	return false
-}
-
 // IsApproved reports whether addr holds a standing approval.
 func (s *StakingContract) IsApproved(addr qcrypto.Address) (bool, error) {
 	v, err := s.readSlot(stakingApprovalSlot(addr))
