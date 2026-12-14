@@ -283,9 +283,8 @@ func (b *Broadcaster) sendBlock(peerURL string, blockData []byte) error {
 	return nil
 }
 
-// BroadcastSealed pushes sealed write-plane payloads (vote, proposal, …) to
-// peers: to each peer one after the other, up to its first failure.
-func (b *Broadcaster) BroadcastSealed(kind string, payloads ...[]byte) {
+// BroadcastSealed pushes a sealed write-plane payload (vote, proposal, …) to peers.
+func (b *Broadcaster) BroadcastSealed(kind string, data []byte) {
 	b.mu.RLock()
 	peers := make([]string, 0, len(b.peers))
 	for peer := range b.peers {
@@ -294,14 +293,39 @@ func (b *Broadcaster) BroadcastSealed(kind string, payloads ...[]byte) {
 	b.mu.RUnlock()
 	for _, peer := range peers {
 		go func(peerURL string) {
-			for _, data := range payloads {
-				if err := b.identities.SendSealed(peerURL, "", kind, data); err != nil {
-					log.Debug().Err(err).Str("peer", peerURL).Str("kind", kind).Msg("sealed push failed")
-					return
-				}
+			if err := b.identities.SendSealed(peerURL, "", kind, data); err != nil {
+				log.Debug().Err(err).Str("peer", peerURL).Str("kind", kind).Msg("sealed push failed")
 			}
 		}(peer)
 	}
+}
+
+// PushSealed pushes payloads to every peer, to each one after the other, and
+// returns when all peers are done. A peer is left out after its first failure
+// or once within has passed, so a dead or slow one holds the caller for little
+// longer than that.
+func (b *Broadcaster) PushSealed(kind string, payloads [][]byte, within time.Duration) {
+	b.mu.RLock()
+	peers := make([]string, 0, len(b.peers))
+	for peer := range b.peers {
+		peers = append(peers, peer)
+	}
+	b.mu.RUnlock()
+	deadline := time.Now().Add(within)
+	var wg sync.WaitGroup
+	for _, peer := range peers {
+		wg.Go(func() {
+			for i, data := range payloads {
+				err := b.identities.SendSealed(peer, "", kind, data)
+				if err != nil || time.Now().After(deadline) {
+					log.Debug().Err(err).Str("peer", peer).Str("kind", kind).Int("sent", i).Int("of", len(payloads)).
+						Msg("sealed push cut short")
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // RunBroadcastLoop reads blocks from blockCh and broadcasts each one.

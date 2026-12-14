@@ -27,6 +27,7 @@ type relayPeer struct {
 	pub      *qcrypto.PublicKey
 	priv     *qcrypto.PrivateKey
 	process  atomic.Pointer[mux.Router]
+	slow     time.Duration // how long it takes over a transaction
 	received chan uint64   // nonce of every transaction that arrived
 	refused  chan struct{} // one per request it could not take
 }
@@ -71,6 +72,7 @@ func (p *relayPeer) start() {
 		if err := json.Unmarshal(body, &tx); err != nil {
 			return err
 		}
+		time.Sleep(p.slow)
 		p.received <- tx.Nonce
 		return nil
 	}})
@@ -103,12 +105,13 @@ func (p *relayPeer) wantNothing() {
 // relayNode is the node clients submit to: a pool over real state, one funded
 // sender and a relay to peer.
 type relayNode struct {
-	t     *testing.T
-	sdb   *state.StateDB
-	pool  *mempool.Mempool
-	relay *txRelay
-	from  qcrypto.Address
-	priv  *qcrypto.PrivateKey
+	t           *testing.T
+	sdb         *state.StateDB
+	pool        *mempool.Mempool
+	broadcaster *network.Broadcaster
+	relay       *txRelay
+	from        qcrypto.Address
+	priv        *qcrypto.PrivateKey
 }
 
 func newRelayNode(t *testing.T, peers ...string) *relayNode {
@@ -131,7 +134,7 @@ func newRelayNode(t *testing.T, peers ...string) *relayNode {
 	for _, peer := range peers {
 		broadcaster.AddPeer(peer)
 	}
-	n.relay = newTxRelay(n.pool, false, func(txs ...[]byte) { broadcaster.BroadcastSealed(network.KindTx, txs...) })
+	n.broadcaster, n.relay = broadcaster, newTxRelay(n.pool, broadcaster, false)
 	return n
 }
 
@@ -268,12 +271,39 @@ func TestRelayGivesUpOnATransactionThatIsNeverIncluded(t *testing.T) {
 func TestValidatorRelaysOnce(t *testing.T) {
 	peer := newRelayPeer(t)
 	node := newRelayNode(t, peer.url)
-	relay := newTxRelay(node.pool, true, node.relay.send)
+	relay := newTxRelay(node.pool, node.broadcaster, true)
 	node.relay = relay
 	node.mustSubmit(0, 1)
 	peer.wantTx(0)
 	relay.run(context.Background()) // returns at once
 	if relay.waiting != nil || node.pool.Size() != 1 {
 		t.Fatalf("the validator keeps %d transactions to send again, its pool holds %d, want 0 and 1", len(relay.waiting), node.pool.Size())
+	}
+}
+
+// A batch goes to a peer one by one and ends at its first failure or when the
+// time is up. Nothing is left running, so batches cannot pile up.
+func TestPushEndsAtAFailingOrSlowPeer(t *testing.T) {
+	peer := newRelayPeer(t)
+	broadcaster := network.NewBroadcaster(nil, "", false)
+	broadcaster.AddPeer(peer.url)
+	txs := make([][]byte, 20)
+	for i := range txs {
+		txs[i] = []byte(`{}`)
+	}
+
+	broadcaster.PushSealed(network.KindTx, txs, time.Minute)
+	if n := len(peer.received); n != len(txs) {
+		t.Fatalf("a healthy peer got %d of %d", n, len(txs))
+	}
+	peer.slow = 100 * time.Millisecond
+	broadcaster.PushSealed(network.KindTx, txs, 150*time.Millisecond)
+	if n := len(peer.received) - len(txs); n < 1 || n > 3 {
+		t.Fatalf("a slow peer got %d, want the push to end after about two", n)
+	}
+	peer.stop()
+	broadcaster.PushSealed(network.KindTx, txs, time.Minute)
+	if n := len(peer.refused); n != 1 {
+		t.Fatalf("a failing peer was asked %d times, want 1", n)
 	}
 }
