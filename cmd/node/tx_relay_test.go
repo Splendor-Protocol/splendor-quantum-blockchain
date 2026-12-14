@@ -12,6 +12,7 @@ import (
 
 	"github.com/gorilla/mux"
 
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/mempool"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
@@ -27,9 +28,10 @@ type relayPeer struct {
 	pub      *qcrypto.PublicKey
 	priv     *qcrypto.PrivateKey
 	process  atomic.Pointer[mux.Router]
-	slow     time.Duration // how long it takes over a transaction
-	received chan uint64   // nonce of every transaction that arrived
-	refused  chan struct{} // one per request it could not take
+	slow     time.Duration            // how long it takes over a transaction
+	admit    func(*types.Transaction) // what it does with one, if set
+	received chan uint64              // nonce of every transaction that arrived
+	refused  chan struct{}            // one per request it could not take
 }
 
 func newRelayPeer(t *testing.T) *relayPeer {
@@ -73,6 +75,9 @@ func (p *relayPeer) start() {
 			return err
 		}
 		time.Sleep(p.slow)
+		if p.admit != nil {
+			p.admit(&tx)
+		}
 		p.received <- tx.Nonce
 		return nil
 	}})
@@ -306,4 +311,108 @@ func TestPushEndsAtAFailingOrSlowPeer(t *testing.T) {
 	if n := len(peer.refused); n != 1 {
 		t.Fatalf("a failing peer was asked %d times, want 1", n)
 	}
+}
+
+// sealingNode applies blocks and keeps receipts, as a signer or a follower.
+type sealingNode struct {
+	sdb      *state.StateDB
+	executor *block.Executor
+	receipts *state.TxIndexStore
+}
+
+func newSealingNode(t *testing.T, sdb *state.StateDB) *sealingNode {
+	t.Helper()
+	ex, err := block.NewExecutor(sdb, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipts, err := state.NewTxIndexStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ex.Close(); receipts.Close() })
+	ex.WithTxIndex(receipts)
+	return &sealingNode{sdb: sdb, executor: ex, receipts: receipts}
+}
+
+// The whole way of a transaction whose push a signer restart swallowed: it is
+// in exactly one block, signer and follower hold the same receipt and the same
+// next nonce, and the sender goes on through the same follower.
+func TestForwardedTransactionKeepsReceiptAndNonceAcrossASignerRestart(t *testing.T) {
+	peer := newRelayPeer(t)
+	client := newRelayNode(t, peer.url)
+	follower := newSealingNode(t, client.sdb)
+
+	sdb, err := state.NewStateDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sdb.Close() })
+	funded, err := client.sdb.CommittedAccount(client.from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdb.SetAccount(funded)
+	if _, err := sdb.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	signer := newSealingNode(t, sdb)
+	signerPool := mempool.New(1000, sdb)
+	peer.admit = func(tx *types.Transaction) { _ = signerPool.Add(tx) } // as the node does: a duplicate is no error
+
+	sealer := qcrypto.DeriveAddress(peer.pub)
+	var parent [32]byte
+	// seal puts what the signer holds into a block: one transaction, with nonce.
+	seal := func(height, nonce uint64) {
+		t.Helper()
+		b, err := signer.executor.ProduceBlock(signerPool.Pending(10), sealer, peer.pub.Bytes(), peer.priv, parent, height)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b.Transactions) != 1 || b.Transactions[0].Nonce != nonce {
+			t.Fatalf("block %d holds %d transactions, want the one with nonce %d", height, len(b.Transactions), nonce)
+		}
+		parent = b.Hash
+		signerPool.PruneStale()
+		if err := follower.executor.ExecuteBlock(b); err != nil {
+			t.Fatal(err)
+		}
+		hash, err := b.Transactions[0].FullHash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, node := range map[string]*sealingNode{"signer": signer, "follower": follower} {
+			receipt, err := node.receipts.GetReceipt(hash)
+			if err != nil || receipt.Status != types.TxStatusSuccess || receipt.BlockHeight != height || receipt.BlockHash != b.Hash {
+				t.Fatalf("%s: receipt %+v, %v; want success in block %d", name, receipt, err, height)
+			}
+			if next, err := node.sdb.CommittedNonce(client.from); err != nil || next != nonce+1 {
+				t.Fatalf("%s: next nonce %d, %v; want %d", name, next, err, nonce+1)
+			}
+		}
+	}
+
+	client.mustSubmit(0, 1)
+	peer.wantTx(0)
+	seal(1, 0)
+
+	signerPool = mempool.New(1000, sdb) // pending transactions live in memory
+	peer.start()
+	client.mustSubmit(1, 1)
+	<-peer.refused
+	if err := client.submit(1, 2); err == nil {
+		t.Fatal("the follower took a second transaction for a pending nonce")
+	}
+	now := time.Now()
+	client.relay.tick(now.Add(relayAgain))
+	client.relay.tick(now.Add(2 * relayAgain)) // and once more before the next block
+	peer.wantTx(1)
+	peer.wantTx(1)
+	seal(2, 1)
+
+	client.relay.tick(now.Add(3 * relayAgain))
+	peer.wantNothing()
+	client.mustSubmit(2, 1)
+	peer.wantTx(2)
+	seal(3, 2)
 }
