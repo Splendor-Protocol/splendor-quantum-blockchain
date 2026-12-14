@@ -881,6 +881,10 @@ func (e *BFTEngine) expireRound(height uint64, round uint32) bool {
 			Msg("BFT: stale round timer ignored")
 		return false
 	}
+	if e.roundsV1(height) && !e.quorumReachedRoundLocked() {
+		e.broadcastLocalRoundChangeLocked() // peers that were down missed the first one
+		return false
+	}
 	return e.viewChangeLocked()
 }
 

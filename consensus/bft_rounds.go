@@ -504,6 +504,25 @@ func (e *BFTEngine) handleVoteTwoPhase(vote *Vote) {
 	}
 }
 
+// quorumReachedRoundLocked reports whether a quorum is known to be at the
+// current round or beyond it. Until then the timer keeps this node here: every
+// node times a round alike, so one that ran ahead alone (started first, or cut
+// off) would stay ahead for ever, and no round would collect its quorum.
+func (e *BFTEngine) quorumReachedRoundLocked() bool {
+	if e.currentRound == 0 || e.proposal != nil {
+		return true // nothing to wait for, or the round's leader had its quorum
+	}
+	reached := make(map[qcrypto.Address]struct{})
+	for round, byAddr := range e.rcByRound {
+		if round >= e.currentRound {
+			for addr := range byAddr {
+				reached[addr] = struct{}{}
+			}
+		}
+	}
+	return len(reached) >= (e.activeCount()*2)/3+1
+}
+
 func (e *BFTEngine) viewChangeTwoPhaseLocked() bool {
 	e.enterTwoPhaseRoundLocked(e.currentRound + 1)
 	e.voteSet = nil
