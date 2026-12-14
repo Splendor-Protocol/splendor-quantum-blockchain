@@ -74,7 +74,8 @@ func TestLeaderThatHoldsItsProposalLeavesTheRound(t *testing.T) {
 }
 
 // Validators do not start in the same second. One that waits alone for several
-// round timeouts must still be at a round the others can reach.
+// round timeouts must still be at a round the others can reach. All rounds last
+// the same here, so a lead never shrinks by itself.
 func TestValidatorsThatStartApartMeetAtARound(t *testing.T) {
 	threeOfFour(t, -1, func(run func(int)) {
 		run(0)

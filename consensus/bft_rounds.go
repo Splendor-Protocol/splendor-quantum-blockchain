@@ -505,9 +505,9 @@ func (e *BFTEngine) handleVoteTwoPhase(vote *Vote) {
 }
 
 // quorumReachedRoundLocked reports whether a quorum is known to be at the
-// current round or beyond it. Until then the timer keeps this node here: every
-// node times a round alike, so one that ran ahead alone (started first, or cut
-// off) would stay ahead for ever, and no round would collect its quorum.
+// current round or beyond it. Until then the timer keeps this node here: one
+// that ran ahead alone (started first, or cut off) keeps most of its lead over
+// the others, and no round collects its quorum until they have caught up.
 func (e *BFTEngine) quorumReachedRoundLocked() bool {
 	if e.currentRound == 0 || e.proposal != nil {
 		return true // nothing to wait for, or the round's leader had its quorum
