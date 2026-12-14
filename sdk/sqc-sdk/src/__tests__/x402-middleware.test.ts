@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createX402Middleware } from '../x402/client.js';
+import {
+  createInMemoryX402ConsumptionStore,
+  createX402Middleware,
+} from '../x402/client.js';
 import type { Connection } from '../core/connection.js';
 
 const PAY_TO = 'SQ:' + 'aa'.repeat(32);
@@ -37,8 +40,10 @@ function mockConnection(opts: {
   } as unknown as Connection;
 }
 
+/** Payment shape matching wallet.payX402 / WASM signer wire fields. */
 const paidHeader = {
   'x-payment': JSON.stringify({
+    version: 1,
     chain_id: 'splendor-quantum-1',
     from: PAY_TO,
     to: PAY_TO,
@@ -166,11 +171,8 @@ describe('createX402Middleware', () => {
   });
 
   it('binds a confirmed payment to the request when a consumptionStore is configured', async () => {
-    const data = new Map<string, string>();
-    const store = {
-      get: vi.fn(async (k: string) => data.get(k)),
-      put: vi.fn(async (k: string, v: string) => data.set(k, v)),
-    };
+    const store = createInMemoryX402ConsumptionStore();
+    const claimOrGet = vi.spyOn(store, 'claimOrGet');
     const connection = mockConnection({ settleStatus: 'confirmed' });
     const mw = createX402Middleware({
       payTo: PAY_TO,
@@ -184,10 +186,11 @@ describe('createX402Middleware', () => {
 
     await mw({ path: '/api/once', headers: paidHeader }, res as never, next);
     expect(next).toHaveBeenCalled();
-    expect(store.put).toHaveBeenCalledWith(
+    expect(claimOrGet).toHaveBeenCalledWith(
       `x402:payment:${PAY_TO}:${'ab'.repeat(32)}`,
       '/api/once',
     );
+    expect(store.data.get(`x402:payment:${PAY_TO}:${'ab'.repeat(32)}`)).toBe('/api/once');
 
     // The same payment replayed for the same request is idempotent...
     next.mockClear();
@@ -206,12 +209,66 @@ describe('createX402Middleware', () => {
     );
   });
 
+  it('preserves existing claim records when upgrading to an in-memory store', async () => {
+    const prior = new Map([[`x402:payment:${PAY_TO}:${'ab'.repeat(32)}`, '/api/prior']]);
+    const store = createInMemoryX402ConsumptionStore(prior);
+    const connection = mockConnection({ settleStatus: 'confirmed' });
+    const mw = createX402Middleware({
+      payTo: PAY_TO,
+      price: '0.01',
+      connection,
+      consumptionStore: store,
+    });
+    const json = vi.fn();
+    const res = { status: vi.fn(() => ({ json })), json };
+    const next = vi.fn();
+    await mw({ path: '/api/new', headers: paidHeader }, res as never, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({ error: 'Payment Already Consumed' }),
+    );
+    expect(store.data.get(`x402:payment:${PAY_TO}:${'ab'.repeat(32)}`)).toBe('/api/prior');
+  });
+
+  it('grants only one entitlement under concurrent distinct claims', async () => {
+    const store = createInMemoryX402ConsumptionStore();
+    const connection = mockConnection({ settleStatus: 'confirmed' });
+    const mw = createX402Middleware({
+      payTo: PAY_TO,
+      price: '0.01',
+      connection,
+      consumptionStore: store,
+    });
+    const results = await Promise.all([
+      (async () => {
+        const next = vi.fn();
+        const json = vi.fn();
+        const res = { status: vi.fn(() => ({ json })), json };
+        await mw({ path: '/api/a', headers: paidHeader }, res as never, next);
+        return { next, json, res };
+      })(),
+      (async () => {
+        const next = vi.fn();
+        const json = vi.fn();
+        const res = { status: vi.fn(() => ({ json })), json };
+        await mw({ path: '/api/b', headers: paidHeader }, res as never, next);
+        return { next, json, res };
+      })(),
+    ]);
+
+    const granted = results.filter((r) => r.next.mock.calls.length > 0);
+    const denied = results.filter((r) => r.next.mock.calls.length === 0);
+    expect(granted).toHaveLength(1);
+    expect(denied).toHaveLength(1);
+    expect(denied[0]!.json).toHaveBeenCalledWith(
+      expect.objectContaining({ error: 'Payment Already Consumed' }),
+    );
+    expect([...store.data.values()]).toHaveLength(1);
+  });
+
   it('does not consume a payment that never confirmed', async () => {
-    const data = new Map<string, string>();
-    const store = {
-      get: vi.fn(async (k: string) => data.get(k)),
-      put: vi.fn(async (k: string, v: string) => data.set(k, v)),
-    };
+    const store = createInMemoryX402ConsumptionStore();
+    const claimOrGet = vi.spyOn(store, 'claimOrGet');
     const connection = mockConnection({ settleStatus: 'failed' });
     const mw = createX402Middleware({
       payTo: PAY_TO,
@@ -224,6 +281,45 @@ describe('createX402Middleware', () => {
     const next = vi.fn();
     await mw({ path: '/api', headers: paidHeader }, res as never, next);
     expect(next).not.toHaveBeenCalled();
-    expect(store.put).not.toHaveBeenCalled();
+    expect(claimOrGet).not.toHaveBeenCalled();
+  });
+
+  it('fails closed with 503 when the consumption store is unavailable', async () => {
+    const store = {
+      claimOrGet: vi.fn(async () => {
+        throw new Error('kv unavailable');
+      }),
+    };
+    const connection = mockConnection({ settleStatus: 'confirmed' });
+    const mw = createX402Middleware({
+      payTo: PAY_TO,
+      price: '0.01',
+      connection,
+      consumptionStore: store,
+    });
+    const json = vi.fn();
+    const res = { status: vi.fn(() => ({ json })), json };
+    const next = vi.fn();
+    await mw({ path: '/api', headers: paidHeader }, res as never, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({ error: 'Consumption Store Unavailable' }),
+    );
+  });
+
+  it('rejects legacy get/put consumption stores at construction', () => {
+    const legacy = {
+      get: async () => undefined,
+      put: async () => undefined,
+    };
+    expect(() =>
+      createX402Middleware({
+        payTo: PAY_TO,
+        price: '0.01',
+        connection: mockConnection({ settleStatus: 'confirmed' }),
+        consumptionStore: legacy as never,
+      }),
+    ).toThrow(/claimOrGet/);
   });
 });

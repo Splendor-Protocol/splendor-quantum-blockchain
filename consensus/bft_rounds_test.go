@@ -626,3 +626,48 @@ func TestVoteDigestKindSplitsTheHash(t *testing.T) {
 		t.Fatalf("Vote.Hash empty kind drifted from VoteDigest: %v", err)
 	}
 }
+
+// Lookahead pressure must not drop early prevotes/precommits for the active view.
+func TestTwoPhaseActiveViewSurvivesLookaheadPressure(t *testing.T) {
+	set, keys := testSet(t, 4)
+	const height = 4 // (4+0)%4 == 0, so set[0] leads
+	var proposal *ProposalMsg
+	leader := twoPhaseFor(t, set, keys, 0, BFTConfig{
+		BroadcastProposal: func(p *ProposalMsg) { proposal = p },
+	})
+	leader.SetHeight(height)
+	body := proposalAt(t, set, keys, height, 0, 1).Block
+	if !leader.handleProposal(&pendingProposal{block: body, local: true}) || proposal == nil {
+		t.Fatal("leader did not broadcast a proposal")
+	}
+
+	var committed *types.Block
+	follower := twoPhaseFor(t, set, keys, 3, BFTConfig{
+		OnCommit: func(b *types.Block) error { committed = b; return nil },
+	})
+	follower.SetHeight(height)
+	for i := 0; i < maxPendingVotes+16; i++ {
+		v := &Vote{
+			Height: height + 1, Round: uint32(i % (MaxRoundAdvance + 1)),
+			BlockHash: [32]byte{byte(i)}, ValidatorAddr: set[i%3].Address,
+			Kind: types.VoteKindPrevote, Timestamp: int64(i + 1),
+		}
+		if err := v.Sign(keys[i%3]); err != nil {
+			t.Fatal(err)
+		}
+		follower.handleVote(v)
+	}
+	for i := 0; i < 3; i++ {
+		for _, kind := range []string{types.VoteKindPrevote, types.VoteKindPrecommit} {
+			vote := &Vote{Height: height, BlockHash: body.Hash, ValidatorAddr: set[i].Address, Kind: kind}
+			if err := vote.Sign(keys[i]); err != nil {
+				t.Fatal(err)
+			}
+			follower.handleVote(vote)
+		}
+	}
+	follower.handleProposal(pendingProposalOf(proposal))
+	if committed == nil || committed.Hash != body.Hash {
+		t.Fatal("two-phase active-view early votes were crowded out by lookahead traffic")
+	}
+}

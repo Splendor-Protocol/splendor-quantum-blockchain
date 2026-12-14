@@ -111,6 +111,16 @@ export class WasmSession {
     this.pendingNonce = nonce + 1;
   }
 
+  /**
+   * Release a reservation owned by this write after a definitive non-admission.
+   * No-op when later offline signs already advanced the cursor past nonce+1.
+   */
+  releaseNonceReservation(signedNonce: number): void {
+    if (this.pendingNonce === signedNonce + 1) {
+      this.pendingNonce = signedNonce;
+    }
+  }
+
   clearPendingNonce(): void {
     this.pendingNonce = null;
   }

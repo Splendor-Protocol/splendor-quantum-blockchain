@@ -21,6 +21,7 @@ import { assertQSolSignature, encodeFunctionData } from './abi.js';
 import { BridgeEmitter, type BridgeEventMap } from './events.js';
 import { getDefaultNetwork } from './networks.js';
 import { Connection } from './core/connection.js';
+import { classifySubmitThrow } from './core/rpc-admission.js';
 import { MODULE_ROUTER_ADDRESS } from './addresses/index.js';
 import { encodeModuleCallHex } from './core/module-call.js';
 import { prepareSignMessage } from './message-domain.js';
@@ -163,6 +164,45 @@ export class SplendorPQBridge {
 
   private reserveNonce(nonce: number): void {
     this.wasmSession.reserveNonce(nonce);
+  }
+
+  private releaseNonceReservation(nonce: number): void {
+    this.wasmSession.releaseNonceReservation(nonce);
+  }
+
+  /**
+   * Reserve the account nonce, submit, and release only on definitive
+   * non-admission. Ambiguous outcomes (timeouts, 5xx, duplicate-pending) keep
+   * the reservation so the nonce is not reused while it may be in flight.
+   */
+  private async submitReserved(
+    signedTx: object,
+    nonce: number,
+  ): Promise<{ status: string; hash: string }> {
+    this.reserveNonce(nonce);
+    try {
+      return await this.connection.submitTransaction(signedTx);
+    } catch (e) {
+      if (classifySubmitThrow(e).kind === 'definitive_reject') {
+        this.releaseNonceReservation(nonce);
+      }
+      throw e;
+    }
+  }
+
+  /** Like submitReserved for an already-reserved offline signature. */
+  private async submitPreviouslyReserved(
+    signedTx: object,
+    nonce: number,
+  ): Promise<{ status: string; hash: string }> {
+    try {
+      return await this.connection.submitTransaction(signedTx);
+    } catch (e) {
+      if (classifySubmitThrow(e).kind === 'definitive_reject') {
+        this.releaseNonceReservation(nonce);
+      }
+      throw e;
+    }
   }
 
   async init(): Promise<void> {
@@ -440,8 +480,7 @@ export class SplendorPQBridge {
       this.opts.onRequest?.({ method: 'signTransfer' });
       const wireStr = unwrap(this.api().sqSignTransfer(this.sid(), JSON.stringify(params))) as string;
       const signedTx = JSON.parse(wireStr);
-      this.reserveNonce(nonce);
-      const result = await this.connection.submitTransaction(signedTx);
+      const result = await this.submitReserved(signedTx, nonce);
       return { ...result, signedTx, nonce };
     }, opts);
   }
@@ -486,8 +525,7 @@ export class SplendorPQBridge {
       this.opts.onRequest?.({ method: 'signCall' });
       const wireStr = unwrap(this.api().sqSignCall(this.sid(), JSON.stringify(params))) as string;
       const signedTx = JSON.parse(wireStr);
-      this.reserveNonce(nonce);
-      const result = await this.connection.submitTransaction(signedTx);
+      const result = await this.submitReserved(signedTx, nonce);
       return { ...result, signedTx, nonce };
     }, opts);
   }
@@ -517,8 +555,7 @@ export class SplendorPQBridge {
       this.opts.onRequest?.({ method: 'signDeploy' });
       const wireStr = unwrap(this.api().sqSignDeploy(this.sid(), JSON.stringify(params))) as string;
       const signedTx = JSON.parse(wireStr);
-      this.reserveNonce(nonce);
-      const result = await this.connection.submitTransaction(signedTx);
+      const result = await this.submitReserved(signedTx, nonce);
       return { ...result, signedTx, nonce };
     }, opts);
   }
@@ -578,11 +615,20 @@ export class SplendorPQBridge {
             ),
           ) as string;
           this.reserveNonce(accountNonce);
-          out.settle = await this.connection.x402Settle(
-            opts.requirements,
-            payload,
-            JSON.parse(settlementStr),
-          );
+          try {
+            out.settle = await this.connection.x402Settle(
+              opts.requirements,
+              payload,
+              JSON.parse(settlementStr),
+            );
+          } catch (e) {
+            // Payment nonce_hex is independent; only the account nonce cursor
+            // is released on a definitive settle refusal.
+            if (classifySubmitThrow(e).kind === 'definitive_reject') {
+              this.releaseNonceReservation(accountNonce);
+            }
+            throw e;
+          }
         }
       }
       return out;
@@ -775,7 +821,7 @@ export class SplendorPQBridge {
           `${current.chainId}@${current.networkId}`,
         );
       }
-      const result = await this.connection.submitTransaction(signed.signedTx);
+      const result = await this.submitPreviouslyReserved(signed.signedTx, signed.nonce);
       let confirmation: { confirmed: true; nonce: number } | undefined;
       if (opts?.waitForConfirmation) {
         confirmation = await this.waitForConfirmation({

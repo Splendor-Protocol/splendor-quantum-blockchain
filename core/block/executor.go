@@ -1009,11 +1009,19 @@ func (e *Executor) ReconcileState() error {
 	// chain. Replaying from height 1 would fail (those blocks were never
 	// stored) and would also be the wrong recovery: the applied state must
 	// come from the snapshot, not from re-executing an incomplete history.
+	// ReconcileSnapshotImport must clear a leftover marker for a completed
+	// import (including when the tip has already advanced) before this runs.
 	if e.HasIncompleteSnapshotImport() {
 		log.Warn().Msg("reconcile: snapshot import still incomplete; skipping replay of the snapshot head")
 		return nil
 	}
 
+	return e.catchUpStateToHeadLocked()
+}
+
+// catchUpStateToHeadLocked replays stored blocks from the committed state
+// height up to the chain head. Caller must hold e.mu.
+func (e *Executor) catchUpStateToHeadLocked() error {
 	head, err := e.readChainHead()
 	if err != nil {
 		return fmt.Errorf("reconcile: read chain head: %w", err)

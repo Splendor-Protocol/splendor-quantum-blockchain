@@ -337,23 +337,111 @@ func TestVoteArrivingBeforeTheProposalIsNotLost(t *testing.T) {
 }
 
 // Buffered votes must not become an unbounded memory sink for anyone holding
-// the write-plane token.
+// the write-plane token. Far-future heights are refused; lookahead still has a
+// hard cap inside the admission window.
 func TestPendingVoteBufferIsBounded(t *testing.T) {
-	set, keys := testSet(t, 2)
+	set, keys := testSet(t, 8)
 	eng := engineFor(t, set, keys, 0, BFTConfig{})
 	eng.SetHeight(1)
-	for h := uint64(1); h < 400; h++ {
-		v := &Vote{Height: h, Round: 0, BlockHash: [32]byte{byte(h)}, ValidatorAddr: set[1].Address, Timestamp: 1}
-		if err := v.Sign(keys[1]); err != nil {
-			t.Fatal(err)
+	// Far-future heights are refused; stress the admission window instead.
+	for h := uint64(1); h <= 3; h++ {
+		for r := uint32(0); r <= MaxRoundAdvance+2; r++ {
+			for i := 1; i < len(set); i++ {
+				v := &Vote{
+					Height: h, Round: r, BlockHash: [32]byte{byte(h), byte(r), byte(i)},
+					ValidatorAddr: set[i].Address, Timestamp: int64(h*100 + uint64(r)),
+				}
+				if err := v.Sign(keys[i]); err != nil {
+					t.Fatal(err)
+				}
+				eng.handleVote(v)
+			}
 		}
-		eng.handleVote(v)
 	}
-	if n := eng.pendingVoteCount(); n > maxPendingVotes {
-		t.Fatalf("pending vote buffer holds %d votes, cap is %d", n, maxPendingVotes)
+	if n := eng.pendingVoteCount(); n > maxPendingVotes+eng.activePendingCapLocked() {
+		t.Fatalf("pending vote buffer holds %d votes, over active+lookahead caps", n)
+	}
+	eng.stateMu.Lock()
+	lookahead := eng.lookaheadPendingCountLocked()
+	eng.stateMu.Unlock()
+	if lookahead > maxPendingVotes {
+		t.Fatalf("lookahead pending votes = %d, cap is %d", lookahead, maxPendingVotes)
 	}
 	if n := len(eng.seenVotes); n > maxSeenVotes {
 		t.Fatalf("equivocation table holds %d entries, cap is %d", n, maxSeenVotes)
+	}
+}
+
+// Future-view traffic at capacity must not drop votes for the active view.
+func TestActiveViewEarlyVotesSurviveLookaheadPressure(t *testing.T) {
+	set, keys := testSet(t, 16)
+	committed := make(chan *types.Block, 1)
+	// Height 16, round 0 → set[0] leads.
+	eng := engineFor(t, set, keys, 0, BFTConfig{
+		OnCommit: func(b *types.Block) error { committed <- b; return nil },
+	})
+	eng.SetHeight(16)
+
+	// Saturate lookahead with next-height votes across validators and rounds.
+	for r := uint32(0); r <= MaxRoundAdvance; r++ {
+		for i := 1; i < len(set); i++ {
+			v := &Vote{
+				Height: 17, Round: r, BlockHash: [32]byte{byte(r), byte(i)},
+				ValidatorAddr: set[i].Address, Timestamp: int64(r) + 1,
+			}
+			if err := v.Sign(keys[i]); err != nil {
+				t.Fatal(err)
+			}
+			eng.handleVote(v)
+		}
+	}
+	eng.stateMu.Lock()
+	if got := eng.lookaheadPendingCountLocked(); got < maxPendingVotes {
+		eng.stateMu.Unlock()
+		t.Fatalf("lookahead not saturated: %d < %d", got, maxPendingVotes)
+	}
+	eng.stateMu.Unlock()
+
+	msg := proposalAt(t, set, keys, 16, 0, 1)
+	// Quorum with n=16 is 11; collect enough early votes for the active view.
+	for i := 1; i <= 11; i++ {
+		early := &Vote{
+			Height: 16, Round: 0, BlockHash: msg.Block.Hash,
+			ValidatorAddr: set[i].Address, Timestamp: 1,
+		}
+		if err := early.Sign(keys[i]); err != nil {
+			t.Fatal(err)
+		}
+		eng.handleVote(early)
+	}
+	eng.handleProposal(pendingProposalOf(msg))
+
+	select {
+	case <-committed:
+	default:
+		t.Fatalf("active-view early votes were crowded out (votes=%d)", eng.voteSet.VoteCount())
+	}
+}
+
+// View change must retire stale same-height round buffers.
+func TestPendingVotesPruneStaleRoundsOnViewChange(t *testing.T) {
+	set, keys := testSet(t, 2)
+	eng := engineFor(t, set, keys, 0, BFTConfig{})
+	eng.SetHeight(3)
+	stale := &Vote{Height: 3, Round: 0, BlockHash: [32]byte{1}, ValidatorAddr: set[1].Address, Timestamp: 1}
+	if err := stale.Sign(keys[1]); err != nil {
+		t.Fatal(err)
+	}
+	eng.handleVote(stale)
+	if eng.pendingVoteCount() != 1 {
+		t.Fatalf("pending = %d, want 1", eng.pendingVoteCount())
+	}
+	eng.handleTimeout()
+	if eng.Round() != 1 {
+		t.Fatalf("round = %d, want 1", eng.Round())
+	}
+	if eng.pendingVoteCount() != 0 {
+		t.Fatalf("stale round-0 buffer survived view change: %d", eng.pendingVoteCount())
 	}
 }
 

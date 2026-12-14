@@ -537,6 +537,36 @@ export class SqRpc {
     let lastError: unknown;
     const timeoutMs = timeoutOverrideMs ?? this.timeoutMs;
     const stickyAtStart = this.stickyUrl;
+    // For sticky submits: a timeout/5xx before a later 4xx means the write may
+    // already have been admitted — callers must not treat that 4xx as proof the
+    // signed nonce is free to reuse.
+    let priorAttemptAmbiguous = false;
+
+    const markAmbiguous = (e: unknown) => {
+      if (!(e instanceof BridgeError)) {
+        priorAttemptAmbiguous = true;
+        return;
+      }
+      if (e.code === 'TIMEOUT' || e.code === 'NETWORK' || e.code === 'RPC_UNAVAILABLE') {
+        priorAttemptAmbiguous = true;
+        return;
+      }
+      if (e.code === 'RPC') {
+        const status = rpcHttpStatus(e);
+        if (status !== undefined && status >= 500) {
+          priorAttemptAmbiguous = true;
+        }
+      }
+    };
+
+    const withAmbiguity = (e: BridgeError): BridgeError => {
+      if (!priorAttemptAmbiguous || !stickyOnSuccess) return e;
+      const details =
+        e.details && typeof e.details === 'object'
+          ? { ...(e.details as object), priorAttemptAmbiguous: true }
+          : { priorAttemptAmbiguous: true, cause: e.details };
+      return new BridgeError(e.code, e.message, details, e.userHint);
+    };
 
     for (const base of urls) {
       for (let attempt = 0; attempt <= this.retries; attempt++) {
@@ -556,6 +586,7 @@ export class SqRpc {
           const res = await fetchWithTimeout(base + path, init, timeoutMs);
 
           if (res.status >= 500 && attempt < this.retries) {
+            priorAttemptAmbiguous = stickyOnSuccess || priorAttemptAmbiguous;
             await sleep(100 * (attempt + 1));
             continue;
           }
@@ -576,20 +607,24 @@ export class SqRpc {
           if (e instanceof BridgeError && e.code === 'RPC') {
             const status = rpcHttpStatus(e);
             if (status !== undefined && status >= 400 && status < 500) {
-              throw e;
+              throw withAmbiguity(e);
             }
             if (status !== undefined && status >= 500) {
+              markAmbiguous(e);
               if (attempt < this.retries) {
                 await sleep(100 * (attempt + 1));
                 continue;
               }
               break;
             }
-            throw e;
+            throw withAmbiguity(e);
           }
           const retryable =
             e instanceof BridgeError &&
             (e.code === 'TIMEOUT' || e.code === 'NETWORK');
+          if (retryable) {
+            markAmbiguous(e);
+          }
           if (retryable && attempt < this.retries) {
             await sleep(100 * (attempt + 1));
             continue;
@@ -597,7 +632,7 @@ export class SqRpc {
           if (retryable) {
             break;
           }
-          throw wrapUnknown(e, 'RPC');
+          throw withAmbiguity(wrapUnknown(e, 'RPC'));
         }
       }
       // Failed over away from sticky — track streak.
@@ -609,10 +644,12 @@ export class SqRpc {
         }
       }
     }
-    throw BridgeError.rpcUnavailable(
-      `All RPC endpoints failed for ${method} ${path}` +
-        (lastError instanceof Error ? `: ${lastError.message}` : ''),
-      { tried: urls, cause: lastError },
+    throw withAmbiguity(
+      BridgeError.rpcUnavailable(
+        `All RPC endpoints failed for ${method} ${path}` +
+          (lastError instanceof Error ? `: ${lastError.message}` : ''),
+        { tried: urls, cause: lastError, priorAttemptAmbiguous },
+      ),
     );
   }
 }

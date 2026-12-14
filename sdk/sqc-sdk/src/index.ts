@@ -16,8 +16,17 @@ export { QRC20, deployQRC20, getToken } from './tokens/qrc20.js';
 export type { QRC20DeployParams } from './tokens/qrc20.js';
 export { Keypair } from './wallet/keypair.js';
 export { Contract, deployBytecode, getContract } from './contracts/contract.js';
-export { X402Client, createX402Middleware } from './x402/client.js';
-export type { PaymentRequirements, PaymentPayload } from './x402/client.js';
+export {
+  X402Client,
+  createX402Middleware,
+  createInMemoryX402ConsumptionStore,
+} from './x402/client.js';
+export type {
+  PaymentRequirements,
+  PaymentPayload,
+  X402ConsumptionStore,
+  X402MiddlewareConfig,
+} from './x402/client.js';
 export {
   MODULE_ROUTER_ADDRESS,
   qrc20Address,

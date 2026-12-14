@@ -1000,6 +1000,26 @@ func (e *Executor) ReconcileSnapshotImport() error {
 		log.Info().Uint64("height", marker.Height).Msg("RECOVERY: resumed bounded-batch state import from retained snapshot")
 		return e.deleteSnapshotEvidence()
 
+	case blockClass == snapMatch && stateClass == snapMismatch && e.snapshotStateSupersedesMarker(marker):
+		// Import finished and the chain advanced, but deleting the marker
+		// failed. Do not re-import snapshot state over newer committed state.
+		// Catch the tip up with ordinary checked replay when needed, then drop
+		// evidence only once the stores agree.
+		if !e.storesAligned() {
+			if err := e.catchUpStateToHeadLocked(); err != nil {
+				return fmt.Errorf("recovery: catch up past fulfilled snapshot at height %d: %w", marker.Height, err)
+			}
+		}
+		if !e.storesAligned() {
+			return fmt.Errorf("recovery: tip is not aligned after catch-up past snapshot height %d — evidence kept",
+				marker.Height)
+		}
+		log.Info().
+			Uint64("marker_height", marker.Height).
+			Uint64("committed_height", e.state.CommittedView().Height).
+			Msg("RECOVERY: leftover snapshot evidence after a fulfilled import; dropping marker")
+		return e.deleteSnapshotEvidence()
+
 	case stateClass == snapMismatch:
 		return fmt.Errorf("recovery: state at marker height %d is present but does not match the recorded root — evidence kept",
 			marker.Height)
@@ -1008,6 +1028,14 @@ func (e *Executor) ReconcileSnapshotImport() error {
 		return fmt.Errorf("%w: stores are not yet consistent at height %d; evidence kept",
 			ErrSnapshotImportIncomplete, marker.Height)
 	}
+}
+
+// snapshotStateSupersedesMarker reports that committed state has already
+// advanced past a verified snapshot anchor. The marker height block must still
+// match (caller checked blockClass == snapMatch); phase is ignored.
+func (e *Executor) snapshotStateSupersedesMarker(marker *snapshotImportMarker) bool {
+	view := e.state.CommittedView()
+	return view.HeightKnown && view.Height > marker.Height
 }
 
 func (e *Executor) classifySnapshotBlock(marker *snapshotImportMarker) (snapClass, error) {

@@ -339,3 +339,92 @@ func TestReconcileSnapshotAtStartupUsesStoredRules(t *testing.T) {
 		t.Fatalf("recovered height = (%d, %t), marker remains = %t", applied, ok, ex.HasIncompleteSnapshotImport())
 	}
 }
+
+// A leftover fulfilled-import marker must not keep startup in the incomplete
+// state after the tip has already advanced past the snapshot height.
+func TestReconcileStartupClearsLeftoverMarkerAfterAdvance(t *testing.T) {
+	pub, priv, err := qcrypto.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := qcrypto.DeriveAddress(pub)
+	vpub, vpriv, err := qcrypto.GenerateKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vaddr := qcrypto.DeriveAddress(vpub)
+
+	srcState, err := state.NewStateDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srcState.Close() })
+	src, err := block.NewExecutor(srcState, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = src.Close() })
+	acc := types.NewAccount(from)
+	acc.AddBalance(big.NewInt(1_000_000))
+	srcState.SetAccount(acc)
+	if _, err := srcState.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var prev [32]byte
+	for h := uint64(1); h <= 3; h++ {
+		tx := types.NewTransfer(from, qcrypto.Address{0x77}, big.NewInt(100), big.NewInt(1000), h-1, time.Now().Unix())
+		if err := tx.Sign(priv, true); err != nil {
+			t.Fatal(err)
+		}
+		b, err := src.ProduceBlock([]*types.Transaction{tx}, vaddr, vpub.Bytes(), vpriv, prev, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prev = b.Hash
+	}
+	snap, err := src.ExportStateSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chainDir := t.TempDir()
+	dstState, err := state.NewStateDB(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = dstState.Close() })
+	ex, err := block.NewExecutor(dstState, chainDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ex.Close() })
+	if err := ex.ImportStateSnapshot(snap); err != nil {
+		t.Fatal(err)
+	}
+	marker, err := json.Marshal(map[string]any{
+		"height": snap.Height, "block_hash": snap.Block.Hash, "state_root": snap.Block.Header.StateRoot,
+		"chain_id": snap.Block.Header.ChainID, "phase": "complete",
+		"head_proof": map[string]any{
+			"qc_root":                 snap.Block.Header.QCRoot,
+			"producer_signature_hash": qcrypto.Hash32(snap.Block.ValidatorSignature),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chainDir, "snapshot_import.marker"), marker, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ex.ProduceBlock(nil, vaddr, vpub.Bytes(), vpriv, snap.Block.Hash, snap.Height+1); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconcileSnapshotImportAtStartup(ex, false); err != nil {
+		t.Fatalf("startup reconcile: %v", err)
+	}
+	if ex.HasIncompleteSnapshotImport() {
+		t.Fatal("startup still reports an incomplete import after a leftover fulfilled marker")
+	}
+	if shouldRunStateSync(true, snap.Block, ex.HasIncompleteSnapshotImport()) {
+		t.Fatal("state sync must not re-run after leftover evidence is cleared")
+	}
+}

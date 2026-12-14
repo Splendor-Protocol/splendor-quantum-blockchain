@@ -119,14 +119,54 @@ export type X402Request = { path: string; headers: Record<string, string | strin
 /**
  * Application-level consumption record. The middleware binds each confirmed
  * settlement to the specific service request it pays for, so replaying one real
- * payment cannot silently purchase an unrelated request. store may be an
- * in-memory Map, a durable KV table, or anything else — only get/put are
- * required and both should be idempotent (put-if-absent on the server side).
+ * payment cannot silently purchase an unrelated request.
+ *
+ * `claimOrGet` must be atomic: either insert `entitlementKey` if absent and
+ * return it, or return the already-stored entitlement without overwriting.
+ * Multi-instance deployments need a datastore primitive such as put-if-absent
+ * or compare-and-set; a process-local Map is only safe for a single instance.
+ * Split get-then-put adapters are not accepted — concurrent requests can both
+ * observe absence and both grant access for the same payment.
  */
 export type X402ConsumptionStore = {
-  get: (key: string) => Promise<string | undefined>;
-  put: (key: string, value: string) => Promise<void>;
+  /**
+   * Atomically claim `paymentKey` for `entitlementKey`, or return the existing
+   * winning entitlement if the payment was already claimed.
+   */
+  claimOrGet: (paymentKey: string, entitlementKey: string) => Promise<string>;
 };
+
+/**
+ * Single-process atomic consumption store. Existing Map entries are preserved,
+ * so a process upgrade can keep previously recorded claims. Not safe across
+ * multiple middleware instances without a shared atomic backend.
+ */
+export function createInMemoryX402ConsumptionStore(
+  initial?: Iterable<readonly [string, string]> | Map<string, string>,
+): X402ConsumptionStore & { readonly data: Map<string, string> } {
+  const data =
+    initial instanceof Map
+      ? initial
+      : new Map<string, string>(initial ?? []);
+  // Serialize claims so two concurrent callers cannot both observe absence.
+  let chain: Promise<unknown> = Promise.resolve();
+  return {
+    data,
+    claimOrGet(paymentKey: string, entitlementKey: string): Promise<string> {
+      const run = chain.then(() => {
+        const existing = data.get(paymentKey);
+        if (existing !== undefined) return existing;
+        data.set(paymentKey, entitlementKey);
+        return entitlementKey;
+      });
+      chain = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    },
+  };
+}
 
 export type X402MiddlewareConfig = {
   payTo: string;
@@ -154,10 +194,16 @@ export type X402MiddlewareConfig = {
    * (legacy behaviour). When provided, a confirmed nonce is consumed for exactly
    * one entitlement key; retries of the same request are idempotent, but the
    * same payment used for a different key is rejected.
+   *
+   * The store must expose atomic `claimOrGet`. Legacy get/put adapters are not
+   * accepted and will not silently fall back to a race-prone write path.
    */
   consumptionStore?: X402ConsumptionStore;
   /**
    * Derive the entitlement key for a request. Defaults to req.path.
+   * When path alone does not identify the purchased resource (query params,
+   * body fields, tenant, etc.), provide a key that uniquely identifies the
+   * purchase being authorized.
    */
   requestKey?: (req: X402Request) => string;
 };
@@ -191,6 +237,7 @@ export function createX402Middleware(config: X402MiddlewareConfig) {
   if (!config.payTo) {
     throw new WalletError('INVALID_ADDRESS', 'createX402Middleware: payTo is required');
   }
+  assertAtomicConsumptionStore(config.consumptionStore);
   const client = X402Client.fromConnection(config.connection);
   const requireSettlement = config.requireSettlement !== false;
   const settlementPolicy: X402SettlementPolicy = config.settlementPolicy ?? 'receipt';
@@ -205,8 +252,14 @@ export function createX402Middleware(config: X402MiddlewareConfig) {
       return res.status(402).json({ error: 'Payment Required', requirements });
     }
 
+    let payload: PaymentPayload;
     try {
-      const payload = JSON.parse(paymentHeader) as PaymentPayload;
+      payload = JSON.parse(paymentHeader) as PaymentPayload;
+    } catch {
+      return res.status(400).json({ error: 'Malformed X-Payment header' });
+    }
+
+    try {
       const price = resolvePrice(config.price, req.path);
       const requirements = client.buildRequirements(config.payTo, price);
       const verifyResult = (await client.verify(requirements, payload)) as {
@@ -238,7 +291,8 @@ export function createX402Middleware(config: X402MiddlewareConfig) {
         if (granted === true) {
           const consumptionError = await consumePayment(config, payload, req);
           if (consumptionError) {
-            return res.status(402).json(consumptionError);
+            const status = consumptionError.error === 'Consumption Store Unavailable' ? 503 : 402;
+            return res.status(status).json(consumptionError);
           }
           next();
           return;
@@ -248,9 +302,22 @@ export function createX402Middleware(config: X402MiddlewareConfig) {
 
       next();
     } catch {
+      // Payload parsed; verify/settle/path pricing failures still surface as
+      // client payment errors rather than a store outage (those return 503).
       return res.status(400).json({ error: 'Malformed X-Payment header' });
     }
   };
+}
+
+function assertAtomicConsumptionStore(store: X402ConsumptionStore | undefined): void {
+  if (!store) return;
+  if (typeof store.claimOrGet !== 'function') {
+    throw new WalletError(
+      'INVALID_AMOUNT',
+      'createX402Middleware: consumptionStore must implement atomic claimOrGet; ' +
+        'legacy get/put adapters are not accepted because concurrent claims can double-grant',
+    );
+  }
 }
 
 function isNonceAlreadyUsed(reason?: string): boolean {
@@ -326,6 +393,9 @@ async function grantAfterSettle(
  * request maps to the same entitlement key and is idempotent, but a confirmed
  * payment pointed at a different entitlement key is rejected — one real payment
  * cannot silently purchase repeated/unrelated requests.
+ *
+ * Claiming uses atomic claimOrGet so two concurrent distinct entitlements
+ * cannot both observe absence and both grant access.
  */
 async function consumePayment(
   config: X402MiddlewareConfig,
@@ -348,21 +418,24 @@ async function consumePayment(
     : req.path;
   const consumptionKey = `x402:payment:${payload.from}:${payload.nonce}`;
 
-  const stored = await store.get(consumptionKey);
-  if (stored !== undefined) {
-    if (stored === expectedEntitlement) {
-      // Same request retrying with an already-consumed payment: idempotent.
-      return undefined;
-    }
+  let winner: string;
+  try {
+    winner = await store.claimOrGet(consumptionKey, expectedEntitlement);
+  } catch (e) {
     return {
-      error: 'Payment Already Consumed',
-      reason:
-        'this payment identity was already consumed for a different request; it cannot purchase this request',
+      error: 'Consumption Store Unavailable',
+      reason: e instanceof Error ? e.message : 'consumption store claim failed',
     };
   }
 
-  await store.put(consumptionKey, expectedEntitlement);
-  return undefined;
+  if (winner === expectedEntitlement) {
+    return undefined;
+  }
+  return {
+    error: 'Payment Already Consumed',
+    reason:
+      'this payment identity was already consumed for a different request; it cannot purchase this request',
+  };
 }
 
 export { fromSPLD, toSPLD };

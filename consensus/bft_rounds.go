@@ -579,6 +579,7 @@ func (e *BFTEngine) enterTwoPhaseRoundLocked(round uint32) {
 			delete(e.rcByRound, older)
 		}
 	}
+	e.pruneStalePendingVotesLocked()
 	e.resetRoundChangeSelectionLocked()
 	e.updateRoundChangeQuorumLocked()
 }
