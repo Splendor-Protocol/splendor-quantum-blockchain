@@ -3,10 +3,13 @@ package network
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
 
@@ -94,5 +97,92 @@ func TestSnapshotHeadAroundTheCheckpoint(t *testing.T) {
 	}
 	if err := at(checkpoint + 1); !errors.Is(err, block.ErrSnapshotOutsideCheckpoint) {
 		t.Fatalf("head above the checkpoint: %v", err)
+	}
+}
+
+// A peer on a fork the retired key sealed is refused when its first block is
+// fetched, and its height is forgotten. Otherwise a sole replacement validator
+// counts itself behind and stops sealing as soon as the hold ends, for as long
+// as the peer is stopped or stands on a shorter, rebuilt chain.
+func TestRefusedForkPeerNeverHoldsTheValidatorBack(t *testing.T) {
+	const checkpoint, forkTip = uint64(10), uint64(5000)
+	genesisPub, genesisPriv, _ := qcrypto.GenerateKeypair()
+	replPub, _, _ := qcrypto.GenerateKeypair()
+	peer := plaintextPeerServing(t, sealedBy(t, checkpoint+1, genesisPub, genesisPriv)).URL
+
+	cfg := DefaultSyncConfig(genesisPub.Bytes())
+	cfg.AllowPlaintext, cfg.RetryDelay = true, time.Millisecond
+	cfg.Authority = authorityAbove(checkpoint, replPub)
+	pool := NewPeerPool("http://self", 10)
+	pool.Add(&PeerInfo{Addr: peer, Height: forkTip})
+	s := NewSyncer(cfg, pool, func() uint64 { return checkpoint }, func(*types.Block) error { return nil })
+	if _, err := s.SyncOnce(); !errors.Is(err, ErrProducerNotAuthorized) {
+		t.Fatalf("sync from the fork = %v, want ErrProducerNotAuthorized", err)
+	}
+
+	pool.UpdatePeerHeight(peer, forkTip)             // a status poll
+	pool.Add(&PeerInfo{Addr: peer, Height: forkTip}) // an announcement
+	if !s.IsSynced() {
+		t.Fatal("a refused peer holds the validator back")
+	}
+	pool.refused[peer] = time.Now().Add(-time.Second) // the hold has ended
+	if !s.IsSynced() {
+		t.Fatalf("the peer is gone, but the pool still says %d", pool.BestPeerHeight())
+	}
+	pool.UpdatePeerHeight(peer, checkpoint+5) // rebuilt, and ahead on the real chain
+	if got := pool.BestPeerHeight(); got != checkpoint+5 {
+		t.Fatalf("best height = %d: the rebuilt peer does not count again", got)
+	}
+}
+
+// A finished download of a head the checkpoint rules out is dropped, so the
+// next attempt asks a peer again. Any other import failure keeps it.
+func TestRefusedSnapshotDownloadIsNotImportedAgain(t *testing.T) {
+	const height = 9
+	pub, priv, _ := qcrypto.GenerateKeypair()
+	leaves := []types.StateLeaf{{Key: []byte("k"), Value: []byte("v")}}
+	for _, tc := range []struct {
+		refusal error
+		keep    bool
+	}{
+		{block.ErrSnapshotBelowCheckpoint, false},
+		{block.ErrSnapshotOutsideCheckpoint, false},
+		{errors.New("disk is busy"), true},
+	} {
+		dir := t.TempDir()
+		d, err := state.OpenSnapshotDownload(dir, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := sealedBy(t, height, pub, priv)
+		b.Header.StateRoot = state.SnapshotRoot(leaves)
+		if b.Hash, err = b.ComputeHash(); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.SignBlock(priv); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.AcceptHead(b, height); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.AppendPage(leaves, nil, true, ""); err != nil {
+			t.Fatal(err)
+		}
+		cfg := DefaultSyncConfig(pub.Bytes())
+		cfg.SnapshotStagingDir, cfg.Identities = dir, NewIdentityCache()
+		cfg.AdoptSnapshotDownload = func(string) error { return fmt.Errorf("import: %w", tc.refusal) }
+		pool := NewPeerPool("http://self", 10)
+		pool.Add(&PeerInfo{Addr: "http://peer"})
+		s := NewSyncer(cfg, pool, func() uint64 { return 0 }, nil)
+		if err := s.StateSync(t.Context(), func(*types.StateSnapshot) error { return nil }); err == nil {
+			t.Fatal("a refused snapshot was reported as imported")
+		}
+		left, err := state.OpenSnapshotDownload(dir, 1<<20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if left.Done() != tc.keep {
+			t.Fatalf("after %q the finished download is still there: %v, want %v", tc.refusal, left.Done(), tc.keep)
+		}
 	}
 }

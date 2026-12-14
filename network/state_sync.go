@@ -389,7 +389,7 @@ func (s *Syncer) StateSync(ctx context.Context, importer func(*types.StateSnapsh
 				note(err)
 				// Start the next peer from an empty staging area, not from the
 				// bytes the importer refused.
-				if errors.Is(err, block.ErrSnapshotOutsideCheckpoint) {
+				if errors.Is(err, block.ErrSnapshotOutsideCheckpoint) || errors.Is(err, block.ErrSnapshotBelowCheckpoint) {
 					dir := store.Dir()
 					_ = store.Remove()
 					if store, err = state.OpenSnapshotDownload(dir, s.fetcher.snapshotDiskLimit()); err != nil {

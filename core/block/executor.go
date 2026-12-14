@@ -1426,14 +1426,8 @@ func (e *Executor) execCall(tx *types.Transaction, fromAcc *types.Account, recei
 			GenesisHash: genesisHash,
 			PrimaryKey:  fromAcc.PublicKey,
 		}
-		// Admission rules above an authority checkpoint; see ModuleContext.
-		if a, governed, aerr := e.governingAuthority(blockHeight); aerr != nil {
-			return aerr
-		} else if governed {
-			mctx.RetiredValidator = a.GenesisValidator
-			for _, m := range a.Members() {
-				mctx.Admitters = append(mctx.Admitters, m.Address)
-			}
+		if err := e.SetAdmissionRules(&mctx); err != nil {
+			return err
 		}
 		mctx, err := vm.AuthorizeModuleCall(e.state, mctx, tx.Data, tx.Amount)
 		if err != nil {

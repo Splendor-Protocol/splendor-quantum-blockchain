@@ -46,7 +46,7 @@ type PeerPool struct {
 	peers   map[string]*PeerInfo // addr → info
 	maxSize int
 
-	// refused holds peers left out of sync targets until the time stored.
+	// refused holds peers whose reported heights are ignored until the time stored.
 	refused map[string]time.Time
 
 	// self is this node's own announced address (excluded from outbound connections)
@@ -88,7 +88,7 @@ func (p *PeerPool) Add(info *PeerInfo) {
 	if existing, ok := p.peers[info.Addr]; ok {
 		// Update existing peer info
 		existing.LastSeen = info.LastSeen
-		if info.Height > existing.Height {
+		if info.Height > existing.Height && !p.isRefusedLocked(info.Addr) {
 			existing.Height = info.Height
 		}
 		if info.Version != "" {
@@ -97,6 +97,9 @@ func (p *PeerPool) Add(info *PeerInfo) {
 		return
 	}
 	cp := *info
+	if p.isRefusedLocked(info.Addr) {
+		cp.Height = 0
+	}
 	p.peers[info.Addr] = &cp
 	log.Debug().Str("peer", info.Addr).Msg("peer added to pool")
 }
@@ -331,19 +334,26 @@ func (p *PeerPool) UpdatePeerHeight(addr string, height uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if info, ok := p.peers[addr]; ok {
-		if height > info.Height {
+		if height > info.Height && !p.isRefusedLocked(addr) {
 			info.Height = height
 		}
 		info.LastSeen = time.Now().Unix()
 	}
 }
 
-// Refuse leaves addr out of BestPeerHeight and PeersAboveHeight for hold.
+// Refuse forgets addr's height, which belongs to a chain this node rejects, and
+// ignores the ones it reports for hold. Forgetting it matters after the hold: a
+// peer that was stopped or rebuilt on a shorter chain never corrects it.
 func (p *PeerPool) Refuse(addr string, hold time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.refused[addr] = time.Now().Add(hold)
+	if info, ok := p.peers[addr]; ok {
+		info.Height = 0
+	}
 }
+
+func (p *PeerPool) isRefusedLocked(addr string) bool { return time.Now().Before(p.refused[addr]) }
 
 // BestPeerHeight returns the maximum known chain height among all peers.
 // Useful for detecting whether this node is behind.
@@ -351,8 +361,8 @@ func (p *PeerPool) BestPeerHeight() uint64 {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	var best uint64
-	for addr, info := range p.peers {
-		if info.Height > best && time.Now().After(p.refused[addr]) {
+	for _, info := range p.peers {
+		if info.Height > best {
 			best = info.Height
 		}
 	}
@@ -366,7 +376,7 @@ func (p *PeerPool) PeersAboveHeight(height uint64) []string {
 	defer p.mu.RUnlock()
 	var result []string
 	for addr, info := range p.peers {
-		if info.Height > height && time.Now().After(p.refused[addr]) {
+		if info.Height > height {
 			result = append(result, addr)
 		}
 	}

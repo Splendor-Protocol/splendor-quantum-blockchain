@@ -9,8 +9,10 @@ import (
 	"testing"
 
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/authority"
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/authpolicy"
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/forks"
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/mempool"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/vm"
@@ -449,7 +451,9 @@ func TestAuthoritySnapshotOnlyAtThePinnedCheckpoint(t *testing.T) {
 		return ex
 	}
 
-	wantErr(t, joiner().ImportStateSnapshot(snapAt(h-1)), "below the checkpoint")
+	if err := joiner().ImportStateSnapshot(snapAt(h - 1)); !errors.Is(err, ErrSnapshotBelowCheckpoint) {
+		t.Fatalf("snapshot below the checkpoint = %v, want the retryable refusal", err)
+	}
 
 	j := joiner()
 	if err := j.ImportStateSnapshot(snapAt(h)); err != nil {
@@ -668,6 +672,84 @@ func TestInterruptedCheckpointImportRecoveryUsesTheVerdict(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "pinned checkpoint") || (view.HeightKnown && view.Height == h) {
 				t.Fatalf("recovery under another certificate: %v, state %+v", err, view)
 			}
+		}
+	}
+}
+
+// Above the checkpoint the mempool, the only way into a block, admits the
+// approve and revoke calls the executor applies: those of a replacement
+// validator that is in no registry, here under the dual-key admission policy.
+func TestMempoolAdmitsWhatTheExecutorAppliesAboveTheCheckpoint(t *testing.T) {
+	const h = 3
+	rep := newLabKey(t)
+	l := newSwitchLabWithKey(t, h, func(sdb *state.StateDB) {
+		acc := types.NewAccount(rep.addr)
+		acc.AddBalance(big.NewInt(1_000_000))
+		sdb.SetAccount(acc)
+	}, newLabKey(t))
+	l.rep = rep
+	l.spec.Validators = []string{hex.EncodeToString(rep.pub.Bytes())}
+	f := l.node(h, l.amendment(func(*authority.Spec) {}))
+	sched := mainnetShapedForks()
+	sched[forks.AuthPolicyEnrollV1], sched[forks.AuthPolicyAdmissionV1] = h+1, h+1
+	f.SetForks(sched)
+	pool := mempool.New(10, f.state)
+	pool.SetAuthPolicyChain(f)
+
+	height, nonce := uint64(h), uint64(0)
+	publish := func(module, action string, params any) {
+		t.Helper()
+		tx := signedModuleCall(t, rep.addr, rep.priv, envelope(t, module, action, params), nonce)
+		if err := pool.Add(tx); err != nil {
+			t.Errorf("%s: the mempool refused it: %v", action, err)
+		}
+		height, nonce = height+1, nonce+1
+		head, err := f.LatestBlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := f.BuildProposal([]*types.Transaction{tx}, rep.addr, rep.pub.Bytes(), rep.priv, head.Hash, height)
+		if err != nil || len(b.Transactions) != 1 {
+			t.Fatalf("%s: the executor did not take it into block %d: %v", action, height, err)
+		}
+		certify(t, b, rep)
+		if err := f.ExecuteBlock(b); err != nil {
+			t.Fatal(err)
+		}
+		pool.RemoveBlock(b)
+	}
+
+	slhPub, slh, err := qcrypto.GenerateSLHKeypair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := authpolicy.EnrollmentDigest(types.ChainID, l.genesis.Hash, rep.addr, 0, rep.pub.Bytes(), slhPub.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pop, err := qcrypto.SignSLH(slh, digest[:], []byte(authpolicy.EnrollmentContext))
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish("auth_policy", "enroll", types.AuthPolicyEnrollmentParams{SLHPubKey: slhPub.Bytes(), SLHPoP: pop})
+
+	target := testAddr(0xb7)
+	for _, action := range []string{"approve", "revoke"} {
+		proof := types.AuthPolicyAdmissionProof{Epoch: 1, ExpiryHeight: height + 5}
+		digest, err := authpolicy.AdmissionDigest(types.ChainID, l.genesis.Hash, rep.addr, 1, nonce, action, target, proof.ExpiryHeight)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if proof.SigMLDSA, err = qcrypto.Sign(rep.priv, digest[:], []byte(authpolicy.AdmissionContext)); err != nil {
+			t.Fatal(err)
+		}
+		if proof.SigSLH, err = qcrypto.SignSLH(slh, digest[:], []byte(authpolicy.AdmissionContext)); err != nil {
+			t.Fatal(err)
+		}
+		publish("validators", action, types.ValidatorAdmissionParams{Address: target.String(), Proof: proof})
+		approved, err := vm.NewStakingContract(f.state, vm.ValidatorsModuleAddress()).CommittedView().IsApproved(target)
+		if err != nil || approved != (action == "approve") {
+			t.Fatalf("after %s the target is approved=%v: %v", action, approved, err)
 		}
 	}
 }

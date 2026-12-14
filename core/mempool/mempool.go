@@ -98,6 +98,9 @@ type Mempool struct {
 type AuthPolicyChain interface {
 	Forks() forks.Schedule
 	GenesisHash() ([32]byte, bool)
+	// SetAdmissionRules adds the rules in force at ctx.Height on who may
+	// approve and revoke validators, exactly as block execution does.
+	SetAdmissionRules(ctx *vm.ModuleContext) error
 }
 
 type txEntry struct {

@@ -132,17 +132,32 @@ func (e *Executor) governingAuthority(height uint64) (*authority.Amendment, bool
 }
 
 // ProducerKeyAt is the one producer rule for every ingress that authenticates
-// a block, proposal, vote or round-change before the executor. governed=false means the amendment has nothing to say about height
-// and the caller keeps its historical rule. governed=true with a nil key
-// means addr may not seal, vote or certify at height; a configuration fault
-// answers that for every height, because the node cannot tell where the
-// historical rules end.
+// a block, proposal, vote or round-change before the executor. governed=false
+// means the amendment has nothing to say about height and the caller keeps its
+// historical rule. governed=true with a nil key means addr may not seal, vote
+// or certify at height; a configuration fault answers that for every height,
+// because the node cannot tell where the historical rules end.
 func (e *Executor) ProducerKeyAt(height uint64, addr qcrypto.Address) (key []byte, governed bool) {
 	a, governed, err := e.governingAuthority(height)
 	if err != nil || !governed {
 		return nil, err != nil
 	}
 	return a.Key(addr), true
+}
+
+// SetAdmissionRules fills in who may approve and revoke validators at
+// ctx.Height when the amendment governs it; see vm.ModuleContext. The executor
+// and the mempool preflight both use it, so they cannot disagree.
+func (e *Executor) SetAdmissionRules(ctx *vm.ModuleContext) error {
+	a, governed, err := e.governingAuthority(ctx.Height)
+	if err != nil || !governed {
+		return err
+	}
+	ctx.RetiredValidator = a.GenesisValidator
+	for _, m := range a.Members() {
+		ctx.Admitters = append(ctx.Admitters, m.Address)
+	}
+	return nil
 }
 
 // verifyAuthorityBlock is verifyProducerAndQC for a height the amendment
@@ -243,6 +258,11 @@ func (e *Executor) requireCheckpointState(a *authority.Amendment) error {
 // cannot help: the node must import the checkpoint archive.
 var ErrSnapshotOutsideCheckpoint = errors.New("state snapshot is not the pinned authority checkpoint")
 
+// ErrSnapshotBelowCheckpoint refuses a state snapshot of a head below the
+// checkpoint. Unlike the one above it is worth a retry with a new download: the
+// peer may have reached the checkpoint by then.
+var ErrSnapshotBelowCheckpoint = errors.New("state snapshot is below the authority checkpoint")
+
 // checkSnapshotAuthority admits a state snapshot on an amended chain only at
 // the pinned checkpoint: a head below it rests on the retired key alone, and
 // above it the node must verify every block and certificate itself.
@@ -255,8 +275,7 @@ func (e *Executor) checkSnapshotAuthority(b *types.Block) error {
 		return nil
 	}
 	if b.Header.Height < a.Height {
-		// Peers still below H will reach it; this is worth a retry.
-		return fmt.Errorf("authority amendment %s: snapshot at %d is below the checkpoint %d", a.Network, b.Header.Height, a.Height)
+		return fmt.Errorf("%w: amendment %s, snapshot at %d, checkpoint %d", ErrSnapshotBelowCheckpoint, a.Network, b.Header.Height, a.Height)
 	}
 	if err := e.checkpointVerdict(a, b); err != nil {
 		return fmt.Errorf("%w: a state snapshot is accepted only at the pinned checkpoint; "+
