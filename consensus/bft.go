@@ -830,10 +830,13 @@ func (rt *roundTimer) disarm() {
 // for at its current view:
 //
 //   - a proposal held open, waiting for a quorum: roundTimeout;
-//   - no proposal, with a remote leader or a local leader waiting for a
-//     round-change quorum: roundTimeout + proposalWait;
-//   - anything else — a sole validator, a height just committed, a view this
-//     node leads itself: no timer at all.
+//   - no proposal, with a remote leader: roundTimeout + proposalWait;
+//   - no proposal at a view this node leads itself: the same with two-phase
+//     rounds, where the next round needs this node's round-change too. It may
+//     be holding its proposal (not synced, --vote-only, missing the body it is
+//     locked to). Without them nothing calls a leader back to a round it left,
+//     so there is no timer;
+//   - a sole validator with no proposal open: no timer at all.
 //
 // A deadline belongs to a view. Once armed it is left alone until the view
 // changes, except that a NEWLY adopted proposal at the same view renews it:
@@ -849,16 +852,13 @@ func (e *BFTEngine) syncRoundTimer(rt *roundTimer, renew bool) {
 	e.stateMu.Lock()
 	h, r := e.currentHeight, e.currentRound
 	open := e.voteSet != nil && e.proposal != nil
-	waitingForRoundChange := r > 0 && e.roundsV1(h) && e.rcQCRound != int32(r)
 	e.stateMu.Unlock()
 
 	var wait time.Duration
 	switch {
 	case open:
 		wait = e.roundTimeout
-	case e.awaitingRemoteLeader(h, r):
-		wait = e.roundTimeout + e.proposalWait
-	case waitingForRoundChange && e.activeCount() > 1:
+	case e.awaitingRemoteLeader(h, r), e.roundsV1(h) && e.activeCount() > 1:
 		wait = e.roundTimeout + e.proposalWait
 	default:
 		rt.disarm()
@@ -883,7 +883,7 @@ func (e *BFTEngine) awaitingRemoteLeader(height uint64, round uint32) bool {
 // expireRound is the timer firing for view (height, round). The view change
 // happens only if the engine is still in that view; a deadline for a height
 // that has since committed, or a round that has since moved, is stale and
-// changes nothing.
+// changes nothing. Two-phase rounds also wait for a quorum to get this far.
 func (e *BFTEngine) expireRound(height uint64, round uint32) bool {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
@@ -891,6 +891,10 @@ func (e *BFTEngine) expireRound(height uint64, round uint32) bool {
 		log.Debug().Uint64("timer_height", height).Uint32("timer_round", round).
 			Uint64("height", e.currentHeight).Uint32("round", e.currentRound).
 			Msg("BFT: stale round timer ignored")
+		return false
+	}
+	if e.roundsV1(height) && !e.quorumReachedRoundLocked() {
+		e.broadcastLocalRoundChangeLocked() // peers that were down missed the first one
 		return false
 	}
 	return e.viewChangeLocked()
