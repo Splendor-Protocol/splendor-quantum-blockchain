@@ -361,7 +361,8 @@ func (e *BFTEngine) castPrevote(b *types.Block, round uint32) (*Vote, error) {
 
 func (e *BFTEngine) castPrecommit(b *types.Block, round uint32, polRound uint32) (*Vote, error) {
 	if e.journal != nil {
-		if err := e.journal.RecordWithPOL(b.Header.Height, round, b.Hash, polRound); err != nil {
+		record := func() error { return e.journal.RecordWithPOL(b.Header.Height, round, b.Hash, polRound) }
+		if err := e.journal.lockBody(b, record); err != nil {
 			return nil, err
 		}
 	}

@@ -110,6 +110,9 @@ func OpenVoteJournal(path string) (*VoteJournal, error) {
 		return nil, fmt.Errorf("vote journal %s is corrupt: bad block hash", path)
 	}
 	j.last = &e
+	if _, err := j.promoteStaged(); err != nil {
+		return nil, fmt.Errorf("vote journal: restore the locked block: %w", err)
+	}
 	if err := j.loadSidecars(); err != nil {
 		return nil, err
 	}
@@ -461,6 +464,49 @@ func (j *VoteJournal) clearLocked(h uint64, requireHeight bool) (string, error) 
 
 func (j *VoteJournal) proposalPath() string { return j.path + ".proposal" }
 
+func (j *VoteJournal) stagedPath(hashHex string) string { return j.proposalPath() + "." + hashHex }
+
+// lockBody writes b under its own hash and only then records the lock, so a
+// lock found after a crash always has its body: a sole validator locked on a
+// block it no longer has can never finish that height. A body that cannot be
+// written therefore holds the vote back. When the lock fails, the staged body
+// stays, because it may be the only copy of the block this node is locked on.
+func (j *VoteJournal) lockBody(b *types.Block, record func() error) error {
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return err
+	}
+	if err := persist.WriteFileAtomic(j.stagedPath(hex.EncodeToString(b.Hash[:])), raw, 0o600); err != nil {
+		return fmt.Errorf("vote journal: save the block before locking on it: %w", err)
+	}
+	return record()
+}
+
+// promoteStaged moves the locked block's staged body to proposalPath and
+// reports whether there was one. Bodies staged for any other block belong to
+// no lock and are removed. Caller holds j.mu, with j.last set.
+func (j *VoteJournal) promoteStaged() (bool, error) {
+	err := os.Rename(j.stagedPath(j.last.BlockHash), j.proposalPath())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	promoted := err == nil
+	if promoted {
+		if err := persist.SyncDir(filepath.Dir(j.path)); err != nil {
+			return true, err
+		}
+	}
+	j.removeStaged()
+	return promoted, nil
+}
+
+func (j *VoteJournal) removeStaged() {
+	staged, _ := filepath.Glob(j.proposalPath() + ".*")
+	for _, path := range staged {
+		_ = os.Remove(path)
+	}
+}
+
 // SaveProposal persists the block body this validator locked onto, so a
 // restart (or a round timeout that dropped the in-memory proposal) can
 // rebroadcast the SAME hash instead of minting a conflicting one.
@@ -472,6 +518,9 @@ func (j *VoteJournal) SaveProposal(b *types.Block) error {
 	defer j.mu.Unlock()
 	if j.last == nil || j.last.BlockHash != hex.EncodeToString(b.Hash[:]) {
 		return fmt.Errorf("vote journal: refusing to save proposal that does not match the locked hash")
+	}
+	if promoted, err := j.promoteStaged(); promoted || err != nil {
+		return err
 	}
 	raw, err := json.Marshal(b)
 	if err != nil {
@@ -506,7 +555,7 @@ func (j *VoteJournal) LoadProposal() (*types.Block, bool) {
 
 func (j *VoteJournal) removeProposalFile() {
 	_ = os.Remove(j.proposalPath())
-	_ = os.Remove(j.proposalPath() + ".tmp")
+	j.removeStaged()
 	j.clearPrevoteLocked()
 	j.clearPOLLocked()
 }
