@@ -56,7 +56,24 @@ amended() {
 # replacement NAME: start NAME as a validator of the replacement set.
 replacement() {
 	amended "$1" --validator --wallet "$LAB/keys/$1.sqwallet" --wallet-pass-file "$LAB/run/wallet.pass" \
-		"${FOLLOW[@]}" "${VPEERS[@]}"
+		--separate-node-key "${FOLLOW[@]}" "${VPEERS[@]}"
+}
+
+# node_pin NAME: the identity a running NAME presents to its peers.
+node_pin() {
+	local url="URL_$1"
+	jget "${!url}/p2p/identity" "__import__('base64').b64decode(d['node_pubkey']).hex()"
+}
+
+# own_identity NAME: start NAME once without --validator so that it creates a
+# node identity of its own, and record the pin for its peers (node_start).
+own_identity() {
+	rm -f "$LAB/data/$1/node_identity.key" # a copy of F2's
+	amended "$1" "${FOLLOW[@]}"
+	wait_for 30 "$1 has a node identity of its own" node_pin "$1" || die "$1 serves no identity"
+	node_pin "$1" >"$LAB/run/$1.pin"
+	[[ "$(cat "$LAB/run/$1.pin")" != "$(wallet_pubkey "$1")" ]] || die "$1's identity is its validator key"
+	node_stop "$1"
 }
 
 # stop_now NAME: resume and terminate a frozen NAME: a TERM sent while a Go
@@ -290,8 +307,9 @@ ok "mismatched checkpoint: refused"
 step "B and F2 restart at H on the amendment; the $VOTERS-member replacement set seals H+1"
 VPEERS=(--peer "$URL_F2" --peer "$URL_B")
 ((VOTERS == 4)) && VPEERS+=(--peer "$URL_C" --peer "$URL_D" --peer "$URL_E")
-amended F2 "${FOLLOW[@]}" --allow-plaintext-p2p --peer "$URL_B"
 FIRST=(B); ((VOTERS == 4)) && FIRST=(B C D)
+for name in "${SET[@]}"; do own_identity "$name"; done
+amended F2 "${FOLLOW[@]}" --allow-plaintext-p2p --peer "$URL_B"
 for name in "${FIRST[@]}"; do replacement "$name"; done
 H1=$((H + 1))
 
@@ -405,6 +423,9 @@ for u in "${NODES[@]}" "$URL_J"; do
 	done
 	[[ "$(status_field "$u" validator_set_source)" == authority_amendment &&
 		"$(status_field "$u" validator_set_size)" == "$VOTERS" ]] || die "$u: /status does not report the replacement set"
+done
+for n in "${SET[@]}"; do
+	[[ "$(node_pin "$n")" == "$(cat "$LAB/run/$n.pin")" ]] || die "$n does not present the identity its peers pinned"
 done
 [[ "$(block_hash_at "$URL_B" "$H")" == "$H_HASH" ]] || die "block H is not the pin"
 [[ "$(hex32 "$URL_B/block/$H1" "d['header']['prev_hash']")" == "$H_HASH" ]] || die "H+1 does not extend the pin"

@@ -676,6 +676,153 @@ func TestInterruptedCheckpointImportRecoveryUsesTheVerdict(t *testing.T) {
 	}
 }
 
+// Block H alone is not enough to build on: an import interrupted after its head
+// leaves H stored over a state that is missing or incomplete.
+func TestBlockAfterTheCheckpointNeedsItsCompleteState(t *testing.T) {
+	const h = 4
+	l := newSwitchLab(t, h)
+	next := l.seal(l.node(h, l.amd), l.rep, h+1, l.rep)
+
+	empty, _ := l.emptyExecutor()
+	l.install(empty, l.amd)
+	if err := empty.storeBlock(l.blocks[h]); err != nil {
+		t.Fatal(err)
+	}
+	partial := l.node(h, l.amd)
+	partial.state.SetAccount(types.NewAccount(testAddr(9)))
+	if _, err := partial.state.CommitWithHeight(h); err != nil {
+		t.Fatal(err)
+	}
+	for name, ex := range map[string]*Executor{"no state": empty, "another state at H": partial} {
+		_, err := ex.BuildProposal(nil, l.rep.addr, l.rep.pub.Bytes(), l.rep.priv, l.blocks[h].Hash, h+1)
+		for what, err := range map[string]error{"build": err, "apply": ex.ExecuteBlock(next)} {
+			if err == nil || !strings.Contains(err.Error(), "needs the complete pinned state") {
+				t.Errorf("%s, %s H+1: %v", name, what, err)
+			}
+		}
+	}
+}
+
+// Older blocks carry no producer key. The pinned block is then judged under the
+// key this node knows: block 0's signer, or the registry's entry. A node that
+// knows neither refuses it.
+func TestCheckpointWithoutACarriedProducerKey(t *testing.T) {
+	const h = 5
+	old, x := newLabKey(t), newLabKey(t)
+	registry := func(sdb *state.StateDB) {
+		registerValidatorNoCommit(t, sdb, old.pub)
+		registerValidatorNoCommit(t, sdb, x.pub)
+	}
+	for name, tc := range map[string]struct {
+		sealer    labKey
+		registry  func(*state.StateDB)
+		cosigners []labKey
+	}{
+		"genesis key, empty registry": {sealer: old},
+		"registered key":              {sealer: x, registry: registry, cosigners: []labKey{x}},
+	} {
+		l := newSwitchLabWithKey(t, h-1, tc.registry, old, tc.cosigners...)
+		blockH := l.seal(l.producer, tc.sealer, h, append([]labKey{old}, tc.cosigners...)...)
+		votes := types.ComputeQCRoot(blockH.Votes)
+		a := l.amendment(func(s *authority.Spec) {
+			s.Height = h
+			s.BlockHash = hex.EncodeToString(blockH.Hash[:])
+			s.StateRoot = hex.EncodeToString(blockH.Header.StateRoot[:])
+			s.VotesHash = hex.EncodeToString(votes[:])
+		})
+		bare := *blockH
+		bare.ValidatorPubKey = nil
+		ex := l.node(h-1, a)
+		if err := ex.ExecuteBlock(&bare); err != nil {
+			t.Errorf("%s: apply: %v", name, err)
+			continue
+		}
+		if err := ex.VerifyAuthorityCheckpoint(); err != nil {
+			t.Errorf("%s: restart: %v", name, err)
+		}
+		snap, err := ex.ExportStateSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap.Block = &bare
+		joiner, _ := l.emptyExecutor()
+		l.install(joiner, a)
+		if err := joiner.ImportStateSnapshot(snap); err == nil {
+			t.Errorf("%s: a joiner that knows no key accepted the block", name)
+		}
+	}
+}
+
+// The replacement set's certificates are judged strictly on a chain that never
+// scheduled qc_round_v1: one round, one kind of vote.
+func TestCertificatesAboveTheCheckpointAreStrict(t *testing.T) {
+	const h = 3
+	l := newSwitchLab(t, h)
+	if mainnetShapedForks().Active(forks.QCRoundV1, h+1) {
+		t.Fatal("the chain's own schedule is strict; this test proves nothing")
+	}
+	r2, r3 := newLabKey(t), newLabKey(t)
+	a := l.amendment(func(s *authority.Spec) {
+		s.Validators = append([]string{}, s.Validators...)
+		s.Validators = append(s.Validators, hex.EncodeToString(r2.pub.Bytes()), hex.EncodeToString(r3.pub.Bytes()))
+	})
+	ex := l.node(h, a)
+	b := l.seal(ex, l.rep, h+1, l.rep, r2, r3)
+	resign := func(mutate func(*types.QCVote)) *types.Block {
+		c := *b
+		c.Votes = append([]types.QCVote{}, b.Votes...)
+		v := &c.Votes[2]
+		mutate(v)
+		digest, err := v.Hash()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if v.Signature, err = qcrypto.Sign(r3.priv, digest[:], qcrypto.CtxVote); err != nil {
+			t.Fatal(err)
+		}
+		root := types.ComputeQCRoot(c.Votes)
+		c.Header.QCRoot = root[:]
+		return &c
+	}
+	wantErr(t, ex.ExecuteBlock(resign(func(v *types.QCVote) { v.Round = 1 })), "mixes rounds")
+	wantErr(t, ex.ExecuteBlock(resign(func(v *types.QCVote) { v.Kind = types.VoteKindPrecommit })), "untagged")
+	if err := ex.ExecuteBlock(b); err != nil {
+		t.Fatalf("the same votes, one round and one kind: %v", err)
+	}
+}
+
+// A record that cannot work on this chain stops the node: it retires a key that
+// did not seal block 0, is for another chain id, or multi_validator is not in
+// force at H+1.
+func TestRecordThatDoesNotFitTheChainIsRefused(t *testing.T) {
+	const h = 3
+	l := newSwitchLab(t, h)
+	wrongKey := l.amendment(func(s *authority.Spec) { s.GenesisValidator = testAddr(9).String() })
+	wantErr(t, l.node(h, nil).WithAuthority(wrongKey, nil), "but block 0 of this chain was sealed by")
+
+	noBFT := mainnetShapedForks()
+	delete(noBFT, forks.MultiValidator)
+	ex, _ := l.freshExecutor()
+	ex.SetForks(noBFT)
+	wantErr(t, ex.WithAuthority(l.amd, nil), "needs multi_validator in force at height 4")
+
+	// A joiner learns the schedule and the chain id from the genesis document,
+	// after the record is installed. The refusal then holds for every block.
+	for substr, tc := range map[string]struct {
+		forks   forks.Schedule
+		chainID string
+	}{
+		"needs multi_validator in force at height 4": {noBFT, types.ChainID},
+		"the genesis document names":                 {mainnetShapedForks(), "another-chain"},
+	} {
+		joiner, _ := l.freshExecutor()
+		l.install(joiner, l.amd)
+		joiner.SetForks(tc.forks)
+		wantErr(t, joiner.RecheckAuthorityChain(tc.chainID), substr)
+		wantErr(t, joiner.ExecuteBlock(l.genesis), substr)
+	}
+}
+
 // Above the checkpoint the mempool, the only way into a block, admits the
 // approve and revoke calls the executor applies: those of a replacement
 // validator that is in no registry, here under the dual-key admission policy.

@@ -670,11 +670,7 @@ func runNode(cmd *cobra.Command, args []string) error {
 	// ── Node identity for the encrypted P2P transport ──────────────────────
 	// A validator reuses its wallet key; other nodes get a persistent identity
 	// so peers that pinned them on first contact keep matching across restarts.
-	identityPub, identityPriv := validatorPub, validatorPriv
-	if flagSeparateNodeKey {
-		identityPub, identityPriv = nil, nil
-	}
-	nodeIdentity, err := loadNodeIdentity(flagDataDir, identityPub, identityPriv)
+	nodeIdentity, err := loadNodeIdentity(flagDataDir, validatorPub, validatorPriv, flagSeparateNodeKey)
 	if err != nil {
 		return fmt.Errorf("node identity: %w", err)
 	}
@@ -1646,9 +1642,10 @@ const nodeIdentityFile = "node_identity.key"
 // A validator reuses its wallet key, so its P2P identity is the same key peers
 // already trust for block signatures. Other nodes persist a generated key: an
 // ephemeral one would change on every restart, and peers that pinned the old
-// identity would (correctly) refuse to talk to it.
-func loadNodeIdentity(dataDir string, pub *qcrypto.PublicKey, priv *qcrypto.PrivateKey) (*network.NodeIdentity, error) {
-	if pub != nil && priv != nil {
+// identity would (correctly) refuse to talk to it. separate (--separate-node-key)
+// gives a validator such a key too.
+func loadNodeIdentity(dataDir string, pub *qcrypto.PublicKey, priv *qcrypto.PrivateKey, separate bool) (*network.NodeIdentity, error) {
+	if pub != nil && priv != nil && !separate {
 		return network.NewNodeIdentity(pub, priv)
 	}
 
