@@ -1015,8 +1015,11 @@ func TestReconcileDropsLeftoverMarkerAfterChainAdvances(t *testing.T) {
 	}
 
 	exB, sdbB := newTestExecutor(t)
-	defer exB.Close()
-	defer sdbB.Close()
+	t.Cleanup(func() {
+		if err := errors.Join(exB.Close(), sdbB.Close()); err != nil {
+			t.Errorf("close recovery test databases: %v", err)
+		}
+	})
 	if err := exB.ImportStateSnapshot(snap); err != nil {
 		t.Fatalf("import: %v", err)
 	}
@@ -1063,8 +1066,11 @@ func TestReconcileCatchesUpPastLeftoverSnapshotMarker(t *testing.T) {
 	}
 
 	exB, sdbB := newTestExecutor(t)
-	defer exB.Close()
-	defer sdbB.Close()
+	t.Cleanup(func() {
+		if err := errors.Join(exB.Close(), sdbB.Close()); err != nil {
+			t.Errorf("close recovery test databases: %v", err)
+		}
+	})
 	if err := exB.ImportStateSnapshot(snap); err != nil {
 		t.Fatalf("import: %v", err)
 	}
@@ -1125,8 +1131,11 @@ func TestReconcileKeepsEvidenceWhenTipDisagreesPastSnapshot(t *testing.T) {
 	}
 
 	exB, sdbB := newTestExecutor(t)
-	defer exB.Close()
-	defer sdbB.Close()
+	t.Cleanup(func() {
+		if err := errors.Join(exB.Close(), sdbB.Close()); err != nil {
+			t.Errorf("close recovery test databases: %v", err)
+		}
+	})
 	if err := exB.ImportStateSnapshot(snap); err != nil {
 		t.Fatalf("import: %v", err)
 	}

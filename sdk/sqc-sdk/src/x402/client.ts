@@ -421,10 +421,10 @@ async function consumePayment(
   let winner: string;
   try {
     winner = await store.claimOrGet(consumptionKey, expectedEntitlement);
-  } catch (e) {
+  } catch {
     return {
       error: 'Consumption Store Unavailable',
-      reason: e instanceof Error ? e.message : 'consumption store claim failed',
+      reason: 'consumption store claim failed',
     };
   }
 

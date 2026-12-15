@@ -1272,10 +1272,10 @@ func (e *BFTEngine) lookaheadPendingCountLocked() int {
 func (e *BFTEngine) evictLookaheadPendingLocked() bool {
 	activeKey := pendingVoteKey(e.currentHeight, e.currentRound)
 	var (
-		victim      string
-		victimH     uint64
-		victimR     uint32
-		haveVictim  bool
+		victim     string
+		victimH    uint64
+		victimR    uint32
+		haveVictim bool
 	)
 	for key, votes := range e.pendingVotes {
 		if key == activeKey || len(votes) == 0 {

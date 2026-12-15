@@ -287,7 +287,7 @@ describe('createX402Middleware', () => {
   it('fails closed with 503 when the consumption store is unavailable', async () => {
     const store = {
       claimOrGet: vi.fn(async () => {
-        throw new Error('kv unavailable');
+        throw new Error('internal storage endpoint unavailable');
       }),
     };
     const connection = mockConnection({ settleStatus: 'confirmed' });
@@ -303,9 +303,10 @@ describe('createX402Middleware', () => {
     await mw({ path: '/api', headers: paidHeader }, res as never, next);
     expect(next).not.toHaveBeenCalled();
     expect(res.status).toHaveBeenCalledWith(503);
-    expect(json).toHaveBeenCalledWith(
-      expect.objectContaining({ error: 'Consumption Store Unavailable' }),
-    );
+    expect(json).toHaveBeenCalledWith({
+      error: 'Consumption Store Unavailable',
+      reason: 'consumption store claim failed',
+    });
   });
 
   it('rejects legacy get/put consumption stores at construction', () => {
