@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/hex"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -51,7 +52,7 @@ func TestNodeWithoutAMatchingRecord(t *testing.T) {
 		"another chain, asserted":     {genesis: &other, network: "mainnet"},
 		"no chain identity, asserted": {network: "mainnet"},
 	} {
-		if tc.genesis == &mainnet && len(authority.Compiled()) > 0 {
+		if tc.genesis == &mainnet && slices.ContainsFunc(authority.Compiled(), func(s authority.Spec) bool { return s.Network == "mainnet" }) {
 			continue
 		}
 		a, err := installAuthority(authorityTestExecutor(t), "splendor-quantum-1", tc.genesis, tc.key, nil, tc.network)
