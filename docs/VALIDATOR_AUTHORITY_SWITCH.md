@@ -33,20 +33,26 @@ lost in the middle of a round can stop the set until it returns.
      `curl -fsS URL/p2p/identity | python3 -c "import base64,json,sys;print(base64.b64decode(json.load(sys.stdin)['node_pubkey']).hex())"`
    - Have the release branch ready except for the record. Tell follower operators
      the window, the flag and the new pins.
+   - Measure the archive size and disk space needed for a rebuild before the
+     stop. Export and import each default to a 1 GiB archive limit. Set
+     `ARCHIVE_MAX_BYTES` to a byte count above the measured archive size with
+     room for growth, and check that each recovery host has space for the
+     archive, the retained databases and the rebuilt databases.
 2. Stop every old validator. H is the highest block finalized before the stop.
 3. Snapshot every validator's data volume and one follower's. Keep them read-only.
-4. Run `sqc-node export-checkpoint DATA NEW_DIR` on one stopped validator. It
-   prints height, block_hash, votes_hash and state_root. NEW_DIR is the archive
-   new nodes join from.
+4. Run `sqc-node export-checkpoint --max-bytes "$ARCHIVE_MAX_BYTES" DATA NEW_DIR`
+   on one stopped validator. It prints height, block_hash, votes_hash and
+   state_root. NEW_DIR is the archive new nodes join from.
 5. Bring two followers to H, usually they stand at H-1. Restart that validator's
    node without `--validator` and with `--validator-pubkey-hex GENESIS_KEY`. Do
    not use `--vote-only`: it still signs. As a follower the node has a new
    identity, so read its pin as in step 1 and give it to its peers. Confirm that
    nobody passes H.
 6. Verify on a second host. `/status` of the exporting node and of a follower
-   shows height H and `head_qc_valid: true`. Stop the follower and export it too:
-   block_hash and state_root must match. votes_hash may differ when the old set
-   had several voters. The record pins the exported archive's.
+   shows height H and `head_qc_valid: true`. Stop the follower and export it with
+   the same `--max-bytes` value. block_hash and state_root must match. votes_hash
+   may differ when the old set had several voters. The record pins the exported
+   archive's.
 7. Add the record, review it, build and publish. Every node deploys the image by
    digest (`sha256:...`), not by tag.
 8. Roll every follower and recovery job with `--authority-network NAME`, the new
@@ -73,11 +79,12 @@ refuses that sender's later ones.
 - "authority checkpoint not proven" at start-up: the database holds another
   block H, another certificate, or blocks above H made under the old rules.
   Rebuild it from the archive into empty `chain/` and `state/`:
-  `--state-checkpoint NEW_DIR --checkpoint-block-hash HASH
+  `--state-checkpoint NEW_DIR --checkpoint-max-bytes "$ARCHIVE_MAX_BYTES"
+  --checkpoint-block-hash HASH
   --checkpoint-votes-hash HASH --genesis FILE --genesis-doc-hash HASH
-  --genesis-hash HASH --peer URL`, with the same `--authority-network`. All of
-  them are needed, the peer at least by a validator. The archive holds no earlier
-  blocks, so keep a full-history node.
+  --genesis-hash HASH --peer URL`, with the same `--authority-network`. Use
+  the checkpoint and genesis pins on every rebuild. A validator also needs
+  a peer. The archive holds no earlier blocks, so keep a full-history node.
 - Rebuilding a validator that has signed above H: stop every instance of it, keep
   its own latest `vote-journal.json*` and `node_identity.key`, and rebuild only
   `chain/` and `state/`. Never clear a journal this key wrote, and never keep
