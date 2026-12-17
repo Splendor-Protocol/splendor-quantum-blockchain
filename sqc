@@ -299,7 +299,7 @@ for p in peers:
   echo -e "${DIM}Console exited.${NC}"
 }
 
-cmd_update() {
+cmd_update() (
   CLEAN=false
   for arg in "$@"; do
     [ "$arg" = "--clean" ] && CLEAN=true
@@ -324,15 +324,20 @@ cmd_update() {
 
   echo ""
 
-  # Stop service
+  cd "$SQC_DIR"
+  local checkout_binary="$PWD/sqc-node" service_binary="" exec_start
   if [ -n "$SVC" ]; then
-    inf "Stopping $SVC..."
-    systemctl stop "$SVC" 2>/dev/null || true
-    ok "Service stopped"
+    exec_start=$(systemctl show --property=ExecStart --value "$SVC") ||
+      die "Could not read ExecStart for $SVC"
+    service_binary=${exec_start#"{ path="}
+    service_binary=${service_binary%%" ; "*}
+    case "$service_binary" in
+      "$checkout_binary"|/opt/sqc/sqc-node) ;;
+      *) die "Unsupported executable path for $SVC. Check its ExecStart before updating." ;;
+    esac
   fi
 
-  # Pull latest code
-  cd "$SQC_DIR"
+  # Pull and build before stopping the running node.
   inf "Pulling latest code from GitHub..."
   git fetch origin main
   LOCAL=$(git rev-parse HEAD)
@@ -341,8 +346,6 @@ cmd_update() {
     echo -e "  ${DIM}Already up to date ($(git log --oneline -1))${NC}"
   else
     echo -e "  ${DIM}Updating from $(git log --oneline -1) to $(git log --oneline origin/main -1)${NC}"
-    # Remove compiled binaries that might conflict with repo-tracked versions
-    rm -f sqc-node sqc-wallet node wallet 2>/dev/null || true
     git pull --rebase origin main
     ok "Code updated"
   fi
@@ -354,17 +357,28 @@ cmd_update() {
   export GOMODCACHE=/root/go/pkg/mod
   mkdir -p "$GOPATH/pkg/mod"
   go mod download 2>/dev/null
-  CGO_ENABLED=1 GO111MODULE=on go build -ldflags="-s -w -X main.version=$(git rev-parse --short HEAD)" \
-    -o sqc-node ./cmd/node
+  local build_dir staged_exec="" commit
+  build_dir=$(mktemp -d "$PWD/.sqc-update.XXXXXX")
+  trap 'rm -rf -- "$build_dir"; if [ -n "$staged_exec" ]; then rm -f -- "$staged_exec"; fi' EXIT
+  commit=$(git rev-parse HEAD)
+  CGO_ENABLED=1 GO111MODULE=on go build \
+    -ldflags="-s -w -X github.com/splendor-protocol/splendor-quantum-blockchain/core/buildinfo.Commit=$commit" \
+    -o "$build_dir/sqc-node" ./cmd/node
   CGO_ENABLED=1 GO111MODULE=on go build -ldflags="-s -w" \
-    -o sqc-wallet ./cmd/wallet
-  chmod +x sqc-node sqc-wallet sqc 2>/dev/null || true
-  ok "Binaries rebuilt: $(ls -lh sqc-node | awk '{print $5}')"
+    -o "$build_dir/sqc-wallet" ./cmd/wallet
+
+  if [ "$service_binary" = /opt/sqc/sqc-node ]; then
+    staged_exec=$(mktemp /opt/sqc/.sqc-node.XXXXXX)
+    install -m 755 "$build_dir/sqc-node" "$staged_exec"
+    mv -fT -- "$staged_exec" "$service_binary"
+  fi
+  mv -fT -- "$build_dir/sqc-node" "$checkout_binary"
+  mv -fT -- "$build_dir/sqc-wallet" "$PWD/sqc-wallet"
+  ok "Binaries rebuilt at commit $commit"
 
   # Re-install sqc tool globally (in case it was updated)
   if [ -f "$SQC_DIR/sqc" ]; then
-    cp "$SQC_DIR/sqc" /usr/local/bin/sqc
-    chmod +x /usr/local/bin/sqc
+    install -m 755 "$SQC_DIR/sqc" /usr/local/bin/sqc
     ok "sqc tool updated → /usr/local/bin/sqc"
   fi
 
@@ -385,29 +399,37 @@ cmd_update() {
 
   # Clean data if requested
   if [ "$CLEAN" = true ]; then
+    if [ -n "$SVC" ]; then
+      systemctl stop "$SVC"
+    fi
     inf "Wiping chain data..."
-    rm -rf "$DATA_DIR/chain" "$DATA_DIR/state" "$DATA_DIR/txindex" 2>/dev/null || true
+    rm -rf -- "$DATA_DIR/chain" "$DATA_DIR/state" "$DATA_DIR/txindex"
     ok "Chain data wiped — node will resync from genesis on restart"
   fi
 
-  # Restart service
   if [ -n "$SVC" ]; then
-    inf "Starting $SVC..."
+    inf "Restarting $SVC..."
     systemctl daemon-reload
-    systemctl start "$SVC"
-    sleep 2
-    if systemctl is-active --quiet "$SVC"; then
-      ok "Service restarted"
-    else
-      echo -e "${RED}Service failed to start. Check: journalctl -u $SVC -n 50${NC}"
-    fi
+    systemctl restart "$SVC" || die "Could not restart $SVC. Check: journalctl -u $SVC -n 50"
+    local running_commit="" attempt
+    for ((attempt = 0; attempt < 15; attempt++)); do
+      if systemctl is-active --quiet "$SVC"; then
+        running_commit=$(curl -fsS --max-time 2 "${RPC_URL%/}/healthz" 2>/dev/null |
+          python3 -c 'import json, sys; print(json.load(sys.stdin).get("commit", ""))' 2>/dev/null) || running_commit=""
+        [ "$running_commit" != "$commit" ] || break
+      fi
+      sleep 1
+    done
+    [ "$running_commit" = "$commit" ] ||
+      die "$SVC did not report commit $commit at $RPC_URL/healthz (reported: ${running_commit:-unavailable}). Check SQC_RPC and journalctl -u $SVC -n 50."
+    ok "$SVC is serving commit $running_commit"
   fi
 
   echo ""
   echo -e "${GREEN}✅ Update complete!${NC}"
   echo ""
   cmd_status
-}
+)
 
 cmd_install() {
   # Pass through to install.sh with the correct flag

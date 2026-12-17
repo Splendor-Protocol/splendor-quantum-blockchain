@@ -74,6 +74,19 @@ if [ "$IS_VALIDATOR" = false ] && [ "$IS_RPC" = false ]; then
   exit 1
 fi
 
+if [ "$IS_RPC" = true ]; then
+  [ "$IS_VALIDATOR" = false ] || err "choose either --validator or --rpc"
+  for path in /etc/systemd/system/sqc-validator.service /var/sqc/validator.sqwallet \
+    /var/sqc/wallet.pass /var/sqc/rpc-auth-token /var/sqc/data/vote-journal.json*; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      err "validator files found at $path; use a separate RPC host or move the signer to a separate layout before installing"
+    fi
+  done
+  for path in /var/sqc /var/sqc/data /var/sqc/genesis.json; do
+    [ ! -L "$path" ] || err "RPC setup requires a local path, not a symlink: $path"
+  done
+fi
+
 # ── Step 1: Install system dependencies ────────────────────────────────────────
 log "Installing system dependencies..."
 apt-get update -qq
@@ -258,8 +271,9 @@ go mod download
 log "Dependencies downloaded ✓"
 
 log "Building sqc-node..."
+BUILD_COMMIT=$(git rev-parse HEAD)
 CGO_ENABLED=1 GO111MODULE=on go build \
-  -ldflags="-s -w -X main.version=1.0.0" \
+  -ldflags="-s -w -X github.com/splendor-protocol/splendor-quantum-blockchain/core/buildinfo.Commit=$BUILD_COMMIT" \
   -o sqc-node ./cmd/node
 log "sqc-node built ✓"
 
@@ -480,6 +494,13 @@ setup_rpc() {
   echo -e "${ORANGE}You need: the validator's public IP and its RPC port (default: 8080).${NC}"
   echo ""
 
+  if ! id sqc >/dev/null 2>&1; then
+    useradd --system --home /var/sqc --shell /usr/sbin/nologin sqc
+  fi
+  # The RPC user may traverse the directory for the genesis document but
+  # may only write inside its chain data directory.
+  install -d -o root -g sqc -m 750 /var/sqc
+
   # Prompt for validator URL
   echo -e "${ORANGE}Enter the validator node's RPC URL (e.g. http://1.2.3.4:8080):${NC}"
   read -r VALIDATOR_URL
@@ -551,14 +572,12 @@ except Exception:
   fi
   log "validator key pinned: ${VALIDATOR_PK:0:16}..."
 
-  if ! id sqc >/dev/null 2>&1; then
-    useradd --system --home /var/sqc --shell /usr/sbin/nologin sqc
-  fi
   install -d -m 755 /opt/sqc
   install -m 755 "$SQC_DIR/sqc-node" /opt/sqc/sqc-node
-  chown -R sqc:sqc /var/sqc
-  chmod 750 /var/sqc /var/sqc/data
-  chmod 644 /var/sqc/genesis.json
+  chown -hR sqc:sqc /var/sqc/data
+  chmod 750 /var/sqc/data
+  chown root:sqc /var/sqc/genesis.json
+  chmod 640 /var/sqc/genesis.json
 
   cat > /etc/systemd/system/sqc-rpc.service << EOF
 [Unit]
@@ -587,7 +606,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/sqc
+ReadWritePaths=/var/sqc/data
 ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
@@ -601,7 +620,7 @@ EOF
 
   chmod 644 /etc/systemd/system/sqc-rpc.service
   log "Systemd service created: /etc/systemd/system/sqc-rpc.service"
-  echo "Existing root-run RPC installs: stop sqc-rpc, install this unit, chown -R sqc:sqc /var/sqc, then start it again."
+  echo "Existing RPC installs: restart sqc-rpc after reloading the unit below."
   echo ""
   echo -e "${GREEN}Summary for RPC node:${NC}"
   echo "  • No .sqwallet needed (RPC nodes don't sign blocks)"

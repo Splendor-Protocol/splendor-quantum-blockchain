@@ -44,6 +44,8 @@ jobs:
         run: make test-lint
       - name: Check follower genesis pin
         run: go test ./core/types -run TestFollowerUnitPinsLiveMainnetGenesis -count=1
+      - name: Check node installer and updater
+        run: bash scripts/test-node-install.sh
       - name: Formatting and static analysis
         run: make lint
 
