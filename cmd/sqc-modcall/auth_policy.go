@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -230,6 +231,7 @@ func cmdSignAuthPolicy(args []string, out io.Writer) error {
 	passFile := fs.String("pass-file", "", "path to the primary wallet password file")
 	slhFile := fs.String("slh-key-file", "", "path to the raw devnet SLH private key")
 	proofFile := fs.String("slh-proof-file", "", "public proof produced by auth-policy-sign-secondary")
+	expectedSLH := fs.String("expected-slh-public-key", "", "trusted secondary SLH public key in standard Base64 (required with --slh-proof-file)")
 	var request authPolicyRequest
 	request.flags(fs)
 	feeText := fs.String("fee", "100000", "transaction fee in smallest units")
@@ -258,6 +260,16 @@ func cmdSignAuthPolicy(args []string, out io.Writer) error {
 	if (*slhFile == "") == (*proofFile == "") {
 		return errors.New("specify exactly one of --slh-key-file and --slh-proof-file")
 	}
+	if *proofFile != "" && *expectedSLH == "" {
+		return errors.New("--slh-proof-file requires --expected-slh-public-key")
+	}
+	var expectedKey []byte
+	if *expectedSLH != "" {
+		expectedKey, err = base64.StdEncoding.DecodeString(*expectedSLH)
+		if err != nil || len(expectedKey) != qcrypto.SLHPublicKeySize {
+			return fmt.Errorf("--expected-slh-public-key must encode %d bytes in standard Base64", qcrypto.SLHPublicKeySize)
+		}
+	}
 	pub, primary, err := loadWallet(flags{"wallet": *wallet, "pass-file": *passFile})
 	if err != nil {
 		return err
@@ -271,6 +283,9 @@ func cmdSignAuthPolicy(args []string, out io.Writer) error {
 	}
 	if err != nil {
 		return err
+	}
+	if expectedKey != nil && !bytes.Equal(expectedKey, proof.PublicKey) {
+		return errors.New("secondary proof public key does not match --expected-slh-public-key")
 	}
 	digest, context, err := a.digest(pub, proof.PublicKey)
 	if err != nil {

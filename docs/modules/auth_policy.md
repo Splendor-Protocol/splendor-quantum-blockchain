@@ -143,7 +143,10 @@ polling `GET /tx/{hash}/receipt`.
 The secondary operator can sign the same enrollment, approval, or revocation
 request on a separate machine. Use the committed primary ML-DSA public key in
 standard Base64 and the same chain, nonce, action, and admission fields on both
-machines.
+machines. The primary operator pins the intended secondary public key with
+`--expected-slh-public-key`. For enrollment, confirm the public key printed by
+the secondary operator's key generator over a trusted channel. For approval
+or revocation, use the key from the account's committed enrollment.
 
 ```sh
 sqc-modcall auth-policy-sign-secondary \
@@ -153,14 +156,16 @@ sqc-modcall auth-policy-sign-secondary \
 
 sqc-modcall sign-auth-policy \
   --wallet "$WALLET" --pass-file "$PASS_FILE" --slh-proof-file enrollment-proof.json \
+  --expected-slh-public-key "$SECONDARY_PUBLIC_KEY" \
   --chain-id "$CHAIN_ID" --genesis-hash "$BLOCK_ZERO_HASH" \
   --nonce "$NONCE" --fee "$FEE" --action enroll > enrollment.json
 ```
 
 Transfer only the proof JSON to the primary operator. It contains the
-secondary public key and a signature for that request. For approval or
-revocation, add the matching `--target`, `--epoch` and `--expiry-height` to
-both commands.
+secondary public key and a signature for that request. The primary CLI checks
+that the proof key matches the pin before producing a signed transaction. For
+approval or revocation, add the matching `--target`, `--epoch` and
+`--expiry-height` to both commands.
 
 ## Activation on an existing chain
 

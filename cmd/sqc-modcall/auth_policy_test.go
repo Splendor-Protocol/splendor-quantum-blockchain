@@ -42,6 +42,10 @@ func TestSignAuthPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	expectedSLH := base64.StdEncoding.EncodeToString(publicBytes)
+	otherPublicBytes := bytes.Clone(publicBytes)
+	otherPublicBytes[0] ^= 1
+	otherSLH := base64.StdEncoding.EncodeToString(otherPublicBytes)
 
 	chainID := "auth-policy-cli-test"
 	genesis := [32]byte{0xa1}
@@ -77,10 +81,30 @@ func TestSignAuthPolicy(t *testing.T) {
 			if err := cmdSignAuthPolicy(append(primaryArgs, "--slh-key-file", keyPath), &direct); err != nil {
 				t.Fatal(err)
 			}
-			if err := cmdSignAuthPolicy(append(primaryArgs, "--slh-proof-file", proofPath), &out); err != nil {
+			detachedArgs := append(append([]string{}, primaryArgs...), "--slh-proof-file", proofPath)
+			for _, tc := range []struct {
+				name, expectedKey, wantError string
+			}{
+				{"missing pin", "", "requires --expected-slh-public-key"},
+				{"wrong pin", otherSLH, "does not match --expected-slh-public-key"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					args := append([]string{}, detachedArgs...)
+					if tc.expectedKey != "" {
+						args = append(args, "--expected-slh-public-key", tc.expectedKey)
+					}
+					var rejected bytes.Buffer
+					err := cmdSignAuthPolicy(args, &rejected)
+					if err == nil || !strings.Contains(err.Error(), tc.wantError) || rejected.Len() != 0 {
+						t.Fatalf("unexpected result: error=%v, signed output bytes=%d", err, rejected.Len())
+					}
+				})
+			}
+			detachedArgs = append(detachedArgs, "--expected-slh-public-key", expectedSLH)
+			if err := cmdSignAuthPolicy(detachedArgs, &out); err != nil {
 				t.Fatal(err)
 			}
-			if err := cmdSignAuthPolicy(append(append([]string{}, primaryArgs...), "--slh-proof-file", proofPath, "--nonce", "2"), &bytes.Buffer{}); err == nil {
+			if err := cmdSignAuthPolicy(append(detachedArgs, "--nonce", "2"), &bytes.Buffer{}); err == nil {
 				t.Fatal("accepted a secondary proof for another nonce")
 			}
 			var tx types.Transaction
