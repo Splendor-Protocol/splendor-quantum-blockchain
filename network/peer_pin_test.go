@@ -113,6 +113,43 @@ func TestRequirePinsRefusesUnpinnedPeer(t *testing.T) {
 	}
 }
 
+func TestPeerExchangeKeepsOnlyConfiguredPeersWhenPinsRequired(t *testing.T) {
+	const configured = "https://192.0.2.10"
+	const stale = "https://192.0.2.20"
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/peers" {
+			t.Errorf("unexpected peer request %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if err := json.NewEncoder(w).Encode([]PeerInfo{
+			{Addr: "https://192.0.2.10:443/", Height: 100},
+			{Addr: stale, Height: 500},
+		}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer peer.Close()
+
+	pins := NewIdentityCache()
+	for _, addr := range []string{peer.URL, configured} {
+		if err := pins.Pin(addr, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pins.RequirePins(true)
+	pool := NewPeerPoolWithPins("https://self.example", 10, pins)
+	discoverer := NewDiscoverer(pool, "https://self.example", time.Second)
+	discoverer.fetchPeersFrom(peer.URL)
+	if pool.Count() != 2 || !pool.CanDial(configured) || pool.BestPeerHeight() != 100 {
+		t.Fatalf("expected only the bootstrap and configured peers, got %+v", pool.All())
+	}
+	pool.Add(&PeerInfo{Addr: stale, Height: 900})
+	if pool.CanDial(stale) || pool.BestPeerHeight() != 100 {
+		t.Fatalf("unconfigured peer affected pinned sync, got %+v", pool.All())
+	}
+}
+
 // Every sealed path — block push, announce, catch-up pull — must hit the gate,
 // since each of them is a separate way to start talking to a peer.
 func TestRequirePinsCoversEverySealedPath(t *testing.T) {

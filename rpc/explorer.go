@@ -181,6 +181,10 @@ func makeAnnounceHandler(pool *network.PeerPool, onAnnounce func(addr string)) h
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if !pool.CanDial(peer.Addr) {
+			writeError(w, http.StatusForbidden, "announced peer is outside the configured peer set")
+			return
+		}
 
 		// SSRF guard: an announced peer URL becomes an outbound target for block
 		// pushes and sync GETs. Reject non-http(s) schemes and any host that

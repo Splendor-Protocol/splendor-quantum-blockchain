@@ -63,5 +63,8 @@ func (m *Mempool) authPolicyAdmission(tx *types.Transaction) (*authPolicyAdmissi
 		return nil, fmt.Errorf("chain state changed during auth policy validation")
 	}
 	ctx.GenesisHash = genesisHash
+	if err := m.chain.SetAdmissionRules(&ctx); err != nil {
+		return nil, err
+	}
 	return &authPolicyAdmission{call: call, context: ctx, state: head, account: account.Account}, nil
 }
