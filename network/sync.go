@@ -108,6 +108,10 @@ type SyncConfig struct {
 	// pinned-key rule. Block 0 is never resolved through it.
 	LookupProducerKey ProducerKeyLookup
 
+	// Authority is the validator authority amendment's producer rule; see
+	// ProducerAuthority. nil = no amendment.
+	Authority ProducerAuthority
+
 	// SnapshotStagingDir is the on-disk staging area for a chunked state
 	// snapshot download. Empty uses a temporary directory (no resume).
 	SnapshotStagingDir string
@@ -400,7 +404,7 @@ func (f *BlockFetcher) FetchBlockContext(ctx context.Context, peerAddr string, h
 	// FetchGenesisValidatorPubKey, which checks block 0 against a pinned hash.
 	// Above height 0 the active validator set is the second key ring, so a
 	// rotating BFT leader can be followed without trusting what it carries.
-	if err := VerifyBlockProducer(&blk, f.TrustedPubKey(), f.cfg.LookupProducerKey); err != nil {
+	if err := VerifyBlockProducerAt(&blk, f.TrustedPubKey(), f.cfg.LookupProducerKey, f.cfg.Authority); err != nil {
 		// Only defer a missing registry entry when a resolver is wired —
 		// the parent state may not contain that registration yet. A nil
 		// resolver or a key that does not bind to ValidatorAddr stays fatal.
@@ -437,7 +441,7 @@ func (f *BlockFetcher) FetchLatestBlock(peerAddr string) (*types.Block, error) {
 	}
 
 	// Same rule as FetchBlock: pinned key, then the active set; fail closed.
-	if err := VerifyBlockProducer(&block, f.TrustedPubKey(), f.cfg.LookupProducerKey); err != nil {
+	if err := VerifyBlockProducerAt(&block, f.TrustedPubKey(), f.cfg.LookupProducerKey, f.cfg.Authority); err != nil {
 		return nil, fmt.Errorf("latest block: %w", err)
 	}
 
@@ -503,7 +507,7 @@ func (f *BlockFetcher) FetchBlockBatch(ctx context.Context, peerAddr string, fro
 		return nil, fmt.Errorf("coded block batch from %s: %w", peerAddr, err)
 	}
 	return parseBlockBatch(peerAddr, fromHeight, count, decoded, block.MaxBlockWireBytes, func(b *types.Block) error {
-		if err := VerifyBlockProducer(b, f.TrustedPubKey(), f.cfg.LookupProducerKey); err != nil {
+		if err := VerifyBlockProducerAt(b, f.TrustedPubKey(), f.cfg.LookupProducerKey, f.cfg.Authority); err != nil {
 			// Only defer a missing registry entry when a resolver is wired.
 			if !errors.Is(err, ErrProducerNotYetKnown) || f.cfg.LookupProducerKey == nil {
 				return err
@@ -567,6 +571,21 @@ type Syncer struct {
 	pool        *PeerPool
 	localHeight func() uint64            // returns current local chain height
 	applyBlock  func(*types.Block) error // applies a validated block to local chain
+}
+
+// refusedForkHold is how long a peer that served a block the authority
+// amendment refuses is left out of sync targets and readiness.
+const refusedForkHold = 10 * time.Minute
+
+// noteRefusal leaves peer out of sync when err says it follows a fork sealed by
+// a key the authority amendment retired. Its higher head would otherwise keep a
+// sole replacement validator "not synced", and so from ever sealing.
+func (s *Syncer) noteRefusal(peer string, err error) {
+	if errors.Is(err, ErrProducerNotAuthorized) {
+		log.Warn().Str("peer", peer).Err(err).
+			Msg("sync: peer serves blocks the validator authority amendment refuses; ignoring its height")
+		s.pool.Refuse(peer, refusedForkHold)
+	}
 }
 
 // NewSyncer creates a syncer.
@@ -852,7 +871,7 @@ func (s *Syncer) SyncOnceContext(ctx context.Context) (int, error) {
 					// Fail closed: a block that does not authenticate is never
 					// applied. Stop here and let the pipeline surface the same
 					// refusal at this height.
-					if err := VerifyBlockProducer(b, s.fetcher.TrustedPubKey(), s.fetcher.cfg.LookupProducerKey); err != nil {
+					if err := VerifyBlockProducerAt(b, s.fetcher.TrustedPubKey(), s.fetcher.cfg.LookupProducerKey, s.fetcher.cfg.Authority); err != nil {
 						log.Warn().Err(err).Uint64("height", b.Header.Height).
 							Msg("sync: coded batch block failed producer authentication, falling back to per-block fetching")
 						break
@@ -984,6 +1003,7 @@ func (s *Syncer) pipelineFetchAndApply(ctx context.Context, localH, target uint6
 				}
 				peerAddr := peerFor(h)
 				block, err := s.fetcher.FetchBlockContext(ctx, peerAddr, h)
+				s.noteRefusal(peerAddr, err)
 				if err != nil {
 					log.Warn().Err(err).Uint64("height", h).Str("peer", peerAddr).
 						Msg("sync: block fetch failed, will retry")
@@ -994,6 +1014,7 @@ func (s *Syncer) pipelineFetchAndApply(ctx context.Context, localH, target uint6
 						retryPeer := peerFor(h)
 						block, err = s.fetcher.FetchBlockContext(ctx, retryPeer, h)
 						peerAddr = retryPeer
+						s.noteRefusal(peerAddr, err)
 					}
 				}
 				held := reserve
@@ -1046,7 +1067,7 @@ func (s *Syncer) pipelineFetchAndApply(ctx context.Context, localH, target uint6
 			budget.release(res.held)
 			return applied, fmt.Errorf("sync: failed to fetch block %d: %w", next, res.err)
 		}
-		if err := VerifyBlockProducer(res.block, s.fetcher.TrustedPubKey(), s.fetcher.cfg.LookupProducerKey); err != nil {
+		if err := VerifyBlockProducerAt(res.block, s.fetcher.TrustedPubKey(), s.fetcher.cfg.LookupProducerKey, s.fetcher.cfg.Authority); err != nil {
 			budget.release(res.held)
 			return applied, fmt.Errorf("sync: apply authentication failed for block %d: %w", next, err)
 		}

@@ -181,7 +181,8 @@ node_start() {
 	for label in A B C D; do
 		var="PORT_$label"
 		if [[ "$label" != "$name" && -n "${!var:-}" && -f "$LAB/keys/$label.sqwallet" ]]; then
-			pk=$(wallet_pubkey "$label") || return 1
+			# NAME.pin holds the identity of a node run with --separate-node-key.
+			pk=$(cat "$LAB/run/$label.pin" 2>/dev/null || wallet_pubkey "$label") || return 1
 			pins+=(--peer-pin "http://127.0.0.1:${!var}=$pk")
 		fi
 	done
