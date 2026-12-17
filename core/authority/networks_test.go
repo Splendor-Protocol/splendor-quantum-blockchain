@@ -5,14 +5,14 @@ import (
 	"testing"
 )
 
-// Every network that has switched resolves to its own record, and mainnet,
-// which has not, keeps its historical rules.
+// Every network that has switched resolves to its own record, and a chain
+// without one keeps its historical rules.
 func TestCompiledRecordsBelongToTheirOwnChain(t *testing.T) {
-	const mainnet = "d865193d3bd88fb4446626940e63b5658275342a0153638079cf9e962332a257"
+	const other = "1111111111111111111111111111111111111111111111111111111111111111"
 	want := map[string]struct {
 		height     uint64
 		validators int
-	}{"devnet": {6139085, 4}, "testnet": {7768427, 1}}
+	}{"devnet": {6139085, 4}, "testnet": {7768427, 1}, "mainnet": {5908121, 1}}
 	resolve := func(genesis string) *Amendment {
 		t.Helper()
 		var id Identity
@@ -38,7 +38,7 @@ func TestCompiledRecordsBelongToTheirOwnChain(t *testing.T) {
 			t.Errorf("%s resolves to %+v", s.Network, a)
 		}
 	}
-	if a := resolve(mainnet); a != nil {
-		t.Errorf("mainnet resolves to %s", a.Network)
+	if a := resolve(other); a != nil {
+		t.Errorf("a chain without a record resolves to %s", a.Network)
 	}
 }
