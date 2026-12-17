@@ -190,21 +190,6 @@ export class SplendorPQBridge {
     }
   }
 
-  /** Like submitReserved for an already-reserved offline signature. */
-  private async submitPreviouslyReserved(
-    signedTx: object,
-    nonce: number,
-  ): Promise<{ status: string; hash: string }> {
-    try {
-      return await this.connection.submitTransaction(signedTx);
-    } catch (e) {
-      if (classifySubmitThrow(e).kind === 'definitive_reject') {
-        this.releaseNonceReservation(nonce);
-      }
-      throw e;
-    }
-  }
-
   async init(): Promise<void> {
     await this.wasmSession.init({
       networkId: this.opts.networkId,
@@ -821,7 +806,9 @@ export class SplendorPQBridge {
           `${current.chainId}@${current.networkId}`,
         );
       }
-      const result = await this.submitPreviouslyReserved(signed.signedTx, signed.nonce);
+      // The signed bytes may already have reached a node through another
+      // call or process. This response cannot release a local reservation.
+      const result = await this.connection.submitTransaction(signed.signedTx);
       let confirmation: { confirmed: true; nonce: number } | undefined;
       if (opts?.waitForConfirmation) {
         confirmation = await this.waitForConfirmation({

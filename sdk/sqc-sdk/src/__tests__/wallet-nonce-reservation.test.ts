@@ -52,6 +52,40 @@ describe('WasmSession.releaseNonceReservation', () => {
 });
 
 describe('wallet nonce reservation on submit', () => {
+  it('keeps an offline reservation when a retry is rejected after an ambiguous submission', async () => {
+    const rpcUrl = 'http://rpc-signed-nonce.test';
+    let submits = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      switch (new URL(String(input)).pathname) {
+        case '/status':
+          return jsonResponse({ chain_id: CHAIN_ID });
+        case `/nonce/${encodeURIComponent(GOLDEN_ADDRESS)}`:
+          return jsonResponse({ address: GOLDEN_ADDRESS, nonce: 7 });
+        case '/tx/submit':
+          submits += 1;
+          if (submits === 1) throw new TypeError('connection lost');
+          return jsonResponse({ error: 'rejected: fee too low' }, 400);
+        default:
+          throw new Error(`Unexpected RPC URL: ${input}`);
+      }
+    });
+    const w = track(new SplendorPQBridge({
+      rpcUrl,
+      chainId: CHAIN_ID,
+      retries: 0,
+      allowUnpinnedWasm: true,
+    }));
+    await w.connectFromSeed(GOLDEN_SEED);
+    const tx = { type: 'transfer', to: GOLDEN_ADDRESS, amount: '1', fee: MIN_FEE } as const;
+    const signed = await w.signTransaction(tx);
+    expect(signed.nonce).toBe(7);
+
+    await expect(w.sendTransaction(signed)).rejects.toMatchObject({ code: 'RPC_UNAVAILABLE' });
+    await expect(w.sendTransaction(signed)).rejects.toMatchObject({ code: 'RPC' });
+
+    expect((await w.signTransaction(tx)).nonce).toBe(8);
+  }, 60_000);
+
   it('reuses the nonce after a definitive submit rejection', async () => {
     let submits = 0;
     globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {

@@ -53,7 +53,7 @@ const UNKNOWN_CODES: ReadonlySet<BridgeErrorCode> = new Set([
  *
  * - admitted: duplicate-pending (lost reply / retry) — keep reservation
  * - definitive_reject: client/validation refusal with no ambiguous prior attempt
- * - unknown: transport, 5xx, 429, or any path where the write may have landed
+ * - unknown: transport, 408, 429, 5xx, or any path where the write may have landed
  */
 export function classifySubmitThrow(e: unknown): SubmitAdmission {
   const err = wrapUnknown(e, 'RPC');
@@ -74,10 +74,7 @@ export function classifySubmitThrow(e: unknown): SubmitAdmission {
   if (status === undefined) {
     return { kind: 'unknown', cause: err };
   }
-  if (status === 429) {
-    return { kind: 'unknown', cause: err };
-  }
-  if (status >= 500) {
+  if (status === 408 || status === 429 || status >= 500) {
     return { kind: 'unknown', cause: err };
   }
   if (status >= 400 && status < 500) {

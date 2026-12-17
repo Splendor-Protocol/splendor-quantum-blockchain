@@ -45,6 +45,11 @@ describe('classifySubmitThrow', () => {
     ).toBe('unknown');
   });
 
+  it('treats an HTTP timeout as an unknown submission outcome', () => {
+    const error = BridgeError.rpc('request timed out', { status: 408 });
+    expect(classifySubmitThrow(error).kind).toBe('unknown');
+  });
+
   it('treats a 4xx after an ambiguous prior attempt as unknown', () => {
     const e = BridgeError.rpc('SQC RPC /tx/submit: 400 rejected', {
       status: 400,
