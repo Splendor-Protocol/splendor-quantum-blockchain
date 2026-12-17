@@ -67,6 +67,7 @@ export function createPublicClient(opts: PublicClientOptions = {}): Connection {
   return new Connection({
     rpcUrls: opts.rpcUrls?.length ? opts.rpcUrls : rpc.rpcUrls,
     chainId: opts.chainId || rpc.chainId,
+    genesisHash: rpc.genesisHash ?? opts.genesisHash,
     timeoutMs: opts.timeoutMs ?? rpc.timeoutMs,
     retries: opts.retries ?? rpc.retries,
   });

@@ -344,6 +344,14 @@ jobs:
         working-directory: sdk/sqc-sdk
         run: npm test
 
+      - name: Test the gateway
+        working-directory: sdk/sqc-sdk/gateway
+        env:
+          SQC_NETWORK: local
+        run: |
+          npm ci --ignore-scripts
+          npm test
+
       - name: Typecheck and test connect-react
         working-directory: sdk/connect-react
         run: |

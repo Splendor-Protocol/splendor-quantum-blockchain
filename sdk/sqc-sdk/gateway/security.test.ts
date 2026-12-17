@@ -1,5 +1,5 @@
 /**
- * Gateway security table tests (Fastify inject — no listen).
+ * Gateway security tests using Fastify injection and loopback listeners.
  * Run from sdk/sqc-sdk: npm run test:gateway
  */
 import { afterEach, describe, expect, it } from 'vitest';
@@ -109,7 +109,7 @@ describe('gateway proxy custodial rejection', () => {
 });
 
 describe('gateway service-wallet API key', () => {
-  it('throws on buildServer without API key unless allowInsecure', async () => {
+  it('requires an API key for an externally managed service-wallet listener', async () => {
     await expect(
       buildServer({
         mode: 'service-wallet',
@@ -120,15 +120,16 @@ describe('gateway service-wallet API key', () => {
       }),
     ).rejects.toThrow(/GATEWAY_API_KEY|ALLOW_INSECURE/i);
 
-    gw = await buildServer({
-      mode: 'service-wallet',
-      serviceSeed: GOLDEN_SEED,
-      allowInsecure: true,
-      logger: false,
-      listen: false,
-      rateMax: 10_000,
-    });
-    expect(gw.config.mode).toBe('service-wallet');
+    await expect(
+      buildServer({
+        mode: 'service-wallet',
+        serviceSeed: GOLDEN_SEED,
+        allowInsecure: true,
+        apiKey: '',
+        host: '127.0.0.1',
+        listen: false,
+      }),
+    ).rejects.toThrow(/externally managed listener requires GATEWAY_API_KEY/);
   }, 60_000);
 
   it('rejects CORS * for service-wallet', async () => {
@@ -153,7 +154,8 @@ describe('gateway service-wallet API key', () => {
         allowInsecure: true,
         host: '0.0.0.0',
         logger: false,
-        listen: false,
+        listen: true,
+        port: 0,
         rateMax: 10_000,
       }),
     ).rejects.toThrow(/loopback/i);
@@ -166,7 +168,8 @@ describe('gateway service-wallet API key', () => {
         host: '127.0.0.1',
         trustProxy: true,
         logger: false,
-        listen: false,
+        listen: true,
+        port: 0,
         rateMax: 10_000,
       }),
     ).rejects.toThrow(/loopback|TRUST_PROXY/i);
@@ -175,16 +178,15 @@ describe('gateway service-wallet API key', () => {
       mode: 'service-wallet',
       serviceSeed: GOLDEN_SEED,
       allowInsecure: true,
-      host: '::1',
+      host: '127.0.0.1',
+      rpcUrl: 'http://127.0.0.1:1',
       logger: false,
-      listen: false,
+      listen: true,
+      port: 0,
       rateMax: 10_000,
     });
-    const local = await gw.app.inject({
-      method: 'POST',
-      url: '/v1/tx/transfer',
-      payload: { to: 'SQ:' + 'ab'.repeat(32), amount: '1' },
-    });
+    expect(gw.app.server.address()).toMatchObject({ address: '127.0.0.1' });
+    const local = await gw.app.inject({ method: 'GET', url: '/v1/status' });
     expect(local.statusCode).not.toBe(401);
   }, 60_000);
 
@@ -322,10 +324,22 @@ describe('gateway custodial + CORS and chain_id', () => {
         host: '0.0.0.0',
         corsOrigins: ['https://app.example'],
         logger: false,
-        listen: false,
+        listen: true,
+        port: 0,
         rateMax: 10_000,
       }),
     ).rejects.toThrow(/loopback/i);
+
+    await expect(
+      buildServer({
+        mode: 'proxy',
+        allowCustodialProxy: true,
+        allowInsecure: true,
+        apiKey: '',
+        host: '127.0.0.1',
+        listen: false,
+      }),
+    ).rejects.toThrow(/externally managed listener requires GATEWAY_API_KEY/);
 
     gw = await buildServer({
       mode: 'proxy',
@@ -334,10 +348,12 @@ describe('gateway custodial + CORS and chain_id', () => {
       host: 'localhost',
       corsOrigins: ['https://app.example'],
       logger: false,
-      listen: false,
+      listen: true,
+      port: 0,
       rateMax: 10_000,
       rpcUrl: 'http://127.0.0.1:1',
     });
+    expect(gw.app.server.address()).toMatchObject({ address: '127.0.0.1' });
     const local = await gw.app.inject({ method: 'GET', url: '/v1/status' });
     expect(local.statusCode).not.toBe(401);
   }, 60_000);

@@ -328,8 +328,8 @@ Env:
 | `SQC_RPC` | from network config | Chain node RPC |
 | `MODE` | `proxy` | `proxy` or `service-wallet` |
 | `ALLOW_CUSTODIAL_PROXY` | unset | Set `1` only on private backends to allow seed unlock (refused with CORS `*`); prefer `signedTx` |
-| `GATEWAY_API_KEY` | — | Required for service-wallet and custodial proxy unless `ALLOW_INSECURE=1` on a loopback bind |
-| `ALLOW_INSECURE` | unset | Development only. Keyless custody is refused unless `GATEWAY_HOST` is loopback and `TRUST_PROXY` is off. Do not forward or publish that listener. Authenticated TLS termination requires `GATEWAY_API_KEY`. |
+| `GATEWAY_API_KEY` | — | Required for service-wallet and custodial proxy. The gateway's own loopback listener can opt into development mode with `ALLOW_INSECURE=1`. |
+| `ALLOW_INSECURE` | unset | Development only. The gateway must start its own loopback listener with `TRUST_PROXY` off. Custody with an externally managed listener requires `GATEWAY_API_KEY`. Do not forward or publish a keyless listener. |
 | `GATEWAY_HOST` | `127.0.0.1` | Bind address. Non-loopback custody requires `GATEWAY_API_KEY`. |
 | `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated allowlist (not `*` by default) |
 | `PUBLIC_HEALTH` | `1` on local, else unset/`0` | Set `1` to expose `sqc_rpc` on `/health` |

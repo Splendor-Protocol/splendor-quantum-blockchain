@@ -352,6 +352,53 @@ describe('security-rpc genesis identity', () => {
     expect(urls.some((u) => u.endsWith('/block/0'))).toBe(true);
   });
 
+  it('skips an endpoint whose status probe returns 404', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'http://rpc-a.test/status') return jsonResponse({ error: 'not found' }, 404);
+      if (url === 'http://rpc-b.test/status') {
+        return jsonResponse({ chain_id: CHAIN_ID, genesis_hash: pin });
+      }
+      return jsonResponse({ height: 4 });
+    });
+    globalThis.fetch = fetchMock;
+    const rpc = new SqRpc({
+      rpcUrls: ['http://rpc-a.test', 'http://rpc-b.test'],
+      chainId: CHAIN_ID,
+      genesisHash: pin,
+      retries: 0,
+    });
+    await expect(rpc.getLatestBlock()).resolves.toMatchObject({ height: 4 });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      'http://rpc-a.test/status',
+      'http://rpc-b.test/status',
+      'http://rpc-b.test/block/latest',
+    ]);
+  });
+
+  it('keeps a caller request 4xx terminal after qualification', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith('/status')
+        ? jsonResponse({ chain_id: CHAIN_ID, genesis_hash: pin })
+        : jsonResponse({ error: 'bad request' }, 400),
+    );
+    globalThis.fetch = fetchMock;
+    const rpc = new SqRpc({
+      rpcUrls: ['http://rpc-a.test', 'http://rpc-b.test'],
+      chainId: CHAIN_ID,
+      genesisHash: pin,
+      retries: 0,
+    });
+    await expect(rpc.getLatestBlock()).rejects.toMatchObject({
+      code: 'RPC',
+      details: { status: 400 },
+    });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      'http://rpc-a.test/status',
+      'http://rpc-a.test/block/latest',
+    ]);
+  });
+
   it('fails over away from a mismatched genesis to a pinned endpoint', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);

@@ -584,8 +584,23 @@ export class SqRpc {
 
     for (const base of urls) {
       for (let attempt = 0; attempt <= this.retries; attempt++) {
+        // An endpoint that cannot prove its identity must not receive the
+        // actual request, nor prevent trying another endpoint.
         try {
           await this.qualifyEndpoint(base);
+        } catch (e) {
+          lastError = e;
+          if (e instanceof BridgeError && e.code === 'CHAIN_MISMATCH') {
+            identityError = e;
+          }
+          if (isRetryableRpcError(e) && attempt < this.retries) {
+            await sleep(100 * (attempt + 1));
+            continue;
+          }
+          break;
+        }
+
+        try {
           const init: RequestInit = {
             method,
             headers: {
@@ -618,32 +633,11 @@ export class SqRpc {
           return json;
         } catch (e) {
           lastError = e;
-          if (e instanceof BridgeError && e.code === 'CHAIN_MISMATCH') {
-            identityError = e;
-            break;
-          }
-          if (e instanceof BridgeError && e.code === 'RPC') {
-            const status = rpcHttpStatus(e);
-            if (status !== undefined && status >= 400 && status < 500) {
-              throw e;
+          if (isRetryableRpcError(e)) {
+            if (attempt < this.retries) {
+              await sleep(100 * (attempt + 1));
+              continue;
             }
-            if (status !== undefined && status >= 500) {
-              if (attempt < this.retries) {
-                await sleep(100 * (attempt + 1));
-                continue;
-              }
-              break;
-            }
-            throw e;
-          }
-          const retryable =
-            e instanceof BridgeError &&
-            (e.code === 'TIMEOUT' || e.code === 'NETWORK');
-          if (retryable && attempt < this.retries) {
-            await sleep(100 * (attempt + 1));
-            continue;
-          }
-          if (retryable) {
             break;
           }
           throw wrapUnknown(e, 'RPC');
@@ -710,6 +704,12 @@ async function fetchWithTimeout(
   } finally {
     clearTimeout(timer);
   }
+}
+
+function isRetryableRpcError(e: unknown): boolean {
+  if (!(e instanceof BridgeError)) return false;
+  if (e.code === 'TIMEOUT' || e.code === 'NETWORK') return true;
+  return e.code === 'RPC' && (rpcHttpStatus(e) ?? 0) >= 500;
 }
 
 function rpcHttpStatus(e: BridgeError): number | undefined {
