@@ -19,6 +19,8 @@ func (staticPolicyChain) Forks() forks.Schedule {
 
 func (staticPolicyChain) GenesisHash() ([32]byte, bool) { return [32]byte{1}, true }
 
+func (staticPolicyChain) SetAdmissionRules(*vm.ModuleContext) error { return nil }
+
 func TestChainBackedMempoolRejectsModuleReadAction(t *testing.T) {
 	m, sdb, from, key := fundedMempool(t)
 	t.Cleanup(func() { _ = sdb.Close() })

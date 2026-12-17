@@ -3,6 +3,8 @@ package consensus
 import (
 	"bytes"
 	"fmt"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -266,7 +268,7 @@ func (e *BFTEngine) proposalRoundTwoPhase(p *pendingProposal) (uint32, error) {
 		return 0, fmt.Errorf("envelope leader %s is not scheduled for height %d round %d",
 			env.LeaderAddr, env.Height, env.Round)
 	}
-	pk := e.findValidatorPubKey(env.LeaderAddr)
+	pk := e.keyAt(env.Height, env.LeaderAddr)
 	if pk == nil {
 		return 0, fmt.Errorf("envelope leader %s is not in this node's validator set", env.LeaderAddr)
 	}
@@ -286,7 +288,7 @@ func (e *BFTEngine) proposalRoundTwoPhase(p *pendingProposal) (uint32, error) {
 
 func (e *BFTEngine) admitRemoteValue(p *pendingProposal, round uint32) error {
 	b := p.block
-	pk := e.findValidatorPubKey(b.Header.ValidatorAddr)
+	pk := e.keyAt(b.Header.Height, b.Header.ValidatorAddr)
 	if pk == nil {
 		return fmt.Errorf("no key for the original producer %s", b.Header.ValidatorAddr)
 	}
@@ -323,7 +325,7 @@ func (e *BFTEngine) verifyPOL(height uint64, round uint32, hash [32]byte, votes 
 		if v == nil || v.Kind != types.VoteKindPrevote || v.Height != height || v.Round != round || v.BlockHash != hash {
 			return false
 		}
-		pk := e.findValidatorPubKey(v.ValidatorAddr)
+		pk := e.keyAt(v.Height, v.ValidatorAddr)
 		if pk == nil || v.Verify(pk) != nil {
 			return false
 		}
@@ -361,7 +363,8 @@ func (e *BFTEngine) castPrevote(b *types.Block, round uint32) (*Vote, error) {
 
 func (e *BFTEngine) castPrecommit(b *types.Block, round uint32, polRound uint32) (*Vote, error) {
 	if e.journal != nil {
-		if err := e.journal.RecordWithPOL(b.Header.Height, round, b.Hash, polRound); err != nil {
+		record := func() error { return e.journal.RecordWithPOL(b.Header.Height, round, b.Hash, polRound) }
+		if err := e.journal.lockBody(b, record); err != nil {
 			return nil, err
 		}
 	}
@@ -435,7 +438,7 @@ func (e *BFTEngine) onPrevoteQuorum(b *types.Block, round uint32) {
 }
 
 func (e *BFTEngine) handleVoteTwoPhase(vote *Vote) {
-	pubKey := e.findValidatorPubKey(vote.ValidatorAddr)
+	pubKey := e.keyAt(vote.Height, vote.ValidatorAddr)
 	if pubKey == nil {
 		log.Warn().Str("from", vote.ValidatorAddr.String()).Msg("BFT: vote from unknown validator")
 		return
@@ -504,13 +507,27 @@ func (e *BFTEngine) handleVoteTwoPhase(vote *Vote) {
 	}
 }
 
+// quorumReachedRoundLocked reports whether a quorum is known to be at the
+// current round or beyond it. Until then the timer keeps this node here: one
+// that ran ahead alone (started first, or cut off) keeps most of its lead over
+// the others, and no round collects its quorum until they have caught up.
+func (e *BFTEngine) quorumReachedRoundLocked() bool {
+	if e.currentRound == 0 || e.proposal != nil {
+		return true // nothing to wait for, or the round's leader had its quorum
+	}
+	here := e.rcByRound[e.currentRound]
+	n := len(here)
+	for addr, rc := range e.futureRoundChange {
+		if here[addr] == nil && rc.Round >= e.currentRound {
+			n++
+		}
+	}
+	return n >= (e.activeCount()*2)/3+1
+}
+
 func (e *BFTEngine) viewChangeTwoPhaseLocked() bool {
-	e.enterTwoPhaseRoundLocked(e.currentRound + 1)
-	e.voteSet = nil
-	e.precommits = nil
-	e.proposal = nil
+	e.startTwoPhaseRoundLocked(e.currentRound + 1)
 	h, r := e.currentHeight, e.currentRound
-	e.broadcastLocalRoundChangeLocked()
 	log.Warn().Uint64("height", h).Uint32("round", r).
 		Msg("BFT: round timeout, two-phase view change")
 	cb := e.onViewChange
@@ -518,6 +535,14 @@ func (e *BFTEngine) viewChangeTwoPhaseLocked() bool {
 		go cb(h, r)
 	}
 	return true
+}
+
+func (e *BFTEngine) startTwoPhaseRoundLocked(round uint32) {
+	e.enterTwoPhaseRoundLocked(round)
+	e.voteSet = nil
+	e.precommits = nil
+	e.proposal = nil
+	e.broadcastLocalRoundChangeLocked()
 }
 
 func (e *BFTEngine) broadcastLocalRoundChangeLocked() {
@@ -561,6 +586,7 @@ func (e *BFTEngine) signRoundChange(height uint64, round uint32) (*RoundChange, 
 
 func (e *BFTEngine) clearRoundChangeLocked() {
 	e.rcByRound = make(map[uint32]map[qcrypto.Address]*RoundChange)
+	e.futureRoundChange = nil
 	e.resetRoundChangeSelectionLocked()
 }
 
@@ -686,22 +712,29 @@ func (e *BFTEngine) ensureSoloRoundChangeQCLocked() {
 func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 	e.stateMu.Lock()
 	defer e.stateMu.Unlock()
-	if rc == nil || !e.roundChangeAllowed(rc.Height) {
+	if rc == nil || rc.Height != e.currentHeight || rc.Round < e.currentRound ||
+		rc.Round > math.MaxInt32 || !e.roundChangeAllowed(rc.Height) {
 		return
 	}
-	pk := e.findValidatorPubKey(rc.ValidatorAddr)
-	if pk == nil {
+	e.validatorsMu.RLock()
+	active := e.activeLocked()
+	e.validatorsMu.RUnlock()
+	sender := func(v ValidatorInfo) bool { return v.Address == rc.ValidatorAddr }
+	pk := e.keyAt(rc.Height, rc.ValidatorAddr)
+	if pk == nil || !slices.ContainsFunc(active, sender) {
 		return
 	}
 	if err := rc.Verify(pk); err != nil {
 		log.Warn().Err(err).Msg("BFT: invalid round-change")
 		return
 	}
-	if rc.Height != e.currentHeight {
-		return
-	}
-	if rc.Round < e.currentRound || rc.Round > e.currentRound+MaxRoundAdvance {
-		return
+	if rc.Round > e.currentRound {
+		if e.roundsV1(rc.Height) {
+			e.trackFutureRoundChangeLocked(rc, active)
+		}
+		if rc.Round < e.currentRound || rc.Round-e.currentRound > MaxRoundAdvance {
+			return
+		}
 	}
 	e.addRoundChangeLocked(rc)
 	if rc.Round == e.currentRound && e.rcQCRound == int32(e.currentRound) && e.IsLeader(e.currentHeight, e.currentRound) {
@@ -710,6 +743,44 @@ func (e *BFTEngine) handleRoundChange(rc *RoundChange) {
 			go cb(h, r)
 		}
 	}
+}
+
+// A round fence bounds proposal and vote buffering. A lagging node still needs
+// to hear authenticated round changes: f+1 active validators at or beyond a
+// round imply at least one honest validator has entered it. Keep a nearby view
+// that already has a quorum until its timer fires. Proposing at the new round
+// still requires a full round-change quorum. The existing POL and durable
+// vote-lock checks still govern voting.
+func (e *BFTEngine) trackFutureRoundChangeLocked(rc *RoundChange, active []ValidatorInfo) {
+	if e.futureRoundChange == nil {
+		e.futureRoundChange = make(map[qcrypto.Address]*RoundChange)
+	}
+	if previous := e.futureRoundChange[rc.ValidatorAddr]; previous == nil || rc.Round > previous.Round {
+		e.futureRoundChange[rc.ValidatorAddr] = rc
+	}
+	rounds := make([]uint32, 0, len(active))
+	for _, member := range active {
+		if latest := e.futureRoundChange[member.Address]; latest != nil && latest.Round > e.currentRound {
+			rounds = append(rounds, latest.Round)
+		}
+	}
+	needed := (len(active)-1)/3 + 1
+	if len(rounds) < needed {
+		return
+	}
+	slices.Sort(rounds)
+	target := rounds[len(rounds)-needed]
+	if target-e.currentRound <= MaxRoundAdvance && e.rcQCRound == int32(e.currentRound) {
+		return
+	}
+	for _, member := range active {
+		if latest := e.futureRoundChange[member.Address]; latest != nil && latest.Round == target {
+			e.addRoundChangeLocked(latest)
+		}
+	}
+	log.Info().Uint64("height", rc.Height).Uint32("from_round", e.currentRound).Uint32("round", target).
+		Msg("BFT: catching up to authenticated peer rounds")
+	e.startTwoPhaseRoundLocked(target)
 }
 
 // restorePOLOnceLocked re-hydrates the POL certificate this node witnessed in a
@@ -738,7 +809,7 @@ func (e *BFTEngine) restorePOLOnceLocked(height uint64) {
 	e.polHash = hash
 	e.polVotes = votes
 	if body != nil && body.Header.Height == h && body.Hash == hash && body.Validate() == nil {
-		if key := e.findValidatorPubKey(body.Header.ValidatorAddr); key != nil && body.VerifySignature(key) == nil {
+		if key := e.keyAt(body.Header.Height, body.Header.ValidatorAddr); key != nil && body.VerifySignature(key) == nil {
 			if !e.hasVoted || e.votedHeight != h || e.votedRound <= r {
 				e.lockedProposal = body
 			}

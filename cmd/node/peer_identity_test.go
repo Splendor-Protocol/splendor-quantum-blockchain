@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/network"
 )
 
@@ -43,5 +44,34 @@ func TestRefreshPeerHeightsDropsPeersOnAnotherGenesis(t *testing.T) {
 	}
 	if best := pool.BestPeerHeight(); best != 40 {
 		t.Fatalf("best peer height = %d, want 40 (the other chain's height must not count)", best)
+	}
+}
+
+// A validator's node identity is its wallet key, which changes when the
+// validator key is rotated. With --separate-node-key it is a key of the data
+// directory: never the wallet's, and the same one after a restart with another
+// wallet, so peers keep the pin they have.
+func TestSeparateNodeKeySurvivesAValidatorKeyRotation(t *testing.T) {
+	dir := t.TempDir()
+	pinOf := func(separate bool, pub *qcrypto.PublicKey, priv *qcrypto.PrivateKey) string {
+		t.Helper()
+		id, err := loadNodeIdentity(dir, pub, priv, separate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pin, _ := id.SigningKeys()
+		return hex.EncodeToString(pin.Bytes())
+	}
+	oldPub, oldPriv, _ := qcrypto.GenerateKeypair()
+	newPub, newPriv, _ := qcrypto.GenerateKeypair()
+	if pinOf(false, oldPub, oldPriv) != hex.EncodeToString(oldPub.Bytes()) {
+		t.Fatal("without the flag a validator's identity is its wallet key")
+	}
+	pin := pinOf(true, oldPub, oldPriv)
+	if pin == hex.EncodeToString(oldPub.Bytes()) {
+		t.Fatal("--separate-node-key still uses the wallet key")
+	}
+	if pinOf(true, newPub, newPriv) != pin {
+		t.Fatal("the separate identity changed with the validator key")
 	}
 }

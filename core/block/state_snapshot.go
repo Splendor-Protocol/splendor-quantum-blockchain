@@ -688,6 +688,9 @@ func (e *Executor) validateSnapshotHead(b *types.Block) error {
 	if err := e.verifyChainIdentity(b); err != nil {
 		return fmt.Errorf("state snapshot head block: %w", err)
 	}
+	if err := e.checkSnapshotAuthority(b); err != nil {
+		return err
+	}
 	return e.validateSnapshotCertificate(b)
 }
 
@@ -729,6 +732,9 @@ func (e *Executor) validateSnapshotRecoveryHead(marker *snapshotImportMarker, b 
 		if genesis, ok := e.GenesisHash(); ok && b.Hash != genesis {
 			return errors.New("recovery: snapshot block 0 differs from the established genesis hash")
 		}
+	}
+	if err := e.checkSnapshotAuthority(b); err != nil {
+		return fmt.Errorf("recovery: %w", err)
 	}
 	if err := e.validateSnapshotCertificate(b); err != nil {
 		return fmt.Errorf("recovery: %w", err)

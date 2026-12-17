@@ -100,6 +100,8 @@ var (
 	flagClearVoteJournalAt uint64
 	flagVoteOnly           bool
 	flagObjectCodec        string
+	flagAuthorityNetwork   string
+	flagSeparateNodeKey    bool
 )
 
 func main() {
@@ -171,6 +173,8 @@ No ECDSA. No SHA-256. No conventional cryptography.`,
 	root.Flags().BoolVar(&flagClearVoteJournal, "clear-vote-journal", false, "Backup and clear dataDir/vote-journal.json at startup. Ops recovery for a split durable vote-lock after peers are healthy; coordinate across conflicting validators. Misuse can enable conflicting votes if a prior vote already left the node.")
 	root.Flags().Uint64Var(&flagClearVoteJournalAt, "clear-vote-journal-at-height", 0, "Like --clear-vote-journal, but only if the journal's last vote is at this height; refuse to start if it holds a different height (0 disables).")
 	root.Flags().BoolVar(&flagVoteOnly, "vote-only", false, "Participate in BFT voting but never propose or seal. Ops recovery after unlocking a split vote-journal at set≥3: start non-leader validators with this so they cannot race a divergent next-height proposal while the scheduled leader cannot solo-seal. Remove once tip advances.")
+	root.Flags().StringVar(&flagAuthorityNetwork, "authority-network", "", "Refuse to start unless this binary carries a complete validator authority amendment for this network (e.g. mainnet) and this node's chain matches it. Set it on every node of a network that is switching its validator key, so a binary without the amendment cannot run there by mistake.")
+	root.Flags().BoolVar(&flagSeparateNodeKey, "separate-node-key", false, "Give a validator a P2P node identity of its own (persisted in the data dir, like a full node's) instead of reusing its consensus wallet key. Peers then pin a key that survives a validator key rotation. Changing it changes the identity peers must pin.")
 	root.Flags().StringVar(&flagObjectCodec, "object-codec", "rlnc-gf256-v1", "Coded-object transfer codec (uncoded-v1, erasure-rs-v1, or rlnc-gf256-v1), served by default over the sealed channel for state-sync joins. 'none' disables serving and fetching coded objects entirely; the plain JSON/chunked snapshot path always remains as the fallback.")
 
 	// Operators need a way to produce the value they pin, and to check that a
@@ -324,6 +328,9 @@ func newExportAllocationsCmd() *cobra.Command {
 }
 
 func runNode(cmd *cobra.Command, args []string) error {
+	if cmd.Flags().Changed("authority-network") && strings.TrimSpace(flagAuthorityNetwork) == "" {
+		return errors.New("--authority-network is set but empty: name the network this node is switching")
+	}
 	nodeStartTime := time.Now()
 	setupLogging(flagLogLevel)
 
@@ -620,6 +627,16 @@ func runNode(cmd *cobra.Command, args []string) error {
 	}
 	executor.WithForks(forkSchedule)
 	pool.SetAuthPolicyChain(executor)
+	// Selected before crash recovery, so a block replayed below is judged under
+	// the validator authority amendment exactly as on first apply.
+	authorityChainID := flagChainID
+	if headBlock != nil || pendingAnchor != nil {
+		authorityChainID = types.ChainID
+	}
+	if _, err := installAuthority(executor, authorityChainID, genesisHashPin, flagValidatorPKHex,
+		authorityCandidateKeys(flagValidatorPKHex, validatorPKBytes, flagGenesisPath), flagAuthorityNetwork); err != nil {
+		return err
+	}
 	for _, name := range forkSchedule.Names() {
 		at, _ := forkSchedule.At(name)
 		log.Info().Str("upgrade", name).Uint64("at_height", at).Msg("Scheduled consensus rule change")
@@ -649,14 +666,14 @@ func runNode(cmd *cobra.Command, args []string) error {
 		selfURL = defaultSelfURL(flagRPCAddr, tlsEnabled)
 	}
 
-	peerPool := network.NewPeerPool(selfURL, 50)
 	broadcaster := network.NewBroadcaster(trustedPK, authToken, flagAllowPlaintextP2P)
+	peerPool := network.NewPeerPoolWithPins(selfURL, 50, broadcaster.Identities())
 	discoverer := network.NewDiscoverer(peerPool, selfURL, 60*time.Second)
 
 	// ── Node identity for the encrypted P2P transport ──────────────────────
 	// A validator reuses its wallet key; other nodes get a persistent identity
 	// so peers that pinned them on first contact keep matching across restarts.
-	nodeIdentity, err := loadNodeIdentity(flagDataDir, validatorPub, validatorPriv)
+	nodeIdentity, err := loadNodeIdentity(flagDataDir, validatorPub, validatorPriv, flagSeparateNodeKey)
 	if err != nil {
 		return fmt.Errorf("node identity: %w", err)
 	}
@@ -708,6 +725,9 @@ func runNode(cmd *cobra.Command, args []string) error {
 	}
 
 	for _, peer := range flagPeers {
+		if !peerPool.CanDial(peer) {
+			continue
+		}
 		peerPool.Add(&network.PeerInfo{Addr: peer, LastSeen: time.Now().Unix()})
 		// Followers relay signed transactions to their configured upstream peers.
 		broadcaster.AddPeer(peer)
@@ -744,6 +764,7 @@ func runNode(cmd *cobra.Command, args []string) error {
 	// validator other than the genesis one; the registry is the second key
 	// ring. ExecuteBlock still verifies the certificate.
 	syncCfg.LookupProducerKey = executor.ActiveValidatorKey
+	syncCfg.Authority = executor.ProducerKeyAt
 	if genesisHashPin != nil {
 		syncCfg.GenesisHash = *genesisHashPin
 	}
@@ -809,6 +830,8 @@ func runNode(cmd *cobra.Command, args []string) error {
 		log.Warn().Msg("skipping ReconcileState until snapshot import completes; the snapshot head is not a replayable chain prefix")
 	} else if err := executor.ReconcileState(); err != nil {
 		return fmt.Errorf("state reconciliation failed: %w", err)
+	} else if err := executor.VerifyAuthorityCheckpoint(); err != nil {
+		return err // an amended chain must prove its checkpoint before anything is served or signed
 	} else {
 		// The tx-index walk is not a precondition for serving or sealing: it
 		// only moves /readyz, and on a node upgraded from a build with no
@@ -1057,6 +1080,9 @@ func runNode(cmd *cobra.Command, args []string) error {
 		if h, r, _, ok := voteJournal.Last(); ok {
 			log.Info().Uint64("height", h).Uint32("round", r).Msg("vote journal: last signed vote restored")
 		}
+		if err := voteJournal.CheckAuthority(executor.ProducerKeyAt); err != nil {
+			return err
+		}
 
 		// The BFT half is configured now and used whenever the producer needs
 		// it — at boot when multi_validator is already active for the next
@@ -1085,6 +1111,7 @@ func runNode(cmd *cobra.Command, args []string) error {
 			ValidatorHardeningV1: func(h uint64) bool {
 				return executor.ForkActive(forks.ValidatorsHardeningV1, h) || executor.ForkActive(forks.QCRoundV1, h)
 			},
+			AuthorityKey: executor.ProducerKeyAt,
 			Broadcast: func(vote *consensus.Vote) {
 				data, err := json.Marshal(vote)
 				if err == nil {
@@ -1213,6 +1240,13 @@ func runNode(cmd *cobra.Command, args []string) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				// The genesis document or block 0 can arrive after start-up and
+				// contradict the authority amendment. The executor then refuses
+				// every block, so stop rather than serve a chain it cannot follow.
+				if _, err := executor.Authority(); err != nil {
+					cancel()
+					return
+				}
 				if stateSyncPending.Load() || !pullsBlocks() {
 					continue
 				}
@@ -1267,6 +1301,9 @@ func runNode(cmd *cobra.Command, args []string) error {
 		return nodeReadyStatus(executor, stateDB, syncer, stateSyncPending.Load(), bftEngine)
 	}
 
+	relay := newTxRelay(pool, broadcaster, flagIsValidator)
+	go relay.run(ctx)
+
 	// Core RPC server (handles /tx/submit, /block/*, /balance/*, /status, etc.)
 	coreRPC := rpc.New(
 		rpc.Config{
@@ -1280,13 +1317,8 @@ func runNode(cmd *cobra.Command, args []string) error {
 			// to any node that was not about to lead simply never landed —
 			// which is what an operator registering a validator through an RPC
 			// node saw. Relaying is one hop: peers admit but do not re-relay.
-			RelayTx: func(tx *types.Transaction) {
-				data, err := json.Marshal(tx)
-				if err != nil {
-					return
-				}
-				broadcaster.BroadcastSealed(network.KindTx, data)
-			},
+			// A node that is no validator keeps at it until they are in a block.
+			RelayTx:           relay.submit,
 			PeerCount:         peerPool.Count, // wire live peer count from peerPool
 			AuthToken:         authToken,
 			AllowPlaintextP2P: flagAllowPlaintextP2P,
@@ -1344,7 +1376,7 @@ func runNode(cmd *cobra.Command, args []string) error {
 			// --genesis-hash learns it from block 0 after start-up. A pushed
 			// block this node already committed through BFT is accepted, not
 			// refused — every BFT peer pushes every block it commits.
-			return network.HandleIncomingBlock(body, syncer.TrustedPubKey(), executor.ActiveValidatorKey,
+			return network.HandleIncomingBlockAt(body, syncer.TrustedPubKey(), executor.ActiveValidatorKey, executor.ProducerKeyAt,
 				func(b *types.Block) error { return applyCommittedBlock(executor, b) })
 		},
 		// Both BFT ingresses resolve the engine per message: a producer that
@@ -1379,7 +1411,7 @@ func runNode(cmd *cobra.Command, args []string) error {
 			if err := msg.Block.Validate(); err != nil {
 				return fmt.Errorf("invalid proposal: %w", err)
 			}
-			if err := network.VerifyBlockProducer(msg.Block, syncer.TrustedPubKey(), executor.ActiveValidatorKey); err != nil {
+			if err := network.VerifyBlockProducerAt(msg.Block, syncer.TrustedPubKey(), executor.ActiveValidatorKey, executor.ProducerKeyAt); err != nil {
 				return fmt.Errorf("proposal rejected: %w", err)
 			}
 			eng.SubmitProposal(msg)
@@ -1613,6 +1645,9 @@ func runNode(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if _, err := executor.Authority(); err != nil {
+		return err
+	}
 	log.Info().Msg("Node stopped")
 	return nil
 }
@@ -1626,9 +1661,10 @@ const nodeIdentityFile = "node_identity.key"
 // A validator reuses its wallet key, so its P2P identity is the same key peers
 // already trust for block signatures. Other nodes persist a generated key: an
 // ephemeral one would change on every restart, and peers that pinned the old
-// identity would (correctly) refuse to talk to it.
-func loadNodeIdentity(dataDir string, pub *qcrypto.PublicKey, priv *qcrypto.PrivateKey) (*network.NodeIdentity, error) {
-	if pub != nil && priv != nil {
+// identity would (correctly) refuse to talk to it. separate (--separate-node-key)
+// gives a validator such a key too.
+func loadNodeIdentity(dataDir string, pub *qcrypto.PublicKey, priv *qcrypto.PrivateKey, separate bool) (*network.NodeIdentity, error) {
+	if pub != nil && priv != nil && !separate {
 		return network.NewNodeIdentity(pub, priv)
 	}
 
@@ -2074,7 +2110,7 @@ func persistForkSchedule(stateDB *state.StateDB, executor *block.Executor, s for
 		return err
 	}
 	executor.SetForks(s)
-	return nil
+	return executor.RecheckAuthorityChain(types.ChainID)
 }
 
 // forkPolicy carries what loadForkSchedule needs to judge a --genesis file
@@ -2416,6 +2452,9 @@ func refreshPeerHeights(peerPool *network.PeerPool, broadcaster *network.Broadca
 	sem := make(chan struct{}, maxPeerProbeFanout)
 	var wg sync.WaitGroup
 	for _, addr := range addrs {
+		if !peerPool.CanDial(addr) {
+			continue
+		}
 		wg.Add(1)
 		go func(addr string) {
 			defer wg.Done()
@@ -2440,6 +2479,9 @@ func refreshPeerHeights(peerPool *network.PeerPool, broadcaster *network.Broadca
 // Announcing again must not undo a foreign-genesis refusal. Peer exchange only
 // adds sync candidates; this path also grants authenticated outbound writes.
 func admitAnnouncedPeer(peerPool *network.PeerPool, broadcaster *network.Broadcaster, localGenesis func() ([32]byte, bool), peer *network.PeerInfo) error {
+	if !peerPool.CanDial(peer.Addr) {
+		return fmt.Errorf("announced peer is outside the configured peer set")
+	}
 	if _, err := network.ProbePeer(peer.Addr, localGenesis); err != nil {
 		if errors.Is(err, network.ErrPeerOnAnotherChain) {
 			peerPool.Remove(peer.Addr)

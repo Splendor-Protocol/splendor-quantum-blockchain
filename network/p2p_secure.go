@@ -347,6 +347,13 @@ func (c *IdentityCache) PinsRequired() bool {
 	return c.requirePins
 }
 
+// CanDial reports whether a peer meets the outbound pin configuration.
+func (c *IdentityCache) CanDial(peerURL string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.requirePins || len(c.configured[canonicalPeerURL(peerURL)]) != 0
+}
+
 // NoteCodedRefusal records that a peer answered a coded-object probe with a
 // refusal. Callers must only note refusals for peers whose identity document
 // made no capability declaration; a declared service that fails transiently

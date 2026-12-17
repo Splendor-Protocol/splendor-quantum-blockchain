@@ -27,6 +27,8 @@ func (c *changingPolicySchedule) Forks() forks.Schedule {
 
 func (c *changingPolicySchedule) GenesisHash() ([32]byte, bool) { return [32]byte{1}, true }
 
+func (c *changingPolicySchedule) SetAdmissionRules(*vm.ModuleContext) error { return nil }
+
 func TestAuthPolicyAdmissionRechecksActivationAtPoolInsert(t *testing.T) {
 	m, sdb, from, key := fundedMempool(t)
 	t.Cleanup(func() {
