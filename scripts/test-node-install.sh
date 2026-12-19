@@ -86,7 +86,7 @@ case "$name" in
           printf '%s\n' 'sqc-rpc.service enabled'
         fi
         ;;
-      show) printf '{ path=%s ; argv[]=%s ; }\n' "$TEST_EXEC" "$TEST_EXEC" ;;
+      show) printf '{ path=%s ; argv[]=%s%s ; }\n' "$TEST_EXEC" "$TEST_EXEC" "${TEST_EXEC_ARGS:+ $TEST_EXEC_ARGS}" ;;
       restart) grep -Fq "commit $TEST_COMMIT" "$TEST_EXEC" ;;
     esac
     ;;
@@ -94,6 +94,9 @@ case "$name" in
     case "${@: -1}" in
       */p2p/identity) printf '%s\n' '{"node_pubkey":"AQID"}' ;;
       */healthz)
+        if [ -n "${TEST_HEALTH_URL:-}" ] && [ "${@: -1}" != "$TEST_HEALTH_URL" ]; then
+          exit 7
+        fi
         printf '{"status":"ok","commit":"%s"}\n' "${TEST_REPORTED_COMMIT:-$TEST_COMMIT}"
         ;;
       *) printf '%s\n' '{}' ;;
@@ -144,6 +147,27 @@ for dest in "$fixture/opt/sqc/sqc-node" "$TEST_CHECKOUT/sqc-node"; do
   [ "$(cat "$SQC_DATA_DIR/preserved")" = "chain state" ]
 done
 echo "PASS: update replaces the binary for both installed and checkout layouts"
+
+while IFS='|' read -r exec_args health_url; do
+  if ! SQC_RPC= TEST_EXEC_ARGS="$exec_args" TEST_HEALTH_URL="$health_url" \
+    bash "$fixture/sqc" update > "$fixture/output" 2>&1; then
+    cat "$fixture/output" >&2
+    exit 1
+  fi
+  grep -Fq 'Update complete!' "$fixture/output"
+done <<'BINDINGS'
+--data-dir /fixture/data --rpc-addr 127.0.0.1:18080 --log-level info|http://127.0.0.1:18080/healthz
+--rpc-addr=0.0.0.0:18081|http://127.0.0.1:18081/healthz
+--rpc-addr [::]:18082|http://[::1]:18082/healthz
+--rpc-addr :18083|http://127.0.0.1:18083/healthz
+--rpc-addr ${SQC_BIND_ADDR}|http://localhost:8080/healthz
+BINDINGS
+echo "PASS: update verifies the listener configured in the unit"
+
+SQC_RPC=https://proxy.invalid:2443 TEST_EXEC_ARGS='--rpc-addr 127.0.0.1:18080' \
+  TEST_HEALTH_URL=https://proxy.invalid:2443/healthz bash "$fixture/sqc" update > "$fixture/output" 2>&1
+grep -Fq 'Update complete!' "$fixture/output"
+echo "PASS: update honors an explicit RPC URL override"
 
 if TEST_REPORTED_COMMIT=old bash "$fixture/sqc" update > "$fixture/output" 2>&1; then
   echo "Updater accepted a stale runtime commit" >&2

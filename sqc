@@ -335,6 +335,18 @@ cmd_update() (
       "$checkout_binary"|/opt/sqc/sqc-node) ;;
       *) die "Unsupported executable path for $SVC. Check its ExecStart before updating." ;;
     esac
+
+    # Probe the listener from the unit this update will restart. SQC_RPC can
+    # still select a different URL, for example a TLS endpoint.
+    local rpc_addr rpc_arg='[[:space:]]--rpc-addr(=|[[:space:]]+)([^[:space:];$]*:[0-9]+)([[:space:];]|$)'
+    if [ -z "${SQC_RPC:-}" ] && [[ $exec_start =~ $rpc_arg ]]; then
+      rpc_addr=${BASH_REMATCH[2]}
+      case "$rpc_addr" in
+        0.0.0.0:*|:*) rpc_addr="127.0.0.1:${rpc_addr##*:}" ;;
+        '[::]:'*) rpc_addr="[::1]:${rpc_addr##*:}" ;;
+      esac
+      RPC_URL="http://$rpc_addr"
+    fi
   fi
 
   # Pull and build before stopping the running node.
