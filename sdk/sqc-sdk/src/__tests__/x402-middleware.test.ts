@@ -4,6 +4,7 @@ import {
   createX402Middleware,
 } from '../x402/client.js';
 import type { Connection } from '../core/connection.js';
+import { BridgeError } from '../errors.js';
 
 const PAY_TO = 'SQ:' + 'aa'.repeat(32);
 
@@ -307,6 +308,50 @@ describe('createX402Middleware', () => {
       error: 'Consumption Store Unavailable',
       reason: 'consumption store claim failed',
     });
+  });
+
+  it.each([
+    ['x402Verify', BridgeError.rpcUnavailable('internal verification endpoint unavailable')],
+    ['x402Settle', BridgeError.timeout('internal settlement timeout')],
+    ['x402Settle', BridgeError.rpc('rate limited', { status: 429 })],
+    ['x402Settle', BridgeError.rpc('later rejection', { status: 402, priorAttemptAmbiguous: true })],
+  ] as const)('reports an uncertain %s outcome as unavailable', async (method, error) => {
+    const connection = mockConnection({ settleStatus: 'confirmed' });
+    vi.mocked(connection[method]).mockRejectedValueOnce(error);
+    const store = createInMemoryX402ConsumptionStore();
+    const mw = createX402Middleware({
+      payTo: PAY_TO,
+      price: '0.01',
+      connection,
+      consumptionStore: store,
+    });
+    const json = vi.fn();
+    const res = { status: vi.fn().mockReturnThis(), json };
+    const next = vi.fn();
+
+    await mw({ path: '/api', headers: paidHeader }, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(json).toHaveBeenCalledWith({ error: 'Payment RPC Unavailable' });
+    expect(store.data.size).toBe(0);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('preserves a definitive payment refusal from settlement', async () => {
+    const connection = mockConnection({ settleStatus: 'confirmed' });
+    vi.mocked(connection.x402Settle).mockRejectedValueOnce(
+      BridgeError.rpc('payment rejected by the server', { status: 402 }),
+    );
+    const mw = createX402Middleware({ payTo: PAY_TO, price: '0.01', connection });
+    const json = vi.fn();
+    const res = { status: vi.fn().mockReturnThis(), json };
+    const next = vi.fn();
+
+    await mw({ path: '/api', headers: paidHeader }, res, next);
+
+    expect(res.status).toHaveBeenCalledWith(402);
+    expect(json).toHaveBeenCalledWith({ error: 'Invalid Payment' });
+    expect(next).not.toHaveBeenCalled();
   });
 
   it('rejects legacy get/put consumption stores at construction', () => {

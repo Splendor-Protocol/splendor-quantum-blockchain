@@ -3,11 +3,12 @@
  */
 import { fromSPLD, toSPLD } from '../rpc.js';
 import type { Connection } from '../core/connection.js';
+import { priorAttemptAmbiguous, rpcHttpStatus } from '../core/rpc-admission.js';
 import type { SplendorPQBridge } from '../splendor-wallet.js';
 import type { X402PayOpts } from '../types.js';
 import { randomNonceHex } from '../encoding.js';
 import { assertAddress } from '../address.js';
-import { WalletError } from '../errors.js';
+import { isBridgeError, WalletError } from '../errors.js';
 
 export type PaymentRequirements = {
   pay_to: string;
@@ -301,9 +302,24 @@ export function createX402Middleware(config: X402MiddlewareConfig) {
       }
 
       next();
-    } catch {
-      // Payload parsed; verify/settle/path pricing failures still surface as
-      // client payment errors rather than a store outage (those return 503).
+    } catch (e) {
+      if (isBridgeError(e)) {
+        const status = rpcHttpStatus(e);
+        if (
+          priorAttemptAmbiguous(e.details) ||
+          e.code === 'RPC_UNAVAILABLE' ||
+          e.code === 'NETWORK' ||
+          e.code === 'TIMEOUT' ||
+          status === 408 ||
+          status === 429 ||
+          (status !== undefined && status >= 500)
+        ) {
+          return res.status(503).json({ error: 'Payment RPC Unavailable' });
+        }
+        if (status === 402) {
+          return res.status(402).json({ error: 'Invalid Payment' });
+        }
+      }
       return res.status(400).json({ error: 'Malformed X-Payment header' });
     }
   };
