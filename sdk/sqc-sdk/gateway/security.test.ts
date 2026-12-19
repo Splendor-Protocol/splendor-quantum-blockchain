@@ -1,5 +1,5 @@
 /**
- * Gateway security table tests (Fastify inject — no listen).
+ * Gateway security tests using Fastify injection and loopback listeners.
  * Run from sdk/sqc-sdk: npm run test:gateway
  */
 import { afterEach, describe, expect, it } from 'vitest';
@@ -109,7 +109,7 @@ describe('gateway proxy custodial rejection', () => {
 });
 
 describe('gateway service-wallet API key', () => {
-  it('throws on buildServer without API key unless allowInsecure', async () => {
+  it('requires an API key for an externally managed service-wallet listener', async () => {
     await expect(
       buildServer({
         mode: 'service-wallet',
@@ -120,15 +120,16 @@ describe('gateway service-wallet API key', () => {
       }),
     ).rejects.toThrow(/GATEWAY_API_KEY|ALLOW_INSECURE/i);
 
-    gw = await buildServer({
-      mode: 'service-wallet',
-      serviceSeed: GOLDEN_SEED,
-      allowInsecure: true,
-      logger: false,
-      listen: false,
-      rateMax: 10_000,
-    });
-    expect(gw.config.mode).toBe('service-wallet');
+    await expect(
+      buildServer({
+        mode: 'service-wallet',
+        serviceSeed: GOLDEN_SEED,
+        allowInsecure: true,
+        apiKey: '',
+        host: '127.0.0.1',
+        listen: false,
+      }),
+    ).rejects.toThrow(/externally managed listener requires GATEWAY_API_KEY/);
   }, 60_000);
 
   it('rejects CORS * for service-wallet', async () => {
@@ -143,6 +144,65 @@ describe('gateway service-wallet API key', () => {
         rateMax: 10_000,
       }),
     ).rejects.toThrow(/CORS origin/i);
+  }, 60_000);
+
+  it('refuses keyless service-wallet custody off loopback or behind a trusted proxy', async () => {
+    await expect(
+      buildServer({
+        mode: 'service-wallet',
+        serviceSeed: GOLDEN_SEED,
+        allowInsecure: true,
+        host: '0.0.0.0',
+        logger: false,
+        listen: true,
+        port: 0,
+        rateMax: 10_000,
+      }),
+    ).rejects.toThrow(/loopback/i);
+
+    await expect(
+      buildServer({
+        mode: 'service-wallet',
+        serviceSeed: GOLDEN_SEED,
+        allowInsecure: true,
+        host: '127.0.0.1',
+        trustProxy: true,
+        logger: false,
+        listen: true,
+        port: 0,
+        rateMax: 10_000,
+      }),
+    ).rejects.toThrow(/loopback|TRUST_PROXY/i);
+
+    gw = await buildServer({
+      mode: 'service-wallet',
+      serviceSeed: GOLDEN_SEED,
+      allowInsecure: true,
+      host: '127.0.0.1',
+      rpcUrl: 'http://127.0.0.1:1',
+      logger: false,
+      listen: true,
+      port: 0,
+      rateMax: 10_000,
+    });
+    expect(gw.app.server.address()).toMatchObject({ address: '127.0.0.1' });
+    const local = await gw.app.inject({ method: 'GET', url: '/v1/status' });
+    expect(local.statusCode).not.toBe(401);
+  }, 60_000);
+
+  it('allows authenticated service-wallet startup on a non-loopback bind', async () => {
+    gw = await buildServer({
+      mode: 'service-wallet',
+      serviceSeed: GOLDEN_SEED,
+      apiKey: 'correct-key-32chars-xxxxxxxxxxxx',
+      host: '0.0.0.0',
+      trustProxy: true,
+      logger: false,
+      listen: false,
+      rateMax: 10_000,
+    });
+    const missing = await gw.app.inject({ method: 'GET', url: '/v1/status' });
+    expect(missing.statusCode).toBe(401);
   }, 60_000);
 
   it('returns 401 on missing or wrong API key', async () => {
@@ -253,6 +313,49 @@ describe('gateway custodial + CORS and chain_id', () => {
         rateMax: 10_000,
       }),
     ).rejects.toThrow(/GATEWAY_API_KEY|ALLOW_INSECURE/i);
+  }, 60_000);
+
+  it('refuses keyless custodial proxy off loopback and allows it on loopback', async () => {
+    await expect(
+      buildServer({
+        mode: 'proxy',
+        allowCustodialProxy: true,
+        allowInsecure: true,
+        host: '0.0.0.0',
+        corsOrigins: ['https://app.example'],
+        logger: false,
+        listen: true,
+        port: 0,
+        rateMax: 10_000,
+      }),
+    ).rejects.toThrow(/loopback/i);
+
+    await expect(
+      buildServer({
+        mode: 'proxy',
+        allowCustodialProxy: true,
+        allowInsecure: true,
+        apiKey: '',
+        host: '127.0.0.1',
+        listen: false,
+      }),
+    ).rejects.toThrow(/externally managed listener requires GATEWAY_API_KEY/);
+
+    gw = await buildServer({
+      mode: 'proxy',
+      allowCustodialProxy: true,
+      allowInsecure: true,
+      host: 'localhost',
+      corsOrigins: ['https://app.example'],
+      logger: false,
+      listen: true,
+      port: 0,
+      rateMax: 10_000,
+      rpcUrl: 'http://127.0.0.1:1',
+    });
+    expect(gw.app.server.address()).toMatchObject({ address: '127.0.0.1' });
+    const local = await gw.app.inject({ method: 'GET', url: '/v1/status' });
+    expect(local.statusCode).not.toBe(401);
   }, 60_000);
 
   it('custodial proxy returns 401 without API key header', async () => {

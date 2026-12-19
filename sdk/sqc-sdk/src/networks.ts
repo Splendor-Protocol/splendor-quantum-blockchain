@@ -15,6 +15,8 @@ export type NetworkConfig = {
   networkId: string;
   /** Wire / protocol chain_id (must match node types.ChainID). */
   chainId: string;
+  /** Block-0 hash this client accepts. Empty or omitted keeps custom and local networks unpinned. */
+  genesisHash?: string;
   rpcUrls: string[];
   /** Optional HTTP gateway (operators / X402). Not required for SqRpc clients. */
   gatewayUrl: string;
@@ -286,11 +288,13 @@ export function networkToRpcOptions(net: NetworkConfig): {
   chainId: string;
   timeoutMs: number;
   retries: number;
+  genesisHash?: string;
 } {
   return {
     rpcUrls: [...net.rpcUrls],
     chainId: net.chainId,
     timeoutMs: net.timeoutMs,
     retries: net.retries,
+    ...(net.genesisHash ? { genesisHash: net.genesisHash } : {}),
   };
 }

@@ -42,6 +42,10 @@ jobs:
           cache: true
       - name: Check formatting guardrails
         run: make test-lint
+      - name: Check follower genesis pin
+        run: go test ./core/types -run TestFollowerUnitPinsLiveMainnetGenesis -count=1
+      - name: Check node installer and updater
+        run: bash scripts/test-node-install.sh
       - name: Formatting and static analysis
         run: make lint
 
@@ -339,6 +343,14 @@ jobs:
       - name: Test the SDK
         working-directory: sdk/sqc-sdk
         run: npm test
+
+      - name: Test the gateway
+        working-directory: sdk/sqc-sdk/gateway
+        env:
+          SQC_NETWORK: local
+        run: |
+          npm ci --ignore-scripts
+          npm test
 
       - name: Typecheck and test connect-react
         working-directory: sdk/connect-react
