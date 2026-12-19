@@ -1,6 +1,7 @@
 export {
   X402Client,
   createX402Middleware,
+  createInMemoryX402ConsumptionStore,
   fromSPLD,
   toSPLD,
 } from './client.js';

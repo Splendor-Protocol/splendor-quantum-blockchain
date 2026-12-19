@@ -137,6 +137,40 @@ describe('audit scenarios', () => {
     expect(new Set([a.nonce, b.nonce])).toEqual(new Set([10, 11]));
   }, 60_000);
 
+  it('2b: definitive submit rejection releases only that reservation', async () => {
+    let submits = 0;
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/status')) return jsonResponse({ chain_id: CHAIN_ID });
+      if (url.includes('/nonce')) return jsonResponse({ address: GOLDEN_ADDRESS, nonce: 20 });
+      if (url.includes('/tx/submit')) {
+        submits += 1;
+        if (submits === 1) return jsonResponse({ error: 'rejected: insufficient balance' }, 400);
+        return jsonResponse({ status: 'accepted', hash: '11'.repeat(32) }, 202);
+      }
+      return jsonResponse({ error: `unexpected ${url}` }, 404);
+    }) as typeof fetch;
+
+    const w = track(
+      new SplendorPQBridge({
+        rpcUrl: 'http://rpc-audit-nonce.test',
+        chainId: CHAIN_ID,
+        retries: 0,
+        allowUnpinnedWasm: true,
+      }),
+    );
+    await w.connectFromSeed(GOLDEN_SEED);
+    await expect(
+      w.sendTransfer({ to: GOLDEN_ADDRESS, amount: '1', fee: MIN_FEE }),
+    ).rejects.toMatchObject({ code: 'RPC' });
+    const second = await w.sendTransfer({ to: GOLDEN_ADDRESS, amount: '1', fee: MIN_FEE });
+    expect(second.hash).toBe('11'.repeat(32));
+    const nonces = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls
+      .filter((c) => String(c[0]).includes('/tx/submit'))
+      .map((c) => JSON.parse(String((c[1] as RequestInit).body)).nonce);
+    expect(nonces).toEqual([20, 20]);
+  }, 60_000);
+
   it('3: second WASM load with different wasmSha256 rejects', async () => {
     resetWasmLoader();
     const first = track(new SplendorPQBridge({ allowUnpinnedWasm: true }));

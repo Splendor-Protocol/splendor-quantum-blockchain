@@ -33,3 +33,9 @@ export { subscribe } from './subscribe.js';
 export type { SubscribeOptions } from './subscribe.js';
 export { SqRpc, fromSPLD, toSPLD } from '../rpc.js';
 export type { RpcOptions } from '../rpc.js';
+export {
+  classifySubmitThrow,
+  priorAttemptAmbiguous,
+  rpcHttpStatus,
+} from './rpc-admission.js';
+export type { SubmitAdmission } from './rpc-admission.js';

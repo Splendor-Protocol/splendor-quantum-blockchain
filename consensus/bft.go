@@ -484,10 +484,10 @@ func NewBFTEngine(cfg BFTConfig) (*BFTEngine, error) {
 	}, nil
 }
 
-// maxPendingVotes bounds the early-vote buffer, and maxSeenVotes the
-// equivocation table. Both are fed from the network, so both need a ceiling:
-// without one a peer holding the write-plane token could grow either without
-// limit by sending votes for heights that never arrive.
+// maxPendingVotes bounds early votes that are NOT for the active view
+// (lookahead). The active (height, round) has its own per-validator budget so
+// future-view traffic cannot crowd out votes needed for the current decision.
+// maxSeenVotes caps the equivocation table.
 const (
 	maxPendingVotes = 256
 	maxSeenVotes    = 4096
@@ -936,6 +936,7 @@ func (e *BFTEngine) viewChangeLocked() bool {
 	e.currentRound++
 	e.voteSet = nil
 	e.proposal = nil
+	e.pruneStalePendingVotesLocked()
 	// Keep lockedProposal: the journal still binds this height to that hash.
 	h, r := e.currentHeight, e.currentRound
 	log.Warn().Uint64("height", h).Uint32("round", r).
@@ -1216,13 +1217,15 @@ func pendingVoteKey(height uint64, round uint32) string {
 }
 
 // bufferVote holds a verified vote whose proposal has not arrived yet.
+//
+// The active (currentHeight, currentRound) view has a reserved budget of one
+// vote per active validator per phase. Lookahead votes (next height, or later
+// rounds within MaxRoundAdvance) share a separate global cap so they cannot
+// evict the active view.
 func (e *BFTEngine) bufferVote(v *Vote) {
-	if e.pendingVoteCountLocked() >= maxPendingVotes {
-		e.prunePendingVotes(e.currentHeight)
-		if e.pendingVoteCountLocked() >= maxPendingVotes {
-			log.Debug().Msg("BFT: early-vote buffer full, dropping vote")
-			return
-		}
+	e.pruneStalePendingVotesLocked()
+	if !e.pendingVoteInWindowLocked(v) {
+		return
 	}
 	key := pendingVoteKey(v.Height, v.Round)
 	for _, have := range e.pendingVotes[key] {
@@ -1230,8 +1233,83 @@ func (e *BFTEngine) bufferVote(v *Vote) {
 			return
 		}
 	}
+	activeKey := pendingVoteKey(e.currentHeight, e.currentRound)
+	if key == activeKey {
+		if len(e.pendingVotes[key]) >= e.activePendingCapLocked() {
+			log.Debug().Msg("BFT: active early-vote view full, dropping vote")
+			return
+		}
+	} else {
+		for e.lookaheadPendingCountLocked() >= maxPendingVotes {
+			if !e.evictLookaheadPendingLocked() {
+				log.Debug().Msg("BFT: early-vote lookahead buffer full, dropping vote")
+				return
+			}
+		}
+	}
 	cp := *v
 	e.pendingVotes[key] = append(e.pendingVotes[key], &cp)
+}
+
+// pendingVoteInWindowLocked reports whether a vote may occupy early-vote
+// capacity for the engine's current view.
+func (e *BFTEngine) pendingVoteInWindowLocked(v *Vote) bool {
+	if v.Height < e.currentHeight || v.Height > e.currentHeight+1 {
+		return false
+	}
+	if v.Height == e.currentHeight && v.Round > e.currentRound+MaxRoundAdvance {
+		return false
+	}
+	return true
+}
+
+// activePendingCapLocked is one vote per active validator per two-phase kind
+// (prevote + precommit). Single-phase uses at most one kind, so the same ceiling
+// remains safe.
+func (e *BFTEngine) activePendingCapLocked() int {
+	n := e.activeCount()
+	if n < 1 {
+		n = 1
+	}
+	return 2 * n
+}
+
+func (e *BFTEngine) lookaheadPendingCountLocked() int {
+	activeKey := pendingVoteKey(e.currentHeight, e.currentRound)
+	n := 0
+	for key, votes := range e.pendingVotes {
+		if key == activeKey {
+			continue
+		}
+		n += len(votes)
+	}
+	return n
+}
+
+// evictLookaheadPendingLocked drops one non-active bucket, preferring far-future
+// heights then higher rounds. Returns false when nothing remains to evict.
+func (e *BFTEngine) evictLookaheadPendingLocked() bool {
+	activeKey := pendingVoteKey(e.currentHeight, e.currentRound)
+	var (
+		victim     string
+		victimH    uint64
+		victimR    uint32
+		haveVictim bool
+	)
+	for key, votes := range e.pendingVotes {
+		if key == activeKey || len(votes) == 0 {
+			continue
+		}
+		h, r := votes[0].Height, votes[0].Round
+		if !haveVictim || h > victimH || (h == victimH && r > victimR) {
+			victim, victimH, victimR, haveVictim = key, h, r, true
+		}
+	}
+	if !haveVictim {
+		return false
+	}
+	delete(e.pendingVotes, victim)
+	return true
 }
 
 // drainPendingVotes feeds the current vote set every early vote that belongs
@@ -1267,13 +1345,30 @@ func (e *BFTEngine) drainPendingVotes() {
 	} else {
 		e.pendingVotes[key] = rest
 	}
-	e.prunePendingVotes(e.currentHeight)
+	e.pruneStalePendingVotesLocked()
 }
 
 // prunePendingVotes drops buffers for heights the node has left.
 func (e *BFTEngine) prunePendingVotes(below uint64) {
 	for key, votes := range e.pendingVotes {
 		if len(votes) == 0 || votes[0].Height < below {
+			delete(e.pendingVotes, key)
+		}
+	}
+	e.pruneStalePendingVotesLocked()
+}
+
+// pruneStalePendingVotesLocked drops past rounds at the current height and
+// anything outside the admission window.
+func (e *BFTEngine) pruneStalePendingVotesLocked() {
+	H, R := e.currentHeight, e.currentRound
+	for key, votes := range e.pendingVotes {
+		if len(votes) == 0 {
+			delete(e.pendingVotes, key)
+			continue
+		}
+		h, r := votes[0].Height, votes[0].Round
+		if h < H || (h == H && r < R) || h > H+1 || (h == H && r > R+MaxRoundAdvance) {
 			delete(e.pendingVotes, key)
 		}
 	}

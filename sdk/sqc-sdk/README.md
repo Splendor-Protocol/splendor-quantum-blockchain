@@ -356,6 +356,18 @@ Env:
 - `POST /v1/tx/transfer` — transfer (`signedTx` preferred)
 - `POST /v1/tx/call`
 
+## Migrating x402 consumption stores
+
+The x402 middleware now requires `consumptionStore.claimOrGet(paymentKey, entitlementKey)`
+when a store is configured. Replace the old `get` and `put` adapter with a single
+atomic operation. If the payment key is absent, store and return the proposed
+entitlement. If it already exists, return the stored entitlement.
+
+Preserve existing payment keys and entitlement values during the upgrade.
+Use a shared datastore with an atomic conditional insert or transaction for
+multiple instances. For a single process, `createInMemoryX402ConsumptionStore`
+from `@splendor/sqc-sdk/x402` accepts the existing Map.
+
 ## Package layout
 
 ```

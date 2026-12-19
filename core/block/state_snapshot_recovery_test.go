@@ -1004,3 +1004,160 @@ func testResumeInterruptedSnapshot(t *testing.T, retry string) {
 		t.Fatalf("marker after resume = (%v,%v), want (nil,nil)", got, err)
 	}
 }
+
+// Leftover marker after a successful import, with the tip already past the
+// snapshot height: recovery must drop evidence and allow ordinary reconcile.
+func TestReconcileDropsLeftoverMarkerAfterChainAdvances(t *testing.T) {
+	exA, _, vpub, vpriv, _, _ := threeBlockChain(t)
+	snap, err := exA.ExportStateSnapshot()
+	if err != nil {
+		t.Fatalf("export: %v", err)
+	}
+
+	exB, sdbB := newTestExecutor(t)
+	t.Cleanup(func() {
+		if err := errors.Join(exB.Close(), sdbB.Close()); err != nil {
+			t.Errorf("close recovery test databases: %v", err)
+		}
+	})
+	if err := exB.ImportStateSnapshot(snap); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	marker := newSnapshotImportMarker(snap.Block)
+	marker.Phase = phaseComplete
+	if err := exB.writeSnapshotMarker(marker); err != nil {
+		t.Fatalf("reintroduce marker: %v", err)
+	}
+	if !exB.HasIncompleteSnapshotImport() {
+		t.Fatal("marker was not reintroduced")
+	}
+
+	vaddr := qcrypto.DeriveAddress(vpub)
+	next, err := exB.ProduceBlock(nil, vaddr, vpub.Bytes(), vpriv, snap.Block.Hash, snap.Height+1)
+	if err != nil {
+		t.Fatalf("advance past snapshot: %v", err)
+	}
+	view := sdbB.CommittedView()
+	if !view.HeightKnown || view.Height != next.Header.Height {
+		t.Fatalf("committed height = %+v, want %d", view, next.Header.Height)
+	}
+
+	if err := exB.ReconcileSnapshotImport(); err != nil {
+		t.Fatalf("ReconcileSnapshotImport after advance: %v", err)
+	}
+	if exB.HasIncompleteSnapshotImport() {
+		t.Fatal("leftover marker remained after a fulfilled, superseded import")
+	}
+	if err := exB.ReconcileState(); err != nil {
+		t.Fatalf("ReconcileState after clearing leftover marker: %v", err)
+	}
+	if !exB.StoresAligned() {
+		t.Fatal("stores not aligned after recovery")
+	}
+}
+
+// Leftover marker plus a later stored head that still needs state replay:
+// catch-up must finish before evidence is dropped.
+func TestReconcileCatchesUpPastLeftoverSnapshotMarker(t *testing.T) {
+	exA, _, vpub, vpriv, _, _ := threeBlockChain(t)
+	snap, err := exA.ExportStateSnapshot()
+	if err != nil {
+		t.Fatalf("export: %v", err)
+	}
+
+	exB, sdbB := newTestExecutor(t)
+	t.Cleanup(func() {
+		if err := errors.Join(exB.Close(), sdbB.Close()); err != nil {
+			t.Errorf("close recovery test databases: %v", err)
+		}
+	})
+	if err := exB.ImportStateSnapshot(snap); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	marker := newSnapshotImportMarker(snap.Block)
+	marker.Phase = phaseComplete
+	if err := exB.writeSnapshotMarker(marker); err != nil {
+		t.Fatalf("reintroduce marker: %v", err)
+	}
+
+	vaddr := qcrypto.DeriveAddress(vpub)
+	advanced, err := exB.ProduceBlock(nil, vaddr, vpub.Bytes(), vpriv, snap.Block.Hash, snap.Height+1)
+	if err != nil {
+		t.Fatalf("produce %d: %v", snap.Height+1, err)
+	}
+	pending, err := exB.BuildProposal(nil, vaddr, vpub.Bytes(), vpriv, advanced.Hash, advanced.Header.Height+1)
+	if err != nil {
+		t.Fatalf("build %d: %v", advanced.Header.Height+1, err)
+	}
+	sdbB.FailNextCommit(errors.New("injected state write failure"))
+	if err := exB.ExecuteBlock(pending); err == nil {
+		t.Fatal("ExecuteBlock succeeded after injected commit failure")
+	}
+	head, err := exB.LatestBlock()
+	if err != nil || head == nil || head.Hash != pending.Hash {
+		t.Fatalf("head after partial apply = (%v, %v)", head, err)
+	}
+	if h, ok := sdbB.AppliedHeight(); !ok || h != advanced.Header.Height {
+		t.Fatalf("applied height = (%d,%t), want %d", h, ok, advanced.Header.Height)
+	}
+	if !exB.HasIncompleteSnapshotImport() {
+		t.Fatal("marker must remain until catch-up finishes")
+	}
+
+	if err := exB.ReconcileSnapshotImport(); err != nil {
+		t.Fatalf("ReconcileSnapshotImport with head ahead of state: %v", err)
+	}
+	if exB.HasIncompleteSnapshotImport() {
+		t.Fatal("marker remained after catch-up past the fulfilled snapshot")
+	}
+	if !exB.StoresAligned() {
+		t.Fatal("stores not aligned after catch-up")
+	}
+	if h, ok := sdbB.AppliedHeight(); !ok || h != pending.Header.Height {
+		t.Fatalf("applied height after catch-up = (%d,%t), want %d", h, ok, pending.Header.Height)
+	}
+	if err := exB.ReconcileState(); err != nil {
+		t.Fatalf("ReconcileState: %v", err)
+	}
+}
+
+// A tip that disagrees with committed state after the snapshot height must not
+// look like a leftover fulfilled marker.
+func TestReconcileKeepsEvidenceWhenTipDisagreesPastSnapshot(t *testing.T) {
+	exA, _, vpub, vpriv, _, _ := threeBlockChain(t)
+	snap, err := exA.ExportStateSnapshot()
+	if err != nil {
+		t.Fatalf("export: %v", err)
+	}
+
+	exB, sdbB := newTestExecutor(t)
+	t.Cleanup(func() {
+		if err := errors.Join(exB.Close(), sdbB.Close()); err != nil {
+			t.Errorf("close recovery test databases: %v", err)
+		}
+	})
+	if err := exB.ImportStateSnapshot(snap); err != nil {
+		t.Fatalf("import: %v", err)
+	}
+	marker := newSnapshotImportMarker(snap.Block)
+	marker.Phase = phaseComplete
+	if err := exB.writeSnapshotMarker(marker); err != nil {
+		t.Fatalf("reintroduce marker: %v", err)
+	}
+	vaddr := qcrypto.DeriveAddress(vpub)
+	if _, err := exB.ProduceBlock(nil, vaddr, vpub.Bytes(), vpriv, snap.Block.Hash, snap.Height+1); err != nil {
+		t.Fatalf("advance: %v", err)
+	}
+	// Corrupt the committed tip root without moving height so stores disagree
+	// and ordinary catch-up has nothing to replay.
+	fund(t, sdbB, testAddr(0xee), 1)
+	if exB.StoresAligned() {
+		t.Fatal("expected stores to disagree after corrupting state")
+	}
+	if err := exB.ReconcileSnapshotImport(); err == nil {
+		t.Fatal("mismatched tip past the snapshot must keep evidence")
+	}
+	if !exB.HasIncompleteSnapshotImport() {
+		t.Fatal("evidence dropped despite a disagreeing tip")
+	}
+}
