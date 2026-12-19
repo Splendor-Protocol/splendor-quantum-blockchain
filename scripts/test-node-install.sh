@@ -31,6 +31,10 @@ set -eu
 name=${0##*/}
 case "$name" in
   apt-get|ufw|sleep|id) ;;
+  openssl)
+    [ "${TEST_TOKEN_FAIL:-0}" = 0 ] || exit 1
+    printf '%064d\n' 1
+    ;;
   chown) printf '%s\n' "$*" >> "$TEST_ROOT/ownership" ;;
   install)
     printf 'install %s\n' "$*" >> "$TEST_ROOT/ownership"
@@ -98,7 +102,7 @@ case "$name" in
 esac
 STUB
 chmod +x "$fixture/bin/stub"
-for name in apt-get ufw sleep id chown install git go systemctl curl; do
+for name in apt-get ufw sleep id chown install git go systemctl curl openssl; do
   ln -s stub "$fixture/bin/$name"
 done
 export PATH="$fixture/bin:$PATH"
@@ -160,3 +164,42 @@ if grep -Eq '^(stop|restart) ' "$fixture/systemctl"; then
   exit 1
 fi
 echo "PASS: failed build preserves the running service and its binary"
+
+if bash "$fixture/install.sh" --validator </dev/null > "$fixture/output" 2>&1; then
+  echo "Validator installer accepted a missing password" >&2
+  exit 1
+fi
+[ ! -e "$data_root/wallet.pass" ] || {
+  echo "Validator installer saved a password file after the prompt failed" >&2
+  exit 1
+}
+grep -Fq 'wallet password must be entered on a terminal' "$fixture/output"
+[ ! -e "$data_root/validator.sqwallet" ]
+echo "PASS: a failed validator password prompt leaves no credential files"
+
+cat > "$data_root/genesis.json" <<'GENESIS'
+{"chain_id":"fixture","validator_pubkey_hex":"010203","allocations":[{"address":"fixture"}],"total_supply":"26000000000"}
+GENESIS
+printf 'existing wallet\n' > "$data_root/validator.sqwallet"
+printf '\r\n' > "$data_root/wallet.pass"
+printf -v validator_install 'bash %q --validator' "$fixture/install.sh"
+if printf 'fixture-pass\nfixture-pass\n' |
+  TEST_TOKEN_FAIL=1 script -q -e -c "$validator_install" /dev/null > "$fixture/output" 2>&1; then
+  echo "Validator installer accepted a failed token generator" >&2
+  exit 1
+fi
+grep -Fq 'could not generate an RPC auth token' "$fixture/output"
+[ "$(cat "$data_root/wallet.pass")" = fixture-pass ]
+[ "$(stat -c '%a' "$data_root/wallet.pass")" = 600 ]
+[ ! -e "$data_root/rpc-auth-token" ]
+[ ! -e "$fixture/etc/systemd/system/sqc-validator.service" ]
+echo "PASS: retry repairs a blank password file and a failed token generator leaves no token"
+
+printf '\n' > "$data_root/rpc-auth-token"
+bash "$fixture/install.sh" --validator </dev/null > "$fixture/output" 2>&1
+[ "$(cat "$data_root/rpc-auth-token")" = "$(printf '%064d' 1)" ]
+[ "$(stat -c '%a' "$data_root/rpc-auth-token")" = 600 ]
+[ "$(cat "$data_root/wallet.pass")" = fixture-pass ]
+[ "$(cat "$data_root/validator.sqwallet")" = "existing wallet" ]
+grep -Fq -- "--rpc-auth-token-file $data_root/rpc-auth-token" "$fixture/etc/systemd/system/sqc-validator.service"
+echo "PASS: retry repairs a blank token file and preserves existing wallet credentials"

@@ -123,16 +123,16 @@ write_secret_file() {
 prompt_wallet_password() {
   local first second
   if [ ! -t 0 ]; then
-    err "wallet password must be entered on a terminal and stored in /var/sqc/wallet.pass"
+    err "wallet password must be entered on a terminal and stored in /var/sqc/wallet.pass" >&2
   fi
   echo -e "${ORANGE}Enter a strong password for your validator wallet.${NC}" >&2
   echo -e "${ORANGE}It is stored only in /var/sqc/wallet.pass (mode 0600).${NC}" >&2
-  read -r -s -p "Wallet password: " first
+  IFS= read -r -s -p "Wallet password: " first || err "could not read the wallet password" >&2
   echo "" >&2
-  read -r -s -p "Confirm wallet password: " second
+  IFS= read -r -s -p "Confirm wallet password: " second || err "could not read the wallet password confirmation" >&2
   echo "" >&2
   if [ -z "$first" ] || [ "$first" != "$second" ]; then
-    err "wallet passwords were empty or did not match"
+    err "wallet passwords were empty or did not match" >&2
   fi
   printf '%s' "$first"
 }
@@ -303,8 +303,13 @@ setup_validator() {
 
   # Generate wallet if not exists. The passphrase lives in an owner-only file
   # and is never written into the systemd unit.
-  if [ ! -f /var/sqc/wallet.pass ]; then
-    write_secret_file /var/sqc/wallet.pass "$(prompt_wallet_password)"
+  local wallet_password=""
+  if [ -f /var/sqc/wallet.pass ]; then
+    wallet_password=$(< /var/sqc/wallet.pass)
+  fi
+  if [[ -z "${wallet_password//[$'\r\n']/}" ]]; then
+    wallet_password=$(prompt_wallet_password) || return 1
+    write_secret_file /var/sqc/wallet.pass "$wallet_password"
   else
     chmod 600 /var/sqc/wallet.pass
   fi
@@ -415,8 +420,14 @@ print(f'  total_supply:      {g[\"total_supply\"]}')
   # and a generated token. Put a TLS reverse proxy in front to expose it, or set
   # SQC_BIND_ADDR deliberately.
   SQC_BIND_ADDR="${SQC_BIND_ADDR:-127.0.0.1:8080}"
-  if [ ! -s /var/sqc/rpc-auth-token ]; then
-    write_secret_file /var/sqc/rpc-auth-token "$(generate_token)"
+  local rpc_token=""
+  if [ -f /var/sqc/rpc-auth-token ]; then
+    rpc_token=$(< /var/sqc/rpc-auth-token)
+  fi
+  if [[ -z "${rpc_token//[[:space:]]/}" ]]; then
+    rpc_token=$(generate_token) || err "could not generate an RPC auth token"
+    [[ "$rpc_token" =~ ^[0-9a-fA-F]{64}$ ]] || err "RPC auth token generator did not return 64 hex characters"
+    write_secret_file /var/sqc/rpc-auth-token "$rpc_token"
   else
     chmod 600 /var/sqc/rpc-auth-token
   fi
