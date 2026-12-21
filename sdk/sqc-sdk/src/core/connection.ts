@@ -80,6 +80,7 @@ export class Connection {
       timeoutMs: this.transport.timeoutMs,
       chainId: this.transport.chainId,
       retries: this.transport.retries,
+      genesisHash: this.transport instanceof RpcTransport ? this.transport.rpc.genesisHash : undefined,
     };
   }
 

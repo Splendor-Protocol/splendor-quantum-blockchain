@@ -32,6 +32,11 @@ export type RpcOptions = {
   rpcUrls?: string[];
   timeoutMs?: number;
   chainId?: string;
+  /**
+   * Expected block-0 hash. When set, each RPC endpoint is checked against it
+   * before a read or write uses that endpoint. Omit for custom and local networks.
+   */
+  genesisHash?: string;
   /** Retries per URL on timeout / 5xx (default from network config). */
   retries?: number;
   /**
@@ -66,7 +71,11 @@ export class SqRpc {
   readonly rpcUrls: string[];
   readonly timeoutMs: number;
   readonly chainId: string;
+  readonly genesisHash: string;
   readonly retries: number;
+  /** Endpoint identity checks are reused for this long, then repeated. */
+  private readonly identityTtlMs = 15_000;
+  private readonly identityCheckedAt = new Map<string, number>();
   /** Sticky URL after a successful submit (`stickyOnSuccess`). */
   private stickyUrl: string | null = null;
   /** Consecutive failovers that started on sticky — clear sticky after threshold. */
@@ -102,6 +111,7 @@ export class SqRpc {
     this.rpcUrls = list;
     this.timeoutMs = options.timeoutMs ?? defaults.timeoutMs;
     this.chainId = options.chainId || defaults.chainId || CHAIN_ID;
+    this.genesisHash = (options.genesisHash || '').trim().toLowerCase().replace(/^0x/, '');
     this.retries = options.retries ?? defaults.retries;
   }
 
@@ -147,6 +157,39 @@ export class SqRpc {
     if (remote !== this.chainId) {
       throw BridgeError.chainMismatch(remote, this.chainId);
     }
+  }
+
+  private async qualifyEndpoint(base: string): Promise<void> {
+    if (!this.genesisHash) return;
+    const checked = this.identityCheckedAt.get(base);
+    if (checked !== undefined && Date.now() - checked < this.identityTtlMs) return;
+
+    const status = await this.fetchJSON(base, '/status');
+    const remote = String(status.chain_id ?? '').trim();
+    if (!remote) throw BridgeError.chainMismatch('(missing)', this.chainId);
+    if (remote !== this.chainId) throw BridgeError.chainMismatch(remote, this.chainId);
+
+    let got = String(status.genesis_hash ?? '').trim().toLowerCase().replace(/^0x/, '');
+    if (!got) {
+      const block = await this.fetchJSON(base, '/block/0');
+      got = blockHashHex(block);
+    }
+    if (!got) {
+      throw BridgeError.chainMismatch('(missing genesis_hash)', this.genesisHash);
+    }
+    if (got !== this.genesisHash) {
+      throw BridgeError.chainMismatch(got, this.genesisHash);
+    }
+    this.identityCheckedAt.set(base, Date.now());
+  }
+
+  private async fetchJSON(base: string, path: string): Promise<Record<string, unknown>> {
+    const res = await fetchWithTimeout(
+      base + path,
+      { method: 'GET', headers: { Accept: 'application/json', 'X-SQC-Bridge': BRIDGE_CLIENT_VERSION } },
+      this.timeoutMs,
+    );
+    return (await parseResponse(res, path)) as Record<string, unknown>;
   }
 
   async getLatestBlock(): Promise<unknown> {
@@ -535,29 +578,13 @@ export class SqRpc {
   ): Promise<any> {
     const urls = this.orderedUrls();
     let lastError: unknown;
+    let identityError: BridgeError | undefined;
     const timeoutMs = timeoutOverrideMs ?? this.timeoutMs;
     const stickyAtStart = this.stickyUrl;
     // For sticky submits: a timeout/5xx before a later 4xx means the write may
     // already have been admitted — callers must not treat that 4xx as proof the
     // signed nonce is free to reuse.
     let priorAttemptAmbiguous = false;
-
-    const markAmbiguous = (e: unknown) => {
-      if (!(e instanceof BridgeError)) {
-        priorAttemptAmbiguous = true;
-        return;
-      }
-      if (e.code === 'TIMEOUT' || e.code === 'NETWORK' || e.code === 'RPC_UNAVAILABLE') {
-        priorAttemptAmbiguous = true;
-        return;
-      }
-      if (e.code === 'RPC') {
-        const status = rpcHttpStatus(e);
-        if (status !== undefined && status >= 500) {
-          priorAttemptAmbiguous = true;
-        }
-      }
-    };
 
     const withAmbiguity = (e: BridgeError): BridgeError => {
       if (!priorAttemptAmbiguous || !stickyOnSuccess) return e;
@@ -570,6 +597,22 @@ export class SqRpc {
 
     for (const base of urls) {
       for (let attempt = 0; attempt <= this.retries; attempt++) {
+        // An endpoint that cannot prove its identity must not receive the
+        // actual request, nor prevent trying another endpoint.
+        try {
+          await this.qualifyEndpoint(base);
+        } catch (e) {
+          lastError = e;
+          if (e instanceof BridgeError && e.code === 'CHAIN_MISMATCH') {
+            identityError = e;
+          }
+          if (isRetryableRpcError(e) && attempt < this.retries) {
+            await sleep(100 * (attempt + 1));
+            continue;
+          }
+          break;
+        }
+
         try {
           const init: RequestInit = {
             method,
@@ -586,7 +629,7 @@ export class SqRpc {
           const res = await fetchWithTimeout(base + path, init, timeoutMs);
 
           if (res.status >= 500 && attempt < this.retries) {
-            priorAttemptAmbiguous = stickyOnSuccess || priorAttemptAmbiguous;
+            priorAttemptAmbiguous ||= stickyOnSuccess;
             await sleep(100 * (attempt + 1));
             continue;
           }
@@ -604,32 +647,12 @@ export class SqRpc {
           return json;
         } catch (e) {
           lastError = e;
-          if (e instanceof BridgeError && e.code === 'RPC') {
-            const status = rpcHttpStatus(e);
-            if (status !== undefined && status >= 400 && status < 500) {
-              throw withAmbiguity(e);
+          if (isRetryableRpcError(e)) {
+            priorAttemptAmbiguous ||= stickyOnSuccess;
+            if (attempt < this.retries) {
+              await sleep(100 * (attempt + 1));
+              continue;
             }
-            if (status !== undefined && status >= 500) {
-              markAmbiguous(e);
-              if (attempt < this.retries) {
-                await sleep(100 * (attempt + 1));
-                continue;
-              }
-              break;
-            }
-            throw withAmbiguity(e);
-          }
-          const retryable =
-            e instanceof BridgeError &&
-            (e.code === 'TIMEOUT' || e.code === 'NETWORK');
-          if (retryable) {
-            markAmbiguous(e);
-          }
-          if (retryable && attempt < this.retries) {
-            await sleep(100 * (attempt + 1));
-            continue;
-          }
-          if (retryable) {
             break;
           }
           throw withAmbiguity(wrapUnknown(e, 'RPC'));
@@ -644,14 +667,22 @@ export class SqRpc {
         }
       }
     }
-    throw withAmbiguity(
-      BridgeError.rpcUnavailable(
-        `All RPC endpoints failed for ${method} ${path}` +
-          (lastError instanceof Error ? `: ${lastError.message}` : ''),
-        { tried: urls, cause: lastError, priorAttemptAmbiguous },
-      ),
+    if (identityError) throw withAmbiguity(identityError);
+    throw BridgeError.rpcUnavailable(
+      `All RPC endpoints failed for ${method} ${path}` +
+        (lastError instanceof Error ? `: ${lastError.message}` : ''),
+      { tried: urls, cause: lastError, priorAttemptAmbiguous },
     );
   }
+}
+
+function blockHashHex(block: Record<string, unknown>): string {
+  const raw = block.hash ?? block.Hash;
+  if (typeof raw === 'string') return raw.trim().toLowerCase().replace(/^0x/, '');
+  if (Array.isArray(raw)) {
+    return raw.map((n) => Number(n).toString(16).padStart(2, '0')).join('');
+  }
+  return '';
 }
 
 export function toSPLD(units: string | number | bigint): string {
@@ -688,6 +719,12 @@ async function fetchWithTimeout(
   } finally {
     clearTimeout(timer);
   }
+}
+
+function isRetryableRpcError(e: unknown): boolean {
+  if (!(e instanceof BridgeError)) return false;
+  if (e.code === 'TIMEOUT' || e.code === 'NETWORK') return true;
+  return e.code === 'RPC' && (rpcHttpStatus(e) ?? 0) >= 500;
 }
 
 function rpcHttpStatus(e: BridgeError): number | undefined {

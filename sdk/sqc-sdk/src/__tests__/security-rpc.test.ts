@@ -310,3 +310,149 @@ describe('waitForConfirmation resilience', () => {
     expect(receiptHits).toBeGreaterThan(0);
   });
 });
+
+describe('security-rpc genesis identity', () => {
+  const pin = 'd865193d3bd88fb4446626940e63b5658275342a0153638079cf9e962332a257';
+
+  it('rejects a matching chain_id on a different genesis', async () => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/status')) {
+        return jsonResponse({ chain_id: CHAIN_ID, genesis_hash: '11'.repeat(32) });
+      }
+      return jsonResponse({ balance: '1' });
+    }) as typeof fetch;
+    const rpc = new SqRpc({
+      rpcUrl: 'http://rpc-a.test',
+      chainId: CHAIN_ID,
+      genesisHash: pin,
+      retries: 0,
+    });
+    await expect(rpc.getStatus()).rejects.toMatchObject({ code: 'CHAIN_MISMATCH' });
+  });
+
+  it('reads block 0 when status omits genesis_hash', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/status')) return jsonResponse({ chain_id: CHAIN_ID });
+      if (url.endsWith('/block/0')) {
+        return jsonResponse({ hash: pin.match(/../g)!.map((b) => Number.parseInt(b, 16)) });
+      }
+      return jsonResponse({ chain_id: CHAIN_ID, genesis_hash: pin });
+    }) as typeof fetch;
+    globalThis.fetch = fetchMock;
+    const rpc = new SqRpc({
+      rpcUrl: 'http://rpc-a.test',
+      chainId: CHAIN_ID,
+      genesisHash: pin,
+      retries: 0,
+    });
+    await expect(rpc.assertChainId()).resolves.toBeUndefined();
+    const urls = fetchMock.mock.calls.map((c) => String(c[0]));
+    expect(urls.some((u) => u.endsWith('/block/0'))).toBe(true);
+  });
+
+  it('skips an endpoint whose status probe returns 404', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'http://rpc-a.test/status') return jsonResponse({ error: 'not found' }, 404);
+      if (url === 'http://rpc-b.test/status') {
+        return jsonResponse({ chain_id: CHAIN_ID, genesis_hash: pin });
+      }
+      return jsonResponse({ height: 4 });
+    });
+    globalThis.fetch = fetchMock;
+    const rpc = new SqRpc({
+      rpcUrls: ['http://rpc-a.test', 'http://rpc-b.test'],
+      chainId: CHAIN_ID,
+      genesisHash: pin,
+      retries: 0,
+    });
+    await expect(rpc.getLatestBlock()).resolves.toMatchObject({ height: 4 });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      'http://rpc-a.test/status',
+      'http://rpc-b.test/status',
+      'http://rpc-b.test/block/latest',
+    ]);
+  });
+
+  it('keeps a caller request 4xx terminal after qualification', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith('/status')
+        ? jsonResponse({ chain_id: CHAIN_ID, genesis_hash: pin })
+        : jsonResponse({ error: 'bad request' }, 400),
+    );
+    globalThis.fetch = fetchMock;
+    const rpc = new SqRpc({
+      rpcUrls: ['http://rpc-a.test', 'http://rpc-b.test'],
+      chainId: CHAIN_ID,
+      genesisHash: pin,
+      retries: 0,
+    });
+    await expect(rpc.getLatestBlock()).rejects.toMatchObject({
+      code: 'RPC',
+      details: { status: 400 },
+    });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      'http://rpc-a.test/status',
+      'http://rpc-a.test/block/latest',
+    ]);
+  });
+
+  it('preserves an uncertain submission when a backup fails identity qualification', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      switch (String(input)) {
+        case 'http://rpc-a.test/status':
+          return jsonResponse({ chain_id: CHAIN_ID, genesis_hash: pin });
+        case 'http://rpc-a.test/tx/submit':
+          throw new TypeError('connection closed');
+        case 'http://rpc-b.test/status':
+          return jsonResponse({ chain_id: CHAIN_ID, genesis_hash: '11'.repeat(32) });
+        default:
+          throw new Error(`unexpected RPC URL: ${input}`);
+      }
+    });
+    globalThis.fetch = fetchMock;
+    const rpc = new SqRpc({
+      rpcUrls: ['http://rpc-a.test', 'http://rpc-b.test'],
+      chainId: CHAIN_ID,
+      genesisHash: pin,
+      retries: 0,
+    });
+    await expect(rpc.submitTransaction({ chain_id: CHAIN_ID })).rejects.toMatchObject({
+      code: 'CHAIN_MISMATCH',
+      details: { priorAttemptAmbiguous: true },
+    });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      'http://rpc-a.test/status',
+      'http://rpc-a.test/tx/submit',
+      'http://rpc-b.test/status',
+    ]);
+  });
+
+  it('fails over away from a mismatched genesis to a pinned endpoint', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('http://rpc-wrong.test')) {
+        if (url.endsWith('/status')) {
+          return jsonResponse({ chain_id: CHAIN_ID, genesis_hash: '22'.repeat(32) });
+        }
+        return jsonResponse({ balance: '9' });
+      }
+      if (url.endsWith('/status')) {
+        return jsonResponse({ chain_id: CHAIN_ID, genesis_hash: pin });
+      }
+      return jsonResponse({ chain_id: CHAIN_ID, height: 4 });
+    }) as typeof fetch;
+    globalThis.fetch = fetchMock;
+    const rpc = new SqRpc({
+      rpcUrls: ['http://rpc-wrong.test', 'http://rpc-right.test'],
+      chainId: CHAIN_ID,
+      genesisHash: pin,
+      retries: 0,
+    });
+    await expect(rpc.getStatus()).resolves.toMatchObject({ genesis_hash: pin });
+    const urls = fetchMock.mock.calls.map((c) => String(c[0]));
+    expect(urls.some((u) => u.startsWith('http://rpc-right.test') && u.endsWith('/status'))).toBe(true);
+  });
+});

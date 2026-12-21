@@ -149,6 +149,7 @@ export function buildBridgeOptions(opts: CreateClientOptions = {}): {
     chainId: opts.chainId || rpc.chainId,
     timeoutMs: opts.timeoutMs ?? rpc.timeoutMs,
     retries: opts.retries ?? rpc.retries,
+    genesisHash: rpc.genesisHash,
     wasmUrl: opts.wasmUrl ?? network.wasmUrl,
     execUrl: opts.execUrl ?? network.execUrl,
     wasmSha256,

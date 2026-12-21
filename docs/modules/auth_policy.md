@@ -61,6 +61,8 @@ with standard padded Base64 for the 32-byte SLH public key and 7,856-byte proof.
 
 Approval calldata uses `params.proof`. For revocation use `revoke` and sign the
 digest for that action. Use unsigned JSON integers for the epoch and expiry.
+The older `{ "address": "SQ:…" }` form in [`validators.md`](validators.md) applies
+only before `auth_policy_admission_v1`.
 
 ```json
 {
