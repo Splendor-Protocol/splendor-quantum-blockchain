@@ -167,6 +167,28 @@ that the proof key matches the pin before producing a signed transaction. For
 approval or revocation, add the matching `--target`, `--epoch` and
 `--expiry-height` to both commands.
 
+### Check enrollment on shared devnet
+
+At a network with a validator authority switch, use `/status` to find the
+current voting set. Enrollment belongs to the SQ address that signed it.
+The new key's address needs its own enrollment even if the earlier validator
+address has a successful enrollment receipt.
+
+```sh
+curl -fsS "$NODE/status" | jq '{height, voting_set, forks}'
+
+AUTH_POLICY_STORAGE=$(python3 -c 'import hashlib; print("SQ:" + hashlib.sha3_256(b"splendor:auth-policy:v1").hexdigest())')
+curl -fsS "$NODE/contract/$AUTH_POLICY_STORAGE/storage/${OPERATOR#SQ:}" |
+  python3 -c 'import json, sys; value = json.load(sys.stdin)["value"]; print(bytes.fromhex(value).decode() if value else "not enrolled")'
+```
+
+Set `OPERATOR` to the current SQ address you want to check. The response is
+either an empty slot or the policy record containing the public keys and
+epoch. After an enrollment receipt confirms success, compare the record's
+`slh_pubkey` with the operator's independently confirmed secondary public
+key. Use that public key and the record's epoch when signing. Repeat the
+read after a controlled restart to check that enrollment persisted.
+
 ## Activation on an existing chain
 
 1. Deploy the binary and rehearse on devnet with an existing chain database.
