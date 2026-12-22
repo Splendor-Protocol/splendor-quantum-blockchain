@@ -175,19 +175,20 @@ The new key's address needs its own enrollment even if the earlier validator
 address has a successful enrollment receipt.
 
 ```sh
-curl -fsS "$NODE/status" | jq '{height, voting_set, forks}'
-
-AUTH_POLICY_STORAGE=$(python3 -c 'import hashlib; print("SQ:" + hashlib.sha3_256(b"splendor:auth-policy:v1").hexdigest())')
-curl -fsS "$NODE/contract/$AUTH_POLICY_STORAGE/storage/${OPERATOR#SQ:}" |
-  python3 -c 'import json, sys; value = json.load(sys.stdin)["value"]; print(bytes.fromhex(value).decode() if value else "not enrolled")'
+sqc-modcall auth-policy-status --node "$NODE" \
+  --chain-id "$CHAIN_ID" --genesis-hash "$BLOCK_ZERO_HASH"
 ```
 
-Set `OPERATOR` to the current SQ address you want to check. The response is
-either an empty slot or the policy record containing the public keys and
-epoch. After an enrollment receipt confirms success, compare the record's
+Supply the trusted chain ID and block-0 hash. The command reads the current
+voters and their enrollment records using the existing RPC endpoints. It
+reports the fork schedule, the head certificate, the height range covered,
+and each voter's enrollment status. Retry if the voting set or schedule
+changes during the check.
+
+After an enrollment receipt confirms success, compare the voter's
 `slh_pubkey` with the operator's independently confirmed secondary public
-key. Use that public key and the record's epoch when signing. Repeat the
-read after a controlled restart to check that enrollment persisted.
+key. Use that public key and the reported epoch when signing. Repeat the
+check after a controlled restart to verify persistence.
 
 ## Activation on an existing chain
 
@@ -195,16 +196,18 @@ read after a controlled restart to check that enrollment persisted.
    Replay historical blocks and compare the resulting state roots. Confirm the
    block-0 hash and chain ID match across the rehearsal nodes.
 2. When operators agree on the devnet heights, extend the existing schedule
-   with enrollment above the head and enforcement at a later height.
+   with a future enforcement height. If enrollment has yet to be scheduled,
+   add it at an earlier future height. Keep any existing enrollment height.
    `module_revert_v1` must be active by enrollment, and
    `validators_admission_v1` must be active before enforcement.
 3. Adopt the matching extended document using `--allow-fork-extension` and
    update its `--genesis-doc-hash` pin where configured. Verify the scheduled
    heights in `/status` across all nodes. Use the same block-0 hash and chain ID
    in proofs throughout the activation. See [fork scheduling](../../DEPLOY.md#fork-schedule).
-4. Between the two heights, confirm validators can enroll and their records
-   survive restart. At enforcement verify that legacy approval is rejected and
-   signed approval and revocation update the membership approval correctly.
+4. Before enforcement, confirm that the current operators who need admission
+   access have enrolled and their records survive restart. At enforcement,
+   verify that legacy approval is rejected and signed approval and revocation
+   update the membership approval correctly.
 
 Keep production heights unset pending review, rehearsal evidence and sign-off.
 Other validator actions, consensus signatures, payments and native modules use
