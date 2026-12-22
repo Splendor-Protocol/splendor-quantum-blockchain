@@ -812,17 +812,18 @@ Type=simple
 User=sqc
 Group=sqc
 WorkingDirectory=/opt/sqc
-Environment="SQC_WALLET_PASS=YOUR_PASSWORD_HERE"
-# Must match the token on every full node this validator pushes blocks to.
-Environment="SQC_RPC_AUTH_TOKEN=YOUR_SHARED_WRITE_PLANE_TOKEN"
 ExecStart=/opt/sqc/sqc-node \
     --data-dir /var/sqc/data \
     --rpc-addr 127.0.0.1:8080 \
     --genesis /var/sqc/genesis.json \
     --validator \
     --wallet /var/sqc/validator.sqwallet \
+    --wallet-pass-file /var/sqc/wallet.pass \
+    --rpc-auth-token-file /var/sqc/rpc-auth-token \
     --block-interval 2 \
     --log-level info
+# On systemd 247+, LoadCredential can supply the same files as the
+# wallet-pass and rpc-auth-token credentials instead of these paths.
 Restart=always
 RestartSec=5
 StandardOutput=journal
@@ -1070,16 +1071,20 @@ The node enforces two of these rules rather than trusting the operator:
 # Restrict wallet file permissions (validator only) — enforced at startup
 chmod 600 /var/sqc/validator.sqwallet
 
-# Never store the password in config files — use environment variable
-# Add to /etc/environment or use a secrets manager
-echo 'SQC_WALLET_PASS=your-password' | sudo tee -a /etc/environment
+# Keep the password and the write-plane token in owner-only files.
+# Do not put either value in the systemd unit, /etc/environment, or process arguments.
+chmod 600 /var/sqc/wallet.pass /var/sqc/rpc-auth-token
+./sqc-node --wallet /var/sqc/validator.sqwallet --wallet-pass-file /var/sqc/wallet.pass \
+  --rpc-auth-token-file /var/sqc/rpc-auth-token
 
-# Or read it from an owner-only file
-chmod 600 /var/sqc/wallet.pass
-./sqc-node --wallet /var/sqc/validator.sqwallet --wallet-pass-file /var/sqc/wallet.pass
+# Existing units that still set SQC_WALLET_PASS or SQC_RPC_AUTH_TOKEN should
+# remove those Environment lines. If the unit was readable by other local
+# users, rotate the wallet password and the shared write-plane token, then
+# update every peer that shares the token.
 
-# Or use systemd credentials (systemd 250+)
-sudo systemd-creds encrypt --name=sqc-wallet-pass - /etc/systemd/system/sqc-validator.service.d/wallet-creds.conf
+# Or use systemd credentials (systemd 247+). The node reads the credentials
+# named wallet-pass and rpc-auth-token from CREDENTIALS_DIRECTORY.
+sudo systemd-creds encrypt --name=wallet-pass - /etc/credstore.encrypted/wallet-pass
 ```
 
 Avoid `--wallet-pass`: command-line arguments are readable by every local user

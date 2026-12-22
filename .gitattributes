@@ -3,3 +3,4 @@
 go.mod text eol=lf
 go.sum text eol=lf
 *.sh   text eol=lf
+sqc    text eol=lf

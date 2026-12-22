@@ -11,6 +11,7 @@ import {
   Connection,
 } from '../index.js';
 import * as connectMod from '../connect.js';
+import { getNetwork } from '../networks.js';
 import { SplendorPQBridge } from '../splendor-wallet.js';
 
 const GOLDEN_SEED = '01'.repeat(32);
@@ -38,6 +39,21 @@ describe('Phase 1 — canonical Wallet API', () => {
     const c = createPublicClient({ network: 'local' });
     expect(c.chainId).toBeTruthy();
     expect(typeof c.getBalance).toBe('function');
+  });
+
+  it.each(['mainnet', 'testnet', 'devnet'] as const)(
+    'createPublicClient preserves the published genesis pin for %s',
+    (network) => {
+      const pin = getNetwork(network)?.genesisHash;
+      expect(pin).toMatch(/^[0-9a-f]{64}$/);
+      expect(createPublicClient({ network }).toRpcOptions().genesisHash).toBe(pin);
+    },
+  );
+
+  it('createPublicClient supports local networks with or without an explicit pin', () => {
+    const pin = 'ab'.repeat(32);
+    expect(createPublicClient({ network: 'local' }).toRpcOptions().genesisHash).toBe('');
+    expect(createPublicClient({ network: 'local', genesisHash: pin }).toRpcOptions().genesisHash).toBe(pin);
   });
 
   it('createPublicClient does not allocate a Wallet', () => {

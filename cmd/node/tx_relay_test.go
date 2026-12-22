@@ -341,6 +341,9 @@ func newSealingNode(t *testing.T, sdb *state.StateDB) *sealingNode {
 func TestForwardedTransactionKeepsReceiptAndNonceAcrossASignerRestart(t *testing.T) {
 	peer := newRelayPeer(t)
 	client := newRelayNode(t, peer.url)
+	// The test advances relay ticks manually. Let the initial push finish so
+	// the sender can discard a rejected transport key before the first retry.
+	client.relay.send = func(tx []byte) { client.relay.push([][]byte{tx}) }
 	follower := newSealingNode(t, client.sdb)
 
 	sdb, err := state.NewStateDB(t.TempDir())
@@ -399,7 +402,11 @@ func TestForwardedTransactionKeepsReceiptAndNonceAcrossASignerRestart(t *testing
 	signerPool = mempool.New(1000, sdb) // pending transactions live in memory
 	peer.start()
 	client.mustSubmit(1, 1)
-	<-peer.refused
+	select {
+	case <-peer.refused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the restarted signer never rejected the push with the old transport key")
+	}
 	if err := client.submit(1, 2); err == nil {
 		t.Fatal("the follower took a second transaction for a pending nonce")
 	}

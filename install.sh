@@ -74,6 +74,19 @@ if [ "$IS_VALIDATOR" = false ] && [ "$IS_RPC" = false ]; then
   exit 1
 fi
 
+if [ "$IS_RPC" = true ]; then
+  [ "$IS_VALIDATOR" = false ] || err "choose either --validator or --rpc"
+  for path in /etc/systemd/system/sqc-validator.service /var/sqc/validator.sqwallet \
+    /var/sqc/wallet.pass /var/sqc/rpc-auth-token /var/sqc/data/vote-journal.json*; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      err "validator files found at $path; use a separate RPC host or move the signer to a separate layout before installing"
+    fi
+  done
+  for path in /var/sqc /var/sqc/data /var/sqc/genesis.json; do
+    [ ! -L "$path" ] || err "RPC setup requires a local path, not a symlink: $path"
+  done
+fi
+
 # ── Step 1: Install system dependencies ────────────────────────────────────────
 log "Installing system dependencies..."
 apt-get update -qq
@@ -91,6 +104,37 @@ generate_token() {
   else
     head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
   fi
+}
+
+# write_secret_file creates an owner-only file before any secret is written.
+# The unit file itself stays free of passwords and tokens.
+write_secret_file() {
+  local path="$1"
+  local value="$2"
+  local tmp
+  umask 077
+  tmp="$(mktemp "${path}.XXXXXX")"
+  chmod 600 "$tmp"
+  printf '%s\n' "$value" > "$tmp"
+  mv -f "$tmp" "$path"
+  chmod 600 "$path"
+}
+
+prompt_wallet_password() {
+  local first second
+  if [ ! -t 0 ]; then
+    err "wallet password must be entered on a terminal and stored in /var/sqc/wallet.pass" >&2
+  fi
+  echo -e "${ORANGE}Enter a strong password for your validator wallet.${NC}" >&2
+  echo -e "${ORANGE}It is stored only in /var/sqc/wallet.pass (mode 0600).${NC}" >&2
+  IFS= read -r -s -p "Wallet password: " first || err "could not read the wallet password" >&2
+  echo "" >&2
+  IFS= read -r -s -p "Confirm wallet password: " second || err "could not read the wallet password confirmation" >&2
+  echo "" >&2
+  if [ -z "$first" ] || [ "$first" != "$second" ]; then
+    err "wallet passwords were empty or did not match" >&2
+  fi
+  printf '%s' "$first"
 }
 
 # Native supply is 26 billion SPLD, minted once, to exactly one genesis
@@ -227,8 +271,9 @@ go mod download
 log "Dependencies downloaded ✓"
 
 log "Building sqc-node..."
+BUILD_COMMIT=$(git rev-parse HEAD)
 CGO_ENABLED=1 GO111MODULE=on go build \
-  -ldflags="-s -w -X main.version=1.0.0" \
+  -ldflags="-s -w -X github.com/splendor-protocol/splendor-quantum-blockchain/core/buildinfo.Commit=$BUILD_COMMIT" \
   -o sqc-node ./cmd/node
 log "sqc-node built ✓"
 
@@ -256,17 +301,25 @@ log "Data directory: /var/sqc/data"
 setup_validator() {
   log "=== VALIDATOR SETUP ==="
 
-  # Generate wallet if not exists
+  # Generate wallet if not exists. The passphrase lives in an owner-only file
+  # and is never written into the systemd unit.
+  local wallet_password=""
+  if [ -f /var/sqc/wallet.pass ]; then
+    wallet_password=$(< /var/sqc/wallet.pass)
+  fi
+  if [[ -z "${wallet_password//[$'\r\n']/}" ]]; then
+    wallet_password=$(prompt_wallet_password) || return 1
+    write_secret_file /var/sqc/wallet.pass "$wallet_password"
+  else
+    chmod 600 /var/sqc/wallet.pass
+  fi
   if [ ! -f /var/sqc/validator.sqwallet ]; then
     log "Generating new ML-DSA-65 validator keypair..."
-    echo ""
-    echo -e "${ORANGE}Enter a strong password for your validator wallet.${NC}"
-    echo -e "${ORANGE}Save it securely — it is never stored on disk.${NC}"
-    echo ""
-    ./sqc-wallet generate --out /var/sqc/validator.sqwallet
+    ./sqc-wallet generate --out /var/sqc/validator.sqwallet --pass-file /var/sqc/wallet.pass
     chmod 600 /var/sqc/validator.sqwallet
   else
     warn "Wallet already exists at /var/sqc/validator.sqwallet — skipping generation"
+    warn "If this wallet was created earlier, /var/sqc/wallet.pass must contain its current password."
   fi
 
   echo ""
@@ -367,9 +420,17 @@ print(f'  total_supply:      {g[\"total_supply\"]}')
   # and a generated token. Put a TLS reverse proxy in front to expose it, or set
   # SQC_BIND_ADDR deliberately.
   SQC_BIND_ADDR="${SQC_BIND_ADDR:-127.0.0.1:8080}"
-  SQC_RPC_TOKEN="$(generate_token)"
-  printf '%s\n' "$SQC_RPC_TOKEN" > /var/sqc/rpc-auth-token
-  chmod 600 /var/sqc/rpc-auth-token
+  local rpc_token=""
+  if [ -f /var/sqc/rpc-auth-token ]; then
+    rpc_token=$(< /var/sqc/rpc-auth-token)
+  fi
+  if [[ -z "${rpc_token//[[:space:]]/}" ]]; then
+    rpc_token=$(generate_token) || err "could not generate an RPC auth token"
+    [[ "$rpc_token" =~ ^[0-9a-fA-F]{64}$ ]] || err "RPC auth token generator did not return 64 hex characters"
+    write_secret_file /var/sqc/rpc-auth-token "$rpc_token"
+  else
+    chmod 600 /var/sqc/rpc-auth-token
+  fi
   GENESIS_DOC_HASH="$($SQC_DIR/sqc-node genesis-hash /var/sqc/genesis.json 2>/dev/null || true)"
   if [ -z "$GENESIS_DOC_HASH" ]; then
     err "could not compute the genesis document hash from /var/sqc/genesis.json"
@@ -388,13 +449,13 @@ Wants=network-online.target
 Type=simple
 User=root
 WorkingDirectory=$SQC_DIR
-Environment="SQC_WALLET_PASS=REPLACE_WITH_YOUR_PASSWORD"
-Environment="SQC_RPC_AUTH_TOKEN=$SQC_RPC_TOKEN"
 ExecStart=$SQC_DIR/sqc-node \\
     --data-dir /var/sqc/data \\
     --rpc-addr $SQC_BIND_ADDR \\
     --validator \\
     --wallet /var/sqc/validator.sqwallet \\
+    --wallet-pass-file /var/sqc/wallet.pass \\
+    --rpc-auth-token-file /var/sqc/rpc-auth-token \\
     --genesis /var/sqc/genesis.json \\
     --genesis-doc-hash $GENESIS_DOC_HASH \\
     --block-interval 2 \\
@@ -419,11 +480,14 @@ StandardError=journal
 WantedBy=multi-user.target
 EOF
 
+  chmod 644 /etc/systemd/system/sqc-validator.service
   log "Systemd service created: /etc/systemd/system/sqc-validator.service"
   echo ""
-  echo -e "${RED}NEXT STEP: Edit the service file to set your wallet password:${NC}"
-  echo "  nano /etc/systemd/system/sqc-validator.service"
-  echo "  (change REPLACE_WITH_YOUR_PASSWORD to your actual password)"
+  echo "Wallet password: /var/sqc/wallet.pass (mode 0600)"
+  echo "Write-plane token: /var/sqc/rpc-auth-token (mode 0600)"
+  echo "Neither secret is stored in the unit file."
+  echo "Existing units that still contain SQC_WALLET_PASS or SQC_RPC_AUTH_TOKEN"
+  echo "should drop those Environment lines and rotate any secret that was readable."
   echo ""
   echo "Then start the validator:"
   echo "  systemctl daemon-reload"
@@ -433,7 +497,7 @@ EOF
 }
 
 # ── Step 7: RPC node setup ─────────────────────────────────────────────────────
-setup_rpc() {
+setup_rpc() (
   log "=== RPC NODE SETUP ==="
   echo ""
   echo -e "${ORANGE}The RPC node does NOT generate its own genesis.json.${NC}"
@@ -441,22 +505,23 @@ setup_rpc() {
   echo -e "${ORANGE}You need: the validator's public IP and its RPC port (default: 8080).${NC}"
   echo ""
 
+  if ! id sqc >/dev/null 2>&1; then
+    useradd --system --home /var/sqc --shell /usr/sbin/nologin sqc
+  fi
+  # The RPC user may traverse the directory for the genesis document but
+  # may only write inside its chain data directory.
+  install -d -o root -g sqc -m 750 /var/sqc
+
   # Prompt for validator URL
   echo -e "${ORANGE}Enter the validator node's RPC URL (e.g. http://1.2.3.4:8080):${NC}"
   read -r VALIDATOR_URL
   VALIDATOR_URL=${VALIDATOR_URL:-"http://VALIDATOR_IP:8080"}
 
-  # Optionally copy genesis.json from validator (for config reference, not required)
+  # An installed genesis is kept unless the operator supplies a replacement.
   echo ""
-  echo -e "${ORANGE}[OPTIONAL] Paste the genesis.json content from your validator server.${NC}"
-  echo -e "${ORANGE}Press ENTER to skip (the RPC node will sync it automatically):${NC}"
-  read -r SKIP_GENESIS
-  if [ -z "$SKIP_GENESIS" ]; then
-    log "Skipping genesis.json — will sync from validator peer automatically."
-  else
-    echo "$SKIP_GENESIS" > /var/sqc/genesis.json
-    log "genesis.json saved to /var/sqc/genesis.json"
-  fi
+  echo -e "${ORANGE}[OPTIONAL] Paste the genesis.json content from your validator server on one line.${NC}"
+  echo -e "${ORANGE}Press ENTER to keep the installed genesis or download it if absent:${NC}"
+  IFS= read -r supplied_genesis
 
   # An RPC node has to authenticate two things it cannot see: which chain this is,
   # and which peer it is talking to. Fetch the peer's identity now and pin it --
@@ -474,23 +539,26 @@ setup_rpc() {
   fi
   log "peer identity pinned: ${PEER_PIN:0:16}..."
 
-  # Auto-fetch genesis.json from the validator if not already present.
-  if [ ! -f /var/sqc/genesis.json ]; then
-    log "Fetching genesis.json from validator peer..."
-    curl -fsSL --max-time 15 "$VALIDATOR_URL/genesis" -o /var/sqc/genesis.json 2>/dev/null || true
-    if [ ! -s /var/sqc/genesis.json ]; then
-      err "could not fetch genesis.json from $VALIDATOR_URL/genesis and no local copy exists"
-      echo "  Try: curl -s $VALIDATOR_URL/genesis > /var/sqc/genesis.json" >&2
-      exit 1
+  # Stage new content in the final directory so only a validated document is
+  # installed. A failed transfer or paste leaves an existing genesis intact.
+  genesis_file=/var/sqc/genesis.json
+  genesis_candidate=""
+  trap 'if [ -n "$genesis_candidate" ]; then rm -f -- "$genesis_candidate"; fi' EXIT
+  if [ -n "$supplied_genesis" ] || [ ! -f "$genesis_file" ]; then
+    genesis_candidate=$(mktemp /var/sqc/.genesis.XXXXXX)
+    if [ -n "$supplied_genesis" ]; then
+      printf '%s\n' "$supplied_genesis" > "$genesis_candidate"
+    else
+      log "Fetching genesis.json from validator peer..."
+      curl -fsSL --max-time 15 "$VALIDATOR_URL/genesis" -o "$genesis_candidate" ||
+        err "could not fetch genesis.json from $VALIDATOR_URL/genesis and no local copy exists"
     fi
-    log "genesis.json downloaded from validator"
+    genesis_file=$genesis_candidate
   fi
 
-  GENESIS_DOC_HASH="$($SQC_DIR/sqc-node genesis-hash /var/sqc/genesis.json 2>/dev/null || true)"
-  if [ -z "$GENESIS_DOC_HASH" ]; then
-    err "could not compute the genesis document hash from /var/sqc/genesis.json"
-    exit 1
-  fi
+  GENESIS_DOC_HASH="$("$SQC_DIR/sqc-node" genesis-hash "$genesis_file")" ||
+    err "could not validate the genesis document"
+  [ -n "$GENESIS_DOC_HASH" ] || err "could not compute the genesis document hash"
   log "genesis document pinned: $GENESIS_DOC_HASH"
 
   # A full node authenticates every block against the validator's ML-DSA-65 key.
@@ -498,19 +566,25 @@ setup_rpc() {
   # Without --validator-pubkey-hex (or --genesis-hash to bootstrap it from block 0)
   # the node starts, stays up, and never syncs -- "this node cannot authenticate
   # any block". The key is already in the genesis document, so read it from there.
-  VALIDATOR_PK="$(python3 -c "
+  VALIDATOR_PK="$(python3 -c '
 import json, sys
-try:
-    print(json.load(open('/var/sqc/genesis.json')).get('validator_pubkey_hex', ''))
-except Exception:
-    pass
-" 2>/dev/null)"
-  if [ -z "$VALIDATOR_PK" ]; then
-    err "no validator_pubkey_hex in /var/sqc/genesis.json"
-    echo "  Without it this node cannot authenticate blocks and would never sync." >&2
-    exit 1
+with open(sys.argv[1]) as genesis:
+    print(json.load(genesis).get("validator_pubkey_hex") or "")
+' "$genesis_file")" || err "could not read validator_pubkey_hex from the genesis document"
+  [ -n "$VALIDATOR_PK" ] || err "no validator_pubkey_hex in the genesis document"
+  chown root:sqc "$genesis_file"
+  chmod 640 "$genesis_file"
+  if [ -n "$genesis_candidate" ]; then
+    mv -fT -- "$genesis_candidate" /var/sqc/genesis.json
+    genesis_candidate=""
+    log "genesis.json installed at /var/sqc/genesis.json"
   fi
   log "validator key pinned: ${VALIDATOR_PK:0:16}..."
+
+  install -d -m 755 /opt/sqc
+  install -m 755 "$SQC_DIR/sqc-node" /opt/sqc/sqc-node
+  chown -hR sqc:sqc /var/sqc/data
+  chmod 750 /var/sqc/data
 
   cat > /etc/systemd/system/sqc-rpc.service << EOF
 [Unit]
@@ -520,9 +594,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=$SQC_DIR
-ExecStart=$SQC_DIR/sqc-node \\
+User=sqc
+Group=sqc
+WorkingDirectory=/opt/sqc
+ExecStart=/opt/sqc/sqc-node \\
     --data-dir /var/sqc/data \\
     --rpc-addr $SQC_BIND_ADDR \\
     --peer $VALIDATOR_URL \\
@@ -537,10 +612,8 @@ RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-# read-only (not 'true') because the binary lives under /root; 'true' would
-# make /root inaccessible and produce a 203/EXEC failure at startup.
-ProtectHome=read-only
-ReadWritePaths=/var/sqc
+ProtectHome=true
+ReadWritePaths=/var/sqc/data
 ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
@@ -552,11 +625,14 @@ StandardError=journal
 WantedBy=multi-user.target
 EOF
 
+  chmod 644 /etc/systemd/system/sqc-rpc.service
   log "Systemd service created: /etc/systemd/system/sqc-rpc.service"
+  echo "Existing RPC installs: restart sqc-rpc after reloading the unit below."
   echo ""
   echo -e "${GREEN}Summary for RPC node:${NC}"
   echo "  • No .sqwallet needed (RPC nodes don't sign blocks)"
-  echo "  • No genesis.json needed (syncs from validator automatically)"
+  echo "  • genesis.json is required at /var/sqc/genesis.json (fetched from the validator when absent)"
+  echo "  • The service runs as the dedicated sqc user"
   echo "  • Validator peer: $VALIDATOR_URL"
   echo ""
   echo "Start the RPC node:"
@@ -568,7 +644,7 @@ EOF
   echo "Verify sync after starting:"
   echo "  curl http://localhost:8080/sync"
   echo "  # {\"is_syncing\":false,\"local_height\":N,\"best_height\":N,\"peer_count\":1}"
-}
+)
 
 # ── Step 8: Firewall ───────────────────────────────────────────────────────────
 setup_firewall() {
