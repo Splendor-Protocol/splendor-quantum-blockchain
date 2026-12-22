@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -49,6 +50,46 @@ type authPolicyReport struct {
 type authPolicyEndpointReport struct {
 	Node string `json:"node"`
 	authPolicyReport
+}
+
+// An observation must come from the named endpoint. Following a redirect
+// could count the same RPC twice in a multi-node check.
+var authPolicyStatusClient = &http.Client{
+	Timeout: httpClient.Timeout,
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+func readAuthPolicyJSON(endpoint string, out any) error {
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Cache-Control", "no-cache")
+	resp, err := authPolicyStatusClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET %s: %s", endpoint, resp.Status)
+	}
+	// Status and individual policy records are small. Refuse oversized or
+	// truncated replies instead of interpreting them as observations.
+	const maxBody = 256 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil {
+		return err
+	}
+	if len(body) > maxBody {
+		return fmt.Errorf("GET %s: response exceeds %d bytes", endpoint, maxBody)
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("decode %s: %w", endpoint, err)
+	}
+	return nil
 }
 
 func cmdAuthPolicyStatus(args []string, out io.Writer) error {
@@ -147,7 +188,7 @@ func cmdAuthPolicyStatus(args []string, out io.Writer) error {
 func collectAuthPolicyReport(baseURL, chainID, genesis string) (authPolicyReport, error) {
 	readStatus := func() (authPolicyNodeStatus, error) {
 		var status authPolicyNodeStatus
-		if err := getJSON(baseURL+"/status", &status); err != nil {
+		if err := readAuthPolicyJSON(baseURL+"/status", &status); err != nil {
 			return status, err
 		}
 		if status.ChainID != chainID || !strings.EqualFold(status.GenesisHash, genesis) {
@@ -168,7 +209,7 @@ func collectAuthPolicyReport(baseURL, chainID, genesis string) (authPolicyReport
 			Value *string `json:"value"`
 		}
 		path := "/contract/" + contract.String() + "/storage/" + hex.EncodeToString(slot[:])
-		if err := getJSON(baseURL+path, &response); err != nil {
+		if err := readAuthPolicyJSON(baseURL+path, &response); err != nil {
 			return nil, err
 		}
 		if response.Value == nil {
@@ -193,6 +234,10 @@ func collectAuthPolicyReport(baseURL, chainID, genesis string) (authPolicyReport
 		}
 		result := authPolicyVoterStatus{Address: address.String(), Enrolled: record != nil}
 		if record != nil {
+			primary, err := qcrypto.PublicKeyFromBytes(record.MLDSAKey)
+			if err != nil || qcrypto.DeriveAddress(primary) != address {
+				return authPolicyReport{}, fmt.Errorf("enrollment primary key does not match voter %s", address)
+			}
 			result.PolicyID, result.Epoch, result.SLHPubKey = record.PolicyID, record.Epoch, record.SLHKey
 		}
 		voters = append(voters, result)

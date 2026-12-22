@@ -185,6 +185,10 @@ reports the fork schedule, the head certificate, the height range covered,
 and each voter's enrollment status. Retry if the voting set or schedule
 changes during the check.
 
+Use an RPC you trust. The command queries the exact endpoint you supply and
+rejects redirects. It checks that each reported enrollment's primary key
+derives the voter's address before reporting the secondary key and epoch.
+
 After an enrollment receipt confirms success, compare the voter's
 `slh_pubkey` with the operator's independently confirmed secondary public
 key. Use that public key and the reported epoch when signing. Repeat the

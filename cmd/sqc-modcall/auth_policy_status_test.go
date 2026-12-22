@@ -20,10 +20,12 @@ import (
 func TestAuthPolicyStatus(t *testing.T) {
 	const chainID = "auth-policy-test"
 	genesis := strings.Repeat("01", 32)
-	enrolled, unenrolled := qcrypto.Address{1}, qcrypto.Address{2}
+	primary, _ := qcrypto.KeypairFromSeed([qcrypto.SeedSize]byte{1})
+	secondPrimary, _ := qcrypto.KeypairFromSeed([qcrypto.SeedSize]byte{2})
+	enrolled, unenrolled := qcrypto.DeriveAddress(primary), qcrypto.DeriveAddress(secondPrimary)
 	record := types.AuthPolicyRecord{
 		Version: 1, PolicyID: types.AuthPolicyID, Epoch: 1,
-		MLDSAKey: make([]byte, qcrypto.PublicKeySize),
+		MLDSAKey: primary.Bytes(),
 		SLHKey:   bytes.Repeat([]byte{3}, qcrypto.SLHPublicKeySize),
 	}
 	var storagePrefix, enrolledValue string
@@ -37,6 +39,12 @@ func TestAuthPolicyStatus(t *testing.T) {
 	}
 	enrolledPath := storagePrefix + hex.EncodeToString(enrolled[:])
 	unenrolledPath := storagePrefix + hex.EncodeToString(unenrolled[:])
+	wrongRecord := record
+	wrongRecord.MLDSAKey = secondPrimary.Bytes()
+	wrongBytes, err := json.Marshal(wrongRecord)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for _, tc := range []struct {
 		name, wantError string
@@ -116,6 +124,10 @@ func TestAuthPolicyStatus(t *testing.T) {
 		},
 		{name: "missing storage field", wantError: "missing its value", storageValue: map[string]string{}},
 		{name: "bad record", wantError: "decode enrollment", storageValue: map[string]string{"value": "abcd"}},
+		{
+			name: "primary key does not match voter", wantError: "primary key does not match voter",
+			storageValue: map[string]string{"value": hex.EncodeToString(wrongBytes)},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
@@ -205,7 +217,8 @@ func TestAuthPolicyStatus(t *testing.T) {
 func TestAuthPolicyStatusAcrossNodes(t *testing.T) {
 	const chainID = "auth-policy-test"
 	genesis := strings.Repeat("01", 32)
-	voter := qcrypto.Address{1}
+	primary, _ := qcrypto.KeypairFromSeed([qcrypto.SeedSize]byte{1})
+	voter := qcrypto.DeriveAddress(primary)
 	size := 1
 	start := authPolicyNodeStatus{
 		ChainID: chainID, GenesisHash: genesis, Height: 20,
@@ -220,7 +233,7 @@ func TestAuthPolicyStatusAcrossNodes(t *testing.T) {
 		return nil
 	}, voter, &types.AuthPolicyRecord{
 		Version: 1, PolicyID: types.AuthPolicyID, Epoch: 1,
-		MLDSAKey: make([]byte, qcrypto.PublicKeySize), SLHKey: make([]byte, qcrypto.SLHPublicKeySize),
+		MLDSAKey: primary.Bytes(), SLHKey: make([]byte, qcrypto.SLHPublicKeySize),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -327,6 +340,43 @@ func TestAuthPolicyStatusAcrossNodes(t *testing.T) {
 		}, &out)
 		if err == nil || !strings.Contains(err.Error(), "more than once") || out.Len() != 0 {
 			t.Fatalf("duplicate endpoint error = %v, output = %q", err, &out)
+		}
+	})
+}
+
+func TestAuthPolicyStatusHTTP(t *testing.T) {
+	t.Run("redirect is not followed", func(t *testing.T) {
+		destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("unexpected request at redirect destination: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		t.Cleanup(destination.Close)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Cache-Control"); got != "no-cache" {
+				t.Errorf("Cache-Control = %q", got)
+			}
+			http.Redirect(w, r, destination.URL+"/status", http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(server.Close)
+		var result map[string]any
+		if err := readAuthPolicyJSON(server.URL+"/status", &result); err == nil || !strings.Contains(err.Error(), "307") {
+			t.Fatalf("redirect error = %v, want HTTP 307", err)
+		}
+	})
+
+	t.Run("oversized JSON is refused", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if err := json.NewEncoder(w).Encode(map[string]string{"value": strings.Repeat("a", 256<<10)}); err != nil {
+				t.Error(err)
+			}
+		}))
+		t.Cleanup(server.Close)
+		var result map[string]any
+		if err := readAuthPolicyJSON(server.URL+"/status", &result); err == nil || !strings.Contains(err.Error(), "response exceeds") {
+			t.Fatalf("oversized response error = %v", err)
+		}
+		if result != nil {
+			t.Fatal("oversized response was decoded")
 		}
 	})
 }
