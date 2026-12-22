@@ -42,8 +42,54 @@ func TestAuthPolicyStatus(t *testing.T) {
 		name, wantError string
 		changeStatus    func(status *authPolicyNodeStatus, second bool)
 		storageValue    map[string]string
+		flags           []string
+		wantReport      bool
 	}{
 		{name: "mixed enrollment"},
+		{
+			name:  "required operator and agreed schedule",
+			flags: []string{"--require-enrolled", enrolled.String(), "--require-quorum", "--expect-admission-height", "40"},
+			changeStatus: func(s *authPolicyNodeStatus, _ bool) {
+				s.Forks[forks.AuthPolicyAdmissionV1] = 40
+			},
+		},
+		{
+			name: "required operator has not enrolled", wantError: "has no enrolled policy", wantReport: true,
+			flags: []string{"--require-enrolled", enrolled.String(), "--require-enrolled", unenrolled.String()},
+		},
+		{
+			name: "required operator is not a voter", wantError: "outside the current voting set", wantReport: true,
+			flags: []string{"--require-enrolled", (qcrypto.Address{3}).String()},
+		},
+		{
+			name: "expected schedule is missing", wantError: "is unscheduled", wantReport: true,
+			flags: []string{"--expect-admission-height", "40"},
+		},
+		{
+			name: "expected schedule disagrees", wantError: "scheduled at 41, expected 40", wantReport: true,
+			flags: []string{"--expect-admission-height", "40"},
+			changeStatus: func(s *authPolicyNodeStatus, _ bool) {
+				s.Forks[forks.AuthPolicyAdmissionV1] = 41
+			},
+		},
+		{
+			name: "missing head quorum", wantError: "does not establish quorum", wantReport: true,
+			flags: []string{"--require-quorum"},
+			changeStatus: func(s *authPolicyNodeStatus, _ bool) {
+				s.HeadQCVotes = 1
+			},
+		},
+		{
+			name: "certificate absent", wantError: "does not establish quorum", wantReport: true,
+			flags: []string{"--require-quorum"},
+			changeStatus: func(s *authPolicyNodeStatus, _ bool) {
+				s.HeadQCValid = false
+			},
+		},
+		{
+			name: "zero expected height", wantError: "expected a positive block height",
+			flags: []string{"--expect-admission-height", "0"},
+		},
 		{
 			name: "wrong genesis", wantError: "chain identity mismatch",
 			changeStatus: func(s *authPolicyNodeStatus, _ bool) { s.GenesisHash = strings.Repeat("02", 32) },
@@ -86,7 +132,8 @@ func TestAuthPolicyStatus(t *testing.T) {
 					status := authPolicyNodeStatus{
 						ChainID: chainID, GenesisHash: genesis, Height: 20 + statusCalls,
 						VotingSet: []string{enrolled.String(), unenrolled.String()}, ValidatorSetSize: &size,
-						Forks: forks.Schedule{forks.AuthPolicyEnrollV1: 10},
+						Forks:       forks.Schedule{forks.AuthPolicyEnrollV1: 10},
+						HeadQCValid: true, HeadQCVotes: 2, HeadQuorum: 2,
 					}
 					if tc.changeStatus != nil {
 						tc.changeStatus(&status, statusCalls > 0)
@@ -109,15 +156,18 @@ func TestAuthPolicyStatus(t *testing.T) {
 				}
 			}))
 			var out bytes.Buffer
-			reportErr := cmdAuthPolicyStatus([]string{
+			reportErr := cmdAuthPolicyStatus(append([]string{
 				"--node", server.URL, "--chain-id", chainID, "--genesis-hash", genesis,
-			}, &out)
+			}, tc.flags...), &out)
 			server.Close()
 			mu.Lock()
 			defer mu.Unlock()
 			if tc.wantError != "" {
-				if reportErr == nil || !strings.Contains(reportErr.Error(), tc.wantError) || out.Len() != 0 {
-					t.Fatalf("status error = %v, output = %q, want %q with no output", reportErr, &out, tc.wantError)
+				if reportErr == nil || !strings.Contains(reportErr.Error(), tc.wantError) {
+					t.Fatalf("status error = %v, want %q", reportErr, tc.wantError)
+				}
+				if tc.wantReport && !json.Valid(out.Bytes()) || !tc.wantReport && out.Len() != 0 {
+					t.Fatalf("unexpected output %q for wantReport=%t", &out, tc.wantReport)
 				}
 				if tc.name == "wrong genesis" && !slices.Equal(requests, []string{"GET /status"}) {
 					t.Fatalf("wrong chain contacted beyond status: %v", requests)

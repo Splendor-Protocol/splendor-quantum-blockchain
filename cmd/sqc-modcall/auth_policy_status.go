@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/authpolicy"
@@ -43,6 +44,28 @@ func cmdAuthPolicyStatus(args []string, out io.Writer) error {
 	node := fs.String("node", "", "RPC base URL to check")
 	chainID := fs.String("chain-id", "", "expected chain ID")
 	genesis := fs.String("genesis-hash", "", "expected block-0 hash as 64 hex characters")
+	requireQuorum := fs.Bool("require-quorum", false, "require a valid head certificate meeting quorum")
+	var requiredOperators []string
+	fs.Func("require-enrolled", "require enrollment for a current voter (repeatable SQ address)", func(value string) error {
+		address, err := qcrypto.AddressFromString(value)
+		if err != nil || address.IsZero() {
+			return errors.New("expected a nonzero SQ address")
+		}
+		canonical := address.String()
+		if !slices.Contains(requiredOperators, canonical) {
+			requiredOperators = append(requiredOperators, canonical)
+		}
+		return nil
+	})
+	var expectedHeight uint64
+	fs.Func("expect-admission-height", "require this scheduled two-key admission height", func(value string) error {
+		height, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || height == 0 {
+			return errors.New("expected a positive block height")
+		}
+		expectedHeight = height
+		return nil
+	})
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -132,5 +155,31 @@ func cmdAuthPolicyStatus(args []string, out io.Writer) error {
 	}{end, start.Height, voters}
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
-	return enc.Encode(report)
+	if err := enc.Encode(report); err != nil {
+		return err
+	}
+
+	var failures []error
+	for _, required := range requiredOperators {
+		i := slices.IndexFunc(voters, func(v authPolicyVoterStatus) bool { return v.Address == required })
+		switch {
+		case i < 0:
+			failures = append(failures, fmt.Errorf("%s is outside the current voting set", required))
+		case !voters[i].Enrolled:
+			failures = append(failures, fmt.Errorf("%s has no enrolled policy", required))
+		}
+	}
+	if expectedHeight != 0 {
+		switch actual := end.Forks[forks.AuthPolicyAdmissionV1]; {
+		case actual == 0:
+			failures = append(failures, fmt.Errorf("%s is unscheduled, expected height %d", forks.AuthPolicyAdmissionV1, expectedHeight))
+		case actual != expectedHeight:
+			failures = append(failures, fmt.Errorf("%s is scheduled at %d, expected %d", forks.AuthPolicyAdmissionV1, actual, expectedHeight))
+		}
+	}
+	if *requireQuorum && (!end.HeadQCValid || end.HeadQuorum < 1 || end.HeadQCVotes < end.HeadQuorum) {
+		failures = append(failures, fmt.Errorf("head certificate at height %d does not establish quorum (valid=%t, votes=%d, required=%d)",
+			end.Height, end.HeadQCValid, end.HeadQCVotes, end.HeadQuorum))
+	}
+	return errors.Join(failures...)
 }

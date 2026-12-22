@@ -190,6 +190,23 @@ After an enrollment receipt confirms success, compare the voter's
 key. Use that public key and the reported epoch when signing. Repeat the
 check after a controlled restart to verify persistence.
 
+For rollout automation, check the selected operators before scheduling and
+check the agreed height on each RPC endpoint after rolling out the schedule.
+The checks can be used together. Repeat `--require-enrolled` for each actual
+approver or revoker selected by the operators.
+
+```sh
+sqc-modcall auth-policy-status --node "$NODE" \
+  --chain-id "$CHAIN_ID" --genesis-hash "$BLOCK_ZERO_HASH" \
+  --require-enrolled "$OPERATOR" --require-quorum
+```
+
+After the schedule is rolled out, add
+`--expect-admission-height "$ADMISSION_HEIGHT"`. When a requested check
+fails, the command still writes the completed JSON report and exits
+unsuccessfully with diagnostics on stderr. A failed RPC read or a changed
+roster or schedule produces no report.
+
 ## Activation on an existing chain
 
 1. Deploy the binary and rehearse on devnet with an existing chain database.
