@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -39,9 +40,33 @@ type authPolicyVoterStatus struct {
 	SLHPubKey []byte `json:"slh_pubkey,omitempty"`
 }
 
+type authPolicyReport struct {
+	authPolicyNodeStatus
+	FromHeight uint64                  `json:"from_height"`
+	Voters     []authPolicyVoterStatus `json:"voters"`
+}
+
+type authPolicyEndpointReport struct {
+	Node string `json:"node"`
+	authPolicyReport
+}
+
 func cmdAuthPolicyStatus(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("auth-policy-status", flag.ContinueOnError)
-	node := fs.String("node", "", "RPC base URL to check")
+	var nodes []string
+	fs.Func("node", "RPC base URL to check (repeatable)", func(value string) error {
+		base, err := url.Parse(value)
+		if err != nil || base.Hostname() == "" || (base.Scheme != "https" && base.Scheme != "http") ||
+			base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
+			return errors.New("expected an HTTP or HTTPS base URL without credentials, a query or a fragment")
+		}
+		baseURL := strings.TrimRight(base.String(), "/")
+		if slices.Contains(nodes, baseURL) {
+			return errors.New("RPC base URL was specified more than once")
+		}
+		nodes = append(nodes, baseURL)
+		return nil
+	})
 	chainID := fs.String("chain-id", "", "expected chain ID")
 	genesis := fs.String("genesis-hash", "", "expected block-0 hash as 64 hex characters")
 	requireQuorum := fs.Bool("require-quorum", false, "require a valid head certificate meeting quorum")
@@ -72,10 +97,8 @@ func cmdAuthPolicyStatus(args []string, out io.Writer) error {
 		}
 		return err
 	}
-	base, err := url.Parse(*node)
-	if err != nil || base.Hostname() == "" || (base.Scheme != "https" && base.Scheme != "http") ||
-		base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" {
-		return errors.New("--node must be an HTTP or HTTPS base URL without credentials, a query or a fragment")
+	if len(nodes) == 0 {
+		return errors.New("specify at least one --node URL")
 	}
 	if fs.NArg() != 0 {
 		return errors.New("auth-policy-status takes flags only")
@@ -87,13 +110,47 @@ func cmdAuthPolicyStatus(args []string, out io.Writer) error {
 	if err != nil || len(expectedHash) != 32 || [32]byte(expectedHash) == ([32]byte{}) {
 		return errors.New("--genesis-hash must be a nonzero 32-byte hash encoded as 64 hex characters")
 	}
-	baseURL := strings.TrimRight(base.String(), "/")
+	var failures []error
+	reports := make([]authPolicyEndpointReport, 0, len(nodes))
+	for _, node := range nodes {
+		report, err := collectAuthPolicyReport(node, *chainID, *genesis)
+		if err != nil {
+			return fmt.Errorf("%s: %w", node, err)
+		}
+		reports = append(reports, authPolicyEndpointReport{Node: node, authPolicyReport: report})
+		if err := report.check(requiredOperators, expectedHeight, *requireQuorum); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", node, err))
+		}
+	}
+
+	reference := reports[0]
+	for _, report := range reports[1:] {
+		if err := report.compare(reference.authPolicyReport); err != nil {
+			failures = append(failures, fmt.Errorf("%s compared with %s: %w", report.Node, reference.Node, err))
+		}
+	}
+
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	if len(reports) == 1 {
+		if err := enc.Encode(reference.authPolicyReport); err != nil {
+			return err
+		}
+	} else if err := enc.Encode(struct {
+		Nodes []authPolicyEndpointReport `json:"nodes"`
+	}{reports}); err != nil {
+		return err
+	}
+	return errors.Join(failures...)
+}
+
+func collectAuthPolicyReport(baseURL, chainID, genesis string) (authPolicyReport, error) {
 	readStatus := func() (authPolicyNodeStatus, error) {
 		var status authPolicyNodeStatus
 		if err := getJSON(baseURL+"/status", &status); err != nil {
 			return status, err
 		}
-		if status.ChainID != *chainID || !strings.EqualFold(status.GenesisHash, *genesis) {
+		if status.ChainID != chainID || !strings.EqualFold(status.GenesisHash, genesis) {
 			return status, fmt.Errorf("RPC chain identity mismatch: got %q at genesis %q", status.ChainID, status.GenesisHash)
 		}
 		if len(status.VotingSet) == 0 || status.ValidatorSetSize == nil || *status.ValidatorSetSize != len(status.VotingSet) {
@@ -104,7 +161,7 @@ func cmdAuthPolicyStatus(args []string, out io.Writer) error {
 
 	start, err := readStatus()
 	if err != nil {
-		return err
+		return authPolicyReport{}, err
 	}
 	readStorage := func(contract qcrypto.Address, slot [32]byte) ([]byte, error) {
 		var response struct {
@@ -127,12 +184,12 @@ func cmdAuthPolicyStatus(args []string, out io.Writer) error {
 	for _, voter := range start.VotingSet {
 		address, err := qcrypto.AddressFromString(voter)
 		if err != nil || address.IsZero() || seen[address] {
-			return fmt.Errorf("invalid or repeated address %q in RPC voting set", voter)
+			return authPolicyReport{}, fmt.Errorf("invalid or repeated address %q in RPC voting set", voter)
 		}
 		seen[address] = true
 		record, err := authpolicy.Load(readStorage, address)
 		if err != nil {
-			return fmt.Errorf("read policy for %s: %w", address, err)
+			return authPolicyReport{}, fmt.Errorf("read policy for %s: %w", address, err)
 		}
 		result := authPolicyVoterStatus{Address: address.String(), Enrolled: record != nil}
 		if record != nil {
@@ -143,43 +200,55 @@ func cmdAuthPolicyStatus(args []string, out io.Writer) error {
 
 	end, err := readStatus()
 	if err != nil {
-		return err
+		return authPolicyReport{}, err
 	}
 	if end.Height < start.Height || !slices.Equal(start.VotingSet, end.VotingSet) || !maps.Equal(start.Forks, end.Forks) {
-		return errors.New("RPC height, voting set or fork schedule changed during the check; run it again")
+		return authPolicyReport{}, errors.New("RPC height, voting set or fork schedule changed during the check; run it again")
 	}
-	report := struct {
-		authPolicyNodeStatus
-		FromHeight uint64                  `json:"from_height"`
-		Voters     []authPolicyVoterStatus `json:"voters"`
-	}{end, start.Height, voters}
-	enc := json.NewEncoder(out)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(report); err != nil {
-		return err
-	}
+	return authPolicyReport{authPolicyNodeStatus: end, FromHeight: start.Height, Voters: voters}, nil
+}
 
+func (report authPolicyReport) check(requiredOperators []string, expectedHeight uint64, requireQuorum bool) error {
 	var failures []error
 	for _, required := range requiredOperators {
-		i := slices.IndexFunc(voters, func(v authPolicyVoterStatus) bool { return v.Address == required })
+		i := slices.IndexFunc(report.Voters, func(v authPolicyVoterStatus) bool { return v.Address == required })
 		switch {
 		case i < 0:
 			failures = append(failures, fmt.Errorf("%s is outside the current voting set", required))
-		case !voters[i].Enrolled:
+		case !report.Voters[i].Enrolled:
 			failures = append(failures, fmt.Errorf("%s has no enrolled policy", required))
 		}
 	}
 	if expectedHeight != 0 {
-		switch actual := end.Forks[forks.AuthPolicyAdmissionV1]; {
+		switch actual := report.Forks[forks.AuthPolicyAdmissionV1]; {
 		case actual == 0:
 			failures = append(failures, fmt.Errorf("%s is unscheduled, expected height %d", forks.AuthPolicyAdmissionV1, expectedHeight))
 		case actual != expectedHeight:
 			failures = append(failures, fmt.Errorf("%s is scheduled at %d, expected %d", forks.AuthPolicyAdmissionV1, actual, expectedHeight))
 		}
 	}
-	if *requireQuorum && (!end.HeadQCValid || end.HeadQuorum < 1 || end.HeadQCVotes < end.HeadQuorum) {
+	if requireQuorum && (!report.HeadQCValid || report.HeadQuorum < 1 || report.HeadQCVotes < report.HeadQuorum) {
 		failures = append(failures, fmt.Errorf("head certificate at height %d does not establish quorum (valid=%t, votes=%d, required=%d)",
-			end.Height, end.HeadQCValid, end.HeadQCVotes, end.HeadQuorum))
+			report.Height, report.HeadQCValid, report.HeadQCVotes, report.HeadQuorum))
 	}
 	return errors.Join(failures...)
+}
+
+func (report authPolicyReport) compare(reference authPolicyReport) error {
+	var differences []error
+	if !maps.Equal(report.Forks, reference.Forks) {
+		differences = append(differences, errors.New("fork schedules differ"))
+	}
+	if !slices.Equal(report.VotingSet, reference.VotingSet) {
+		differences = append(differences, errors.New("voting sets differ"))
+	} else {
+		for i, voter := range report.Voters {
+			other := reference.Voters[i]
+			if voter.Enrolled != other.Enrolled || voter.PolicyID != other.PolicyID || voter.Epoch != other.Epoch ||
+				!bytes.Equal(voter.SLHPubKey, other.SLHPubKey) {
+				differences = append(differences, fmt.Errorf("enrollment records differ for %s", voter.Address))
+			}
+		}
+	}
+	return errors.Join(differences...)
 }

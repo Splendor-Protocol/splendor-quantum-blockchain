@@ -201,3 +201,132 @@ func TestAuthPolicyStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthPolicyStatusAcrossNodes(t *testing.T) {
+	const chainID = "auth-policy-test"
+	genesis := strings.Repeat("01", 32)
+	voter := qcrypto.Address{1}
+	size := 1
+	start := authPolicyNodeStatus{
+		ChainID: chainID, GenesisHash: genesis, Height: 20,
+		VotingSet: []string{voter.String()}, ValidatorSetSize: &size,
+		Forks:       forks.Schedule{forks.AuthPolicyEnrollV1: 10, forks.AuthPolicyAdmissionV1: 40},
+		HeadQCValid: true, HeadQCVotes: 1, HeadQuorum: 1,
+	}
+	var storagePrefix, enrolledValue string
+	err := authpolicy.Store(func(contract qcrypto.Address, _ [32]byte, raw []byte) error {
+		storagePrefix = "/contract/" + contract.String() + "/storage/"
+		enrolledValue = hex.EncodeToString(raw)
+		return nil
+	}, voter, &types.AuthPolicyRecord{
+		Version: 1, PolicyID: types.AuthPolicyID, Epoch: 1,
+		MLDSAKey: make([]byte, qcrypto.PublicKeySize), SLHKey: make([]byte, qcrypto.SLHPublicKeySize),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mockNode := func(t *testing.T, status authPolicyNodeStatus, storageValue string) string {
+		t.Helper()
+		storagePath := storagePrefix + strings.TrimPrefix(status.VotingSet[0], "SQ:")
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var response any
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/status":
+				response = status
+			case r.Method == http.MethodGet && r.URL.Path == storagePath:
+				response = map[string]string{"value": storageValue}
+			default:
+				http.NotFound(w, r)
+				return
+			}
+			if err := json.NewEncoder(w).Encode(response); err != nil {
+				t.Error(err)
+			}
+		}))
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+
+	for _, tc := range []struct {
+		name, wantError string
+		change          func(*authPolicyNodeStatus)
+		enrolled        bool
+		noReport        bool
+	}{
+		{name: "agreement at different heights"},
+		{
+			name: "different fork schedule", wantError: "fork schedules differ",
+			change: func(s *authPolicyNodeStatus) {
+				s.Forks = forks.Schedule{forks.AuthPolicyEnrollV1: 10, forks.AuthPolicyAdmissionV1: 41}
+			},
+		},
+		{
+			name: "different roster", wantError: "voting sets differ",
+			change: func(s *authPolicyNodeStatus) {
+				s.VotingSet = []string{(qcrypto.Address{2}).String()}
+			},
+		},
+		{name: "different enrollment", enrolled: true, wantError: "enrollment records differ"},
+		{
+			name: "second node lacks quorum", wantError: "does not establish quorum",
+			change: func(s *authPolicyNodeStatus) { s.HeadQCVotes = 0 },
+		},
+		{
+			name: "second node is a different chain", wantError: "chain identity mismatch", noReport: true,
+			change: func(s *authPolicyNodeStatus) { s.ChainID = "other-chain" },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := mockNode(t, start, "")
+			peerStatus := start
+			peerStatus.Height++
+			if tc.change != nil {
+				tc.change(&peerStatus)
+			}
+			storageValue := ""
+			if tc.enrolled {
+				storageValue = enrolledValue
+			}
+			second := mockNode(t, peerStatus, storageValue)
+			var out bytes.Buffer
+			err := cmdAuthPolicyStatus([]string{
+				"--node", first, "--node", second, "--chain-id", chainID, "--genesis-hash", genesis, "--require-quorum",
+			}, &out)
+			if tc.wantError == "" && err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError) ||
+				!strings.Contains(err.Error(), second)) {
+				t.Fatalf("error = %v, want %q for %s", err, tc.wantError, second)
+			}
+			if tc.noReport {
+				if out.Len() != 0 {
+					t.Fatalf("unexpected report %s", &out)
+				}
+				return
+			}
+			var report struct {
+				Nodes []authPolicyEndpointReport `json:"nodes"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+				t.Fatal(err)
+			}
+			if len(report.Nodes) != 2 || report.Nodes[0].Node != first || report.Nodes[1].Node != second ||
+				report.Nodes[0].Height != start.Height || report.Nodes[1].Height != peerStatus.Height {
+				t.Fatalf("unexpected multi-node report: %+v", report)
+			}
+		})
+	}
+
+	t.Run("duplicate endpoint", func(t *testing.T) {
+		var out bytes.Buffer
+		err := cmdAuthPolicyStatus([]string{
+			"--node", "http://example.invalid", "--node", "http://example.invalid/",
+			"--chain-id", chainID, "--genesis-hash", genesis,
+		}, &out)
+		if err == nil || !strings.Contains(err.Error(), "more than once") || out.Len() != 0 {
+			t.Fatalf("duplicate endpoint error = %v, output = %q", err, &out)
+		}
+	})
+}

@@ -207,6 +207,16 @@ fails, the command still writes the completed JSON report and exits
 unsuccessfully with diagnostics on stderr. A failed RPC read or a changed
 roster or schedule produces no report.
 
+To compare validators directly, repeat `--node` with each validator's
+individual RPC URL. Do not use a load-balanced URL for this check. The same
+chain identity, required operators, quorum setting and expected height
+apply to every endpoint. The combined report has a `nodes` array. Each
+entry names its endpoint and contains the same fields as the single-node
+report. The command exits unsuccessfully if the endpoints disagree on the
+fork schedule, voting set or enrollment records, and retains the completed
+reports for comparison. Heights and vote counts may differ across healthy
+nodes as blocks finalize.
+
 ## Activation on an existing chain
 
 1. Deploy the binary and rehearse on devnet with an existing chain database.
