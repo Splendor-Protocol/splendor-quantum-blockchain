@@ -91,6 +91,16 @@ case "$name" in
     esac
     ;;
   curl)
+    if [[ "$*" == *'/genesis'* ]]; then
+      while [ "$#" -gt 0 ] && [ "$1" != -o ]; do shift; done
+      [ "$#" -ge 2 ]
+      if [ "${TEST_GENESIS_DOWNLOAD:-ok}" = interrupted ]; then
+        printf '{"validator_pubkey_hex":' > "$2"
+        exit 18
+      fi
+      printf '%s\n' '{"validator_pubkey_hex":"010203"}' > "$2"
+      exit 0
+    fi
     case "${@: -1}" in
       */p2p/identity) printf '%s\n' '{"node_pubkey":"AQID"}' ;;
       */healthz)
@@ -127,13 +137,41 @@ for path in "$data_root/validator.sqwallet" "$data_root/wallet.pass" \
 done
 echo "PASS: signer layouts are refused before changing ownership or modes"
 
+if printf 'https://peer.invalid\n\n' |
+  TEST_GENESIS_DOWNLOAD=interrupted bash "$fixture/install.sh" --rpc > "$fixture/output" 2>&1; then
+  echo "RPC installer accepted an interrupted genesis download" >&2
+  exit 1
+fi
+[ ! -e "$data_root/genesis.json" ] || {
+  echo "RPC installer left a partial genesis at its final path" >&2
+  exit 1
+}
+grep -Fq 'could not fetch genesis.json' "$fixture/output"
+if compgen -G "$data_root/.genesis.*" > /dev/null; then
+  echo "RPC installer left a temporary genesis file" >&2
+  exit 1
+fi
+[ ! -e "$fixture/etc/systemd/system/sqc-rpc.service" ]
+echo "PASS: an interrupted genesis download leaves no partial install"
+
 printf '%s\n' '{"validator_pubkey_hex":"010203"}' > "$data_root/genesis.json"
+cp "$data_root/genesis.json" "$fixture/original-genesis"
+if printf 'https://peer.invalid\n{}\n' | bash "$fixture/install.sh" --rpc > "$fixture/output" 2>&1; then
+  echo "RPC installer accepted a genesis with no validator key" >&2
+  exit 1
+fi
+cmp "$data_root/genesis.json" "$fixture/original-genesis"
+[ ! -e "$fixture/etc/systemd/system/sqc-rpc.service" ]
+echo "PASS: a rejected genesis paste preserves the installed genesis"
+
+rm -- "$data_root/genesis.json"
 printf 'chain state\n' > "$SQC_DATA_DIR/preserved"
 printf 'https://peer.invalid\n\n' | bash "$fixture/install.sh" --rpc > "$fixture/output" 2>&1
+cmp "$data_root/genesis.json" "$fixture/original-genesis"
 grep -Fxq "ReadWritePaths=$SQC_DATA_DIR" "$fixture/etc/systemd/system/sqc-rpc.service"
 grep -Fxq "install -d -o root -g sqc -m 750 $data_root" "$fixture/ownership"
 grep -Fxq -- "-hR sqc:sqc $SQC_DATA_DIR" "$fixture/ownership"
-grep -Fxq "root:sqc $data_root/genesis.json" "$fixture/ownership"
+grep -Fq "root:sqc $data_root/.genesis." "$fixture/ownership"
 [ "$(stat -c '%a' "$data_root/genesis.json")" = 640 ]
 [ "$(cat "$SQC_DATA_DIR/preserved")" = "chain state" ]
 echo "PASS: RPC install preserves data and limits service writes to the data directory"

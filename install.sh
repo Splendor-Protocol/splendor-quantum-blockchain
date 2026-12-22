@@ -497,7 +497,7 @@ EOF
 }
 
 # ── Step 7: RPC node setup ─────────────────────────────────────────────────────
-setup_rpc() {
+setup_rpc() (
   log "=== RPC NODE SETUP ==="
   echo ""
   echo -e "${ORANGE}The RPC node does NOT generate its own genesis.json.${NC}"
@@ -517,17 +517,11 @@ setup_rpc() {
   read -r VALIDATOR_URL
   VALIDATOR_URL=${VALIDATOR_URL:-"http://VALIDATOR_IP:8080"}
 
-  # Optionally copy genesis.json from validator (for config reference, not required)
+  # An installed genesis is kept unless the operator supplies a replacement.
   echo ""
-  echo -e "${ORANGE}[OPTIONAL] Paste the genesis.json content from your validator server.${NC}"
-  echo -e "${ORANGE}Press ENTER to skip (the RPC node will sync it automatically):${NC}"
-  read -r SKIP_GENESIS
-  if [ -z "$SKIP_GENESIS" ]; then
-    log "Skipping genesis.json — will sync from validator peer automatically."
-  else
-    echo "$SKIP_GENESIS" > /var/sqc/genesis.json
-    log "genesis.json saved to /var/sqc/genesis.json"
-  fi
+  echo -e "${ORANGE}[OPTIONAL] Paste the genesis.json content from your validator server on one line.${NC}"
+  echo -e "${ORANGE}Press ENTER to keep the installed genesis or download it if absent:${NC}"
+  IFS= read -r supplied_genesis
 
   # An RPC node has to authenticate two things it cannot see: which chain this is,
   # and which peer it is talking to. Fetch the peer's identity now and pin it --
@@ -545,23 +539,26 @@ setup_rpc() {
   fi
   log "peer identity pinned: ${PEER_PIN:0:16}..."
 
-  # Auto-fetch genesis.json from the validator if not already present.
-  if [ ! -f /var/sqc/genesis.json ]; then
-    log "Fetching genesis.json from validator peer..."
-    curl -fsSL --max-time 15 "$VALIDATOR_URL/genesis" -o /var/sqc/genesis.json 2>/dev/null || true
-    if [ ! -s /var/sqc/genesis.json ]; then
-      err "could not fetch genesis.json from $VALIDATOR_URL/genesis and no local copy exists"
-      echo "  Try: curl -s $VALIDATOR_URL/genesis > /var/sqc/genesis.json" >&2
-      exit 1
+  # Stage new content in the final directory so only a validated document is
+  # installed. A failed transfer or paste leaves an existing genesis intact.
+  genesis_file=/var/sqc/genesis.json
+  genesis_candidate=""
+  trap 'if [ -n "$genesis_candidate" ]; then rm -f -- "$genesis_candidate"; fi' EXIT
+  if [ -n "$supplied_genesis" ] || [ ! -f "$genesis_file" ]; then
+    genesis_candidate=$(mktemp /var/sqc/.genesis.XXXXXX)
+    if [ -n "$supplied_genesis" ]; then
+      printf '%s\n' "$supplied_genesis" > "$genesis_candidate"
+    else
+      log "Fetching genesis.json from validator peer..."
+      curl -fsSL --max-time 15 "$VALIDATOR_URL/genesis" -o "$genesis_candidate" ||
+        err "could not fetch genesis.json from $VALIDATOR_URL/genesis and no local copy exists"
     fi
-    log "genesis.json downloaded from validator"
+    genesis_file=$genesis_candidate
   fi
 
-  GENESIS_DOC_HASH="$($SQC_DIR/sqc-node genesis-hash /var/sqc/genesis.json 2>/dev/null || true)"
-  if [ -z "$GENESIS_DOC_HASH" ]; then
-    err "could not compute the genesis document hash from /var/sqc/genesis.json"
-    exit 1
-  fi
+  GENESIS_DOC_HASH="$("$SQC_DIR/sqc-node" genesis-hash "$genesis_file")" ||
+    err "could not validate the genesis document"
+  [ -n "$GENESIS_DOC_HASH" ] || err "could not compute the genesis document hash"
   log "genesis document pinned: $GENESIS_DOC_HASH"
 
   # A full node authenticates every block against the validator's ML-DSA-65 key.
@@ -569,17 +566,18 @@ setup_rpc() {
   # Without --validator-pubkey-hex (or --genesis-hash to bootstrap it from block 0)
   # the node starts, stays up, and never syncs -- "this node cannot authenticate
   # any block". The key is already in the genesis document, so read it from there.
-  VALIDATOR_PK="$(python3 -c "
+  VALIDATOR_PK="$(python3 -c '
 import json, sys
-try:
-    print(json.load(open('/var/sqc/genesis.json')).get('validator_pubkey_hex', ''))
-except Exception:
-    pass
-" 2>/dev/null)"
-  if [ -z "$VALIDATOR_PK" ]; then
-    err "no validator_pubkey_hex in /var/sqc/genesis.json"
-    echo "  Without it this node cannot authenticate blocks and would never sync." >&2
-    exit 1
+with open(sys.argv[1]) as genesis:
+    print(json.load(genesis).get("validator_pubkey_hex") or "")
+' "$genesis_file")" || err "could not read validator_pubkey_hex from the genesis document"
+  [ -n "$VALIDATOR_PK" ] || err "no validator_pubkey_hex in the genesis document"
+  chown root:sqc "$genesis_file"
+  chmod 640 "$genesis_file"
+  if [ -n "$genesis_candidate" ]; then
+    mv -fT -- "$genesis_candidate" /var/sqc/genesis.json
+    genesis_candidate=""
+    log "genesis.json installed at /var/sqc/genesis.json"
   fi
   log "validator key pinned: ${VALIDATOR_PK:0:16}..."
 
@@ -587,8 +585,6 @@ except Exception:
   install -m 755 "$SQC_DIR/sqc-node" /opt/sqc/sqc-node
   chown -hR sqc:sqc /var/sqc/data
   chmod 750 /var/sqc/data
-  chown root:sqc /var/sqc/genesis.json
-  chmod 640 /var/sqc/genesis.json
 
   cat > /etc/systemd/system/sqc-rpc.service << EOF
 [Unit]
@@ -648,7 +644,7 @@ EOF
   echo "Verify sync after starting:"
   echo "  curl http://localhost:8080/sync"
   echo "  # {\"is_syncing\":false,\"local_height\":N,\"best_height\":N,\"peer_count\":1}"
-}
+)
 
 # ── Step 8: Firewall ───────────────────────────────────────────────────────────
 setup_firewall() {
