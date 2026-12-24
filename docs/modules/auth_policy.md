@@ -134,9 +134,102 @@ sqc-modcall sign-auth-policy \
 
 Use `--action revoke` to build the corresponding revocation. The key generator
 creates a private raw SLH key file for the devnet CLI and refuses to overwrite
-an existing file. `--include-public-key` embeds the primary key when needed
+an existing file. Use `sqc-modcall auth-policy-pubkey --slh-key-file pilot.slh`
+to print the Base64 public key from an existing file. `--include-public-key`
+embeds the primary key when needed
 with a nonzero nonce. An HTTP `202` response gives the transaction hash for
 polling `GET /tx/{hash}/receipt`.
+
+### Separate key custody
+
+The secondary operator can sign the same enrollment, approval, or revocation
+request on a separate machine. Use the committed primary ML-DSA public key in
+standard Base64 and the same chain, nonce, action, and admission fields on both
+machines. The primary operator pins the intended secondary public key with
+`--expected-slh-public-key`. For enrollment, confirm the public key printed by
+the secondary operator's key generator over a trusted channel. For approval
+or revocation, use the key from the account's committed enrollment.
+Set `OPERATOR` to the confirmed current validator address and pass it to
+both signers. Each signer checks that the primary key derives that address.
+Obtain the committed nonce from the node and coordinate its use before
+signing. If another transaction changes the nonce before submission,
+both signers must use the new nonce. After an ambiguous submission
+response, check the receipt and enrollment record before retrying.
+
+```sh
+sqc-modcall auth-policy-sign-secondary \
+  --slh-key-file pilot.slh --primary-public-key "$PRIMARY_PUBLIC_KEY" \
+  --expected-caller "$OPERATOR" \
+  --chain-id "$CHAIN_ID" --genesis-hash "$BLOCK_ZERO_HASH" \
+  --nonce "$NONCE" --action enroll > enrollment-proof.json
+
+sqc-modcall sign-auth-policy \
+  --wallet "$WALLET" --pass-file "$PASS_FILE" --slh-proof-file enrollment-proof.json \
+  --expected-slh-public-key "$SECONDARY_PUBLIC_KEY" \
+  --expected-caller "$OPERATOR" \
+  --chain-id "$CHAIN_ID" --genesis-hash "$BLOCK_ZERO_HASH" \
+  --nonce "$NONCE" --fee "$FEE" --action enroll > enrollment.json
+```
+
+Transfer only the proof JSON to the primary operator. It contains the
+secondary public key and a signature for that request. The primary CLI checks
+that the proof key matches the pin before producing a signed transaction. For
+approval or revocation, add the matching `--target`, `--epoch` and
+`--expiry-height` to both commands.
+
+### Check enrollment on shared devnet
+
+At a network with a validator authority switch, use `/status` to find the
+current voting set. Enrollment belongs to the SQ address that signed it.
+The new key's address needs its own enrollment even if the earlier validator
+address has a successful enrollment receipt.
+
+```sh
+sqc-modcall auth-policy-status --node "$NODE" \
+  --chain-id "$CHAIN_ID" --genesis-hash "$BLOCK_ZERO_HASH"
+```
+
+Supply the trusted chain ID and block-0 hash. The command reads the current
+voters and their enrollment records using the existing RPC endpoints. It
+reports the fork schedule, the head certificate, the height range covered,
+and each voter's enrollment status. Retry if the voting set or schedule
+changes during the check.
+
+Use an RPC you trust. The command queries the exact endpoint you supply and
+rejects redirects. It checks that each reported enrollment's primary key
+derives the voter's address before reporting the secondary key and epoch.
+
+After an enrollment receipt confirms success, compare the voter's
+`slh_pubkey` with the operator's independently confirmed secondary public
+key. Use that public key and the reported epoch when signing. Repeat the
+check after a controlled restart to verify persistence.
+
+For rollout automation, check the selected operators before scheduling and
+check the agreed height on each RPC endpoint after rolling out the schedule.
+The checks can be used together. Repeat `--require-enrolled` for each actual
+approver or revoker selected by the operators.
+
+```sh
+sqc-modcall auth-policy-status --node "$NODE" \
+  --chain-id "$CHAIN_ID" --genesis-hash "$BLOCK_ZERO_HASH" \
+  --require-enrolled "$OPERATOR" --require-quorum
+```
+
+After the schedule is rolled out, add
+`--expect-admission-height "$ADMISSION_HEIGHT"`. When a requested check
+fails, the command still writes the completed JSON report and exits
+unsuccessfully with diagnostics on stderr. A failed RPC read or a changed
+roster or schedule produces no report.
+
+To compare validators directly, repeat `--node` with each validator's
+individual RPC URL. Do not use a load-balanced URL for this check. The same
+chain identity, required operators, quorum setting and expected height
+apply to every endpoint. The combined report has a `nodes` array. Each
+entry names its endpoint and contains the same fields as the single-node
+report. The command exits unsuccessfully if the endpoints disagree on the
+fork schedule, voting set or enrollment records, and retains the completed
+reports for comparison. Heights and vote counts may differ across healthy
+nodes as blocks finalize.
 
 ## Activation on an existing chain
 
@@ -144,16 +237,18 @@ polling `GET /tx/{hash}/receipt`.
    Replay historical blocks and compare the resulting state roots. Confirm the
    block-0 hash and chain ID match across the rehearsal nodes.
 2. When operators agree on the devnet heights, extend the existing schedule
-   with enrollment above the head and enforcement at a later height.
+   with a future enforcement height. If enrollment has yet to be scheduled,
+   add it at an earlier future height. Keep any existing enrollment height.
    `module_revert_v1` must be active by enrollment, and
    `validators_admission_v1` must be active before enforcement.
 3. Adopt the matching extended document using `--allow-fork-extension` and
    update its `--genesis-doc-hash` pin where configured. Verify the scheduled
    heights in `/status` across all nodes. Use the same block-0 hash and chain ID
    in proofs throughout the activation. See [fork scheduling](../../DEPLOY.md#fork-schedule).
-4. Between the two heights, confirm validators can enroll and their records
-   survive restart. At enforcement verify that legacy approval is rejected and
-   signed approval and revocation update the membership approval correctly.
+4. Before enforcement, confirm that the current operators who need admission
+   access have enrolled and their records survive restart. At enforcement,
+   verify that legacy approval is rejected and signed approval and revocation
+   update the membership approval correctly.
 
 Keep production heights unset pending review, rehearsal evidence and sign-off.
 Other validator actions, consensus signatures, payments and native modules use
