@@ -134,7 +134,9 @@ sqc-modcall sign-auth-policy \
 
 Use `--action revoke` to build the corresponding revocation. The key generator
 creates a private raw SLH key file for the devnet CLI and refuses to overwrite
-an existing file. `--include-public-key` embeds the primary key when needed
+an existing file. Use `sqc-modcall auth-policy-pubkey --slh-key-file pilot.slh`
+to print the Base64 public key from an existing file. `--include-public-key`
+embeds the primary key when needed
 with a nonzero nonce. An HTTP `202` response gives the transaction hash for
 polling `GET /tx/{hash}/receipt`.
 
@@ -147,16 +149,24 @@ machines. The primary operator pins the intended secondary public key with
 `--expected-slh-public-key`. For enrollment, confirm the public key printed by
 the secondary operator's key generator over a trusted channel. For approval
 or revocation, use the key from the account's committed enrollment.
+Set `OPERATOR` to the confirmed current validator address and pass it to
+both signers. Each signer checks that the primary key derives that address.
+Obtain the committed nonce from the node and coordinate its use before
+signing. If another transaction changes the nonce before submission,
+both signers must use the new nonce. After an ambiguous submission
+response, check the receipt and enrollment record before retrying.
 
 ```sh
 sqc-modcall auth-policy-sign-secondary \
   --slh-key-file pilot.slh --primary-public-key "$PRIMARY_PUBLIC_KEY" \
+  --expected-caller "$OPERATOR" \
   --chain-id "$CHAIN_ID" --genesis-hash "$BLOCK_ZERO_HASH" \
   --nonce "$NONCE" --action enroll > enrollment-proof.json
 
 sqc-modcall sign-auth-policy \
   --wallet "$WALLET" --pass-file "$PASS_FILE" --slh-proof-file enrollment-proof.json \
   --expected-slh-public-key "$SECONDARY_PUBLIC_KEY" \
+  --expected-caller "$OPERATOR" \
   --chain-id "$CHAIN_ID" --genesis-hash "$BLOCK_ZERO_HASH" \
   --nonce "$NONCE" --fee "$FEE" --action enroll > enrollment.json
 ```

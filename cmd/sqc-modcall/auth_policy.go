@@ -46,10 +46,33 @@ func cmdAuthPolicyKeygen(args []string, out io.Writer) error {
 		return fmt.Errorf("create SLH key file: %w", err)
 	}
 	_, writeErr := file.Write(key)
+	if writeErr == nil {
+		writeErr = file.Sync()
+	}
 	if err := errors.Join(writeErr, file.Close()); err != nil {
 		return fmt.Errorf("write SLH key file: %w", errors.Join(err, os.Remove(*path)))
 	}
 	_, err = fmt.Fprintln(out, base64.StdEncoding.EncodeToString(pub.Bytes()))
+	return err
+}
+
+func cmdAuthPolicyPubkey(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("auth-policy-pubkey", flag.ContinueOnError)
+	path := fs.String("slh-key-file", "", "path to the existing raw devnet SLH private key")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *path == "" {
+		return errors.New("specify --slh-key-file and no positional arguments")
+	}
+	key, err := loadSLHKey(*path)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, base64.StdEncoding.EncodeToString(key.Public().Bytes()))
 	return err
 }
 
@@ -78,7 +101,7 @@ func loadSLHKey(path string) (*qcrypto.SLHPrivateKey, error) {
 }
 
 type authPolicyRequest struct {
-	chainID, genesisHex, nonce, action, target, epoch, expiry string
+	chainID, genesisHex, nonce, action, target, epoch, expiry, expectedCaller string
 }
 
 type authPolicyIntent struct {
@@ -86,6 +109,7 @@ type authPolicyIntent struct {
 	genesis              [32]byte
 	nonce, epoch, expiry uint64
 	target               qcrypto.Address
+	expectedCaller       qcrypto.Address
 }
 
 func (r *authPolicyRequest) flags(fs *flag.FlagSet) {
@@ -96,6 +120,7 @@ func (r *authPolicyRequest) flags(fs *flag.FlagSet) {
 	fs.StringVar(&r.target, "target", "", "target SQ address for approve or revoke")
 	fs.StringVar(&r.epoch, "epoch", "", "active policy epoch for approve or revoke")
 	fs.StringVar(&r.expiry, "expiry-height", "", "last valid block height for approve or revoke, inclusive")
+	fs.StringVar(&r.expectedCaller, "expected-caller", "", "trusted SQ address of the primary validator")
 }
 
 func (r authPolicyRequest) parse() (authPolicyIntent, error) {
@@ -113,6 +138,12 @@ func (r authPolicyRequest) parse() (authPolicyIntent, error) {
 	a.nonce, err = strconv.ParseUint(r.nonce, 10, 64)
 	if err != nil {
 		return a, errors.New("--nonce must be an unsigned decimal integer")
+	}
+	if r.expectedCaller != "" {
+		a.expectedCaller, err = qcrypto.AddressFromString(r.expectedCaller)
+		if err != nil || a.expectedCaller.IsZero() {
+			return a, errors.New("--expected-caller must be a nonzero SQ address")
+		}
 	}
 	switch r.action {
 	case "enroll":
@@ -136,6 +167,13 @@ func (r authPolicyRequest) parse() (authPolicyIntent, error) {
 		return a, errors.New("--action must be enroll, approve or revoke")
 	}
 	return a, nil
+}
+
+func (a authPolicyIntent) checkCaller(primary *qcrypto.PublicKey) error {
+	if caller := qcrypto.DeriveAddress(primary); !a.expectedCaller.IsZero() && caller != a.expectedCaller {
+		return fmt.Errorf("primary key derives %s, expected caller %s", caller, a.expectedCaller)
+	}
+	return nil
 }
 
 func (a authPolicyIntent) digest(primary *qcrypto.PublicKey, slhPublic []byte) ([32]byte, []byte, error) {
@@ -197,6 +235,9 @@ func cmdSignAuthPolicySecondary(args []string, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("invalid --primary-public-key: %w", err)
 	}
+	if err := a.checkCaller(primary); err != nil {
+		return err
+	}
 	proof, err := a.signSecondary(primary, *keyPath)
 	if err != nil {
 		return err
@@ -219,8 +260,14 @@ func readAuthPolicySecondaryProof(path string) (authPolicySecondaryProof, error)
 	if len(data) > maxProofBytes {
 		return proof, errors.New("secondary proof file exceeds limit")
 	}
+	if _, err := authpolicy.StrictObject(data, "slh_pubkey", "slh_signature"); err != nil {
+		return proof, fmt.Errorf("decode secondary proof: %w", err)
+	}
 	if err := json.Unmarshal(data, &proof); err != nil {
 		return proof, fmt.Errorf("decode secondary proof: %w", err)
+	}
+	if len(proof.PublicKey) != qcrypto.SLHPublicKeySize || len(proof.Signature) != qcrypto.SLHSignatureSize {
+		return proof, errors.New("secondary proof has the wrong public key or signature length")
 	}
 	return proof, nil
 }
@@ -275,6 +322,9 @@ func cmdSignAuthPolicy(args []string, out io.Writer) error {
 		return err
 	}
 	defer primary.Zeroize()
+	if err := a.checkCaller(pub); err != nil {
+		return err
+	}
 	var proof authPolicySecondaryProof
 	if *proofFile != "" {
 		proof, err = readAuthPolicySecondaryProof(*proofFile)

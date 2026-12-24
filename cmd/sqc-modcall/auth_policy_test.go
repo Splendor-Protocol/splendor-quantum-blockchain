@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,6 +36,13 @@ func TestSignAuthPolicy(t *testing.T) {
 	if err := cmdAuthPolicyKeygen([]string{"--slh-key-file", keyPath}, &keyOut); err == nil {
 		t.Fatal("overwrote the SLH key file")
 	}
+	var exported bytes.Buffer
+	if err := cmdAuthPolicyPubkey([]string{"--slh-key-file", keyPath}, &exported); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(exported.Bytes(), keyOut.Bytes()) {
+		t.Fatal("existing key exported a different public key")
+	}
 	publicBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(keyOut.String()))
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +64,7 @@ func TestSignAuthPolicy(t *testing.T) {
 		t.Run(action, func(t *testing.T) {
 			intent := []string{
 				"--chain-id", chainID, "--genesis-hash", hex.EncodeToString(genesis[:]),
-				"--action", action,
+				"--action", action, "--expected-caller", caller.String(),
 			}
 			if action == "enroll" {
 				intent = append(intent, "--nonce", "0")
@@ -77,6 +86,25 @@ func TestSignAuthPolicy(t *testing.T) {
 			primaryArgs := append([]string{
 				"--wallet", walletPath, "--pass-file", passPath, "--timestamp", "1700000000", "--fee", "1234",
 			}, intent...)
+			if action == "enroll" {
+				for _, signing := range []struct {
+					name string
+					run  func([]string, io.Writer) error
+					args []string
+				}{
+					{"secondary signer", cmdSignAuthPolicySecondary, secondaryArgs},
+					{"primary signer", cmdSignAuthPolicy, append(slices.Clone(primaryArgs), "--slh-key-file", keyPath)},
+				} {
+					t.Run(signing.name+" checks caller", func(t *testing.T) {
+						args := append(slices.Clone(signing.args), "--expected-caller", target.String())
+						var rejected bytes.Buffer
+						err := signing.run(args, &rejected)
+						if err == nil || !strings.Contains(err.Error(), "expected caller") || rejected.Len() != 0 {
+							t.Fatalf("expected caller mismatch without a signature, got %v and %d bytes", err, rejected.Len())
+						}
+					})
+				}
+			}
 			var direct, out bytes.Buffer
 			if err := cmdSignAuthPolicy(append(primaryArgs, "--slh-key-file", keyPath), &direct); err != nil {
 				t.Fatal(err)
@@ -157,6 +185,27 @@ func TestSignAuthPolicy(t *testing.T) {
 			ctx := []byte(authpolicy.AdmissionContext)
 			if err != nil || !qcrypto.Verify(pub, digest[:], ctx, admissionProof.SigMLDSA) || !qcrypto.VerifySLH(slhPub, digest[:], ctx, admissionProof.SigSLH) {
 				t.Fatalf("invalid dual admission proof: %v", err)
+			}
+		})
+	}
+}
+
+func TestReadAuthPolicySecondaryProof(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "proof.json")
+	for _, tc := range []struct {
+		name, body, wantError string
+	}{
+		{"duplicate field", `{"slh_pubkey":"","slh_signature":"","slh_signature":""}`, "duplicate field"},
+		{"wrong case", `{"slh_pubkey":"","SLH_SIGNATURE":""}`, "unexpected field"},
+		{"missing field", `{"slh_pubkey":""}`, "missing field"},
+		{"wrong lengths", `{"slh_pubkey":"AQ==","slh_signature":"AQ=="}`, "wrong public key or signature length"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := readAuthPolicySecondaryProof(path); err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("proof error = %v, want %q", err, tc.wantError)
 			}
 		})
 	}

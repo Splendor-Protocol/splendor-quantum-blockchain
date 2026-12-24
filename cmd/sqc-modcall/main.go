@@ -10,6 +10,7 @@
 //	                   [--wait] [--require-success]   (--require-success implies --wait)
 //	sqc-modcall read   --node URL --module validators --action validator --params '{...}'
 //	sqc-modcall auth-policy-keygen --slh-key-file FILE
+//	sqc-modcall auth-policy-pubkey --slh-key-file FILE
 //	sqc-modcall auth-policy-status --node URL --chain-id ID --genesis-hash HASH
 //	sqc-modcall sign-auth-policy --help
 //	sqc-modcall forge  --node URL --wallet W --pass-file P --chain-id ID
@@ -51,6 +52,8 @@ func main() {
 		err = cmdRead(os.Args[2:])
 	case "auth-policy-keygen":
 		err = cmdAuthPolicyKeygen(os.Args[2:], os.Stdout)
+	case "auth-policy-pubkey":
+		err = cmdAuthPolicyPubkey(os.Args[2:], os.Stdout)
 	case "auth-policy-status":
 		err = cmdAuthPolicyStatus(os.Args[2:], os.Stdout)
 	case "auth-policy-sign-secondary":
@@ -71,7 +74,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: sqc-modcall <write|read|auth-policy-keygen|auth-policy-status|auth-policy-sign-secondary|sign-auth-policy|forge|addr> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: sqc-modcall <write|read|auth-policy-keygen|auth-policy-pubkey|auth-policy-status|auth-policy-sign-secondary|sign-auth-policy|forge|addr> [flags]")
 	os.Exit(2)
 }
 
