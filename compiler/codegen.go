@@ -475,7 +475,8 @@ func checkFunctionEffects(fn *funcNode, body []item) error {
 		}
 		op := instr.op
 		writes := op == vm.OpSSTORE || op == vm.OpQRC20Transfer || (op >= vm.OpLOG0 && op <= vm.OpLOG4)
-		reads := op == vm.OpSLOAD || op == vm.OpQRC20Balance || op == vm.OpCALLER || op == vm.OpCALLVALUE
+		reads := op == vm.OpSLOAD || op == vm.OpQRC20Balance || op == vm.OpCALLER || op == vm.OpCALLVALUE ||
+			op == vm.OpTIMESTAMP || op == vm.OpBLOCKHEIGHT
 		if writes || (fn.mutability == "pure" && reads) {
 			return fmt.Errorf("%s function %s uses %s", fn.mutability, fn.name, vm.OpName(op))
 		}
@@ -913,6 +914,16 @@ func (g *codegen) genExpr(e expr) error {
 	switch ex := e.(type) {
 	case *numberExpr:
 		g.a.pushBig(ex.value)
+		return nil
+	case *blockExpr:
+		switch ex.field {
+		case "height":
+			g.a.op(vm.OpBLOCKHEIGHT)
+		case "timestamp":
+			g.a.op(vm.OpTIMESTAMP)
+		default:
+			return fmt.Errorf("unknown block field %q", ex.field)
+		}
 		return nil
 	case *msgExpr:
 		switch ex.field {

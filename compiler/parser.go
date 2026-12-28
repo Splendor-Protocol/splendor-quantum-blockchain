@@ -749,6 +749,18 @@ func (p *parser) parsePrimary() (expr, error) {
 	case p.isKeyword("false"):
 		p.next()
 		return &numberExpr{value: bigZero}, nil
+	// Preserve old programs with a parameter or variable named block.
+	case t.kind == tIdent && t.text == "block" && p.pos+1 < len(p.toks) && p.toks[p.pos+1].text == ".":
+		if p.profile != currentProfile {
+			return nil, fmt.Errorf("line %d: block fields require the current compiler", t.line)
+		}
+		p.next()
+		p.next()
+		field := p.next()
+		if field.kind != tIdent || (field.text != "timestamp" && field.text != "height") {
+			return nil, fmt.Errorf("line %d: expected block.timestamp or block.height", field.line)
+		}
+		return &blockExpr{field: field.text}, nil
 	case p.isKeyword("msg"):
 		p.next()
 		if err := p.expectPunct("."); err != nil {

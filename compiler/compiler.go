@@ -491,7 +491,7 @@ func checkStmt(s stmt, states map[string]*stateVar, locals map[string]bool) erro
 
 func checkExpr(e expr, states map[string]*stateVar, locals map[string]bool) error {
 	switch ex := e.(type) {
-	case *numberExpr, *msgExpr:
+	case *numberExpr, *msgExpr, *blockExpr:
 		return nil
 	case *identExpr:
 		if locals[ex.name] {

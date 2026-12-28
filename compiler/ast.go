@@ -159,6 +159,9 @@ type indexExpr struct {
 // msgExpr is `msg.sender` or `msg.value`.
 type msgExpr struct{ field string }
 
+// blockExpr reads the executing block, including when replaying a transaction.
+type blockExpr struct{ field string }
+
 // callExpr is `name(args)` — a function call in expression position.
 // The compiler inlines the target function's body, so no call-frame overhead.
 type callExpr struct {
@@ -183,6 +186,7 @@ func (*stringExpr) isExpr() {}
 func (*identExpr) isExpr()  {}
 func (*indexExpr) isExpr()  {}
 func (*msgExpr) isExpr()    {}
+func (*blockExpr) isExpr()  {}
 func (*callExpr) isExpr()   {}
 func (*binaryExpr) isExpr() {}
 func (*unaryExpr) isExpr()  {}
