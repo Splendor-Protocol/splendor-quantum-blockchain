@@ -41,6 +41,7 @@ type compileProfile uint8
 const (
 	currentProfile compileProfile = iota
 	legacyProfile
+	visibilityProfile // pre-frame layout, exact historical source comparison only
 )
 
 func (p compileProfile) dispatches(fn *funcNode) bool {
@@ -67,7 +68,7 @@ func CompileContext(ctx context.Context, src string) (*Contract, error) {
 }
 
 // MatchDeployedSource compares source with deployed bytecode under the current
-// and pre-visibility compiler rules. A historical result is returned only on
+// and historical compiler rules. A historical result is returned only on
 // an exact match. On a mismatch the result or error is from the current compiler.
 func MatchDeployedSource(ctx context.Context, src string, deployed []byte) (*Contract, bool, error) {
 	if ctx == nil {
@@ -85,6 +86,13 @@ func MatchDeployedSource(ctx context.Context, src string, deployed []byte) (*Con
 		return current, true, nil
 	}
 
+	previous, previousErr := compileTokens(ctx, tokens, visibilityProfile)
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if previousErr == nil && bytes.Equal(previous.Bytecode, deployed) {
+		return previous, true, nil
+	}
 	legacy, legacyErr := compileTokens(ctx, tokens, legacyProfile)
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
@@ -219,7 +227,7 @@ func check(c *contractNode, profile compileProfile) error {
 	}
 	funcs := map[string]bool{}
 	for _, fn := range c.funcs {
-		if profile == currentProfile && (fn.name == "qrc20Transfer" || fn.name == "qrc20Balance") {
+		if profile != legacyProfile && (fn.name == "qrc20Transfer" || fn.name == "qrc20Balance") {
 			return fmt.Errorf("%s is a reserved native asset operation", fn.name)
 		}
 		if funcs[signature(fn)] {

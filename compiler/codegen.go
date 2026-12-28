@@ -441,7 +441,7 @@ func (g *codegen) generate() ([]byte, error) {
 		if dispatched {
 			g.a.label(fnLabel(i))
 		}
-		if g.profile == currentProfile && dispatched && fn.mutability != "payable" {
+		if g.profile != legacyProfile && dispatched && fn.mutability != "payable" {
 			g.a.op(vm.OpCALLVALUE)
 			g.a.op(vm.OpISZERO)
 			g.a.pushInt(0)
@@ -451,7 +451,7 @@ func (g *codegen) generate() ([]byte, error) {
 		if err := g.genFunc(fn); err != nil {
 			return nil, fmt.Errorf("function %s: %w", fn.name, err)
 		}
-		if g.profile == currentProfile {
+		if g.profile != legacyProfile {
 			if err := checkFunctionEffects(fn, g.a.items[bodyStart:]); err != nil {
 				return nil, err
 			}
@@ -487,6 +487,27 @@ func checkFunctionEffects(fn *funcNode, body []item) error {
 func fnLabel(i int) string { return fmt.Sprintf("fn%d", i) }
 
 func (g *codegen) genFunc(fn *funcNode) error {
+	// Inline expansion allocates argument, temporary and return words that
+	// countLocals cannot see. Size the frame with the same bounded emitter.
+	// The dry pass has private labels, budget and scratch maps.
+	frame := 0
+	if g.profile == currentProfile {
+		for _, f := range g.c.funcs {
+			if !f.isInternal {
+				continue
+			}
+			probe := *g
+			probe.a = newAsm()
+			if err := probe.genFrame(fn, 0); err != nil {
+				return err
+			}
+			frame = probe.nextLocal
+			break
+		}
+	}
+	return g.genFrame(fn, frame)
+}
+func (g *codegen) genFrame(fn *funcNode, frame int) error {
 	g.fn = fn
 	g.params = map[string]int{}
 	for i, p := range fn.params {
@@ -523,6 +544,9 @@ func (g *codegen) genFunc(fn *funcNode) error {
 	g.slotIdx = planSlotCache(fn, g.assigned)
 	g.slotLive = map[string]bool{}
 	g.slotBase = localAddr(g.nextLocal + countLocals(fn.body))
+	if localAddr(frame) > g.slotBase {
+		g.slotBase = localAddr(frame)
+	}
 	g.emitBase = g.slotBase + int64(len(g.slotIdx))*32
 
 	for _, s := range fn.body {
@@ -571,7 +595,7 @@ func (g *codegen) genStmt(s stmt) error {
 		g.a.op(vm.OpJUMP)
 		return nil
 	case *callStmt:
-		if g.profile == currentProfile && st.name == "qrc20Transfer" {
+		if g.profile != legacyProfile && st.name == "qrc20Transfer" {
 			return g.genAssetInstruction(st.args, 3, vm.OpQRC20Transfer)
 		}
 		// Internal function call as a statement: inline the callee, discard return.
@@ -743,6 +767,10 @@ func (g *codegen) genAssign(st *assignStmt) error {
 func (g *codegen) genMappingSlot(sv *stateVar, key expr) error {
 	ck := mappingCacheKey(sv.name, key, g.assigned)
 	idx, cached := g.slotIdx[ck]
+	// Caller and callee can bind the same name to different keys.
+	if g.profile == currentProfile && g.inlineActive {
+		cached = false
+	}
 	if ck != "" && cached && g.slotLive[ck] {
 		// Already derived on every path to here: load it back for 6 gas.
 		g.a.pushInt(g.slotAddr(idx))
@@ -1004,7 +1032,7 @@ func (g *codegen) genExpr(e expr) error {
 		g.a.pushBig(new(big.Int).SetBytes(padded))
 		return nil
 	case *callExpr:
-		if g.profile == currentProfile && ex.name == "qrc20Balance" {
+		if g.profile != legacyProfile && ex.name == "qrc20Balance" {
 			return g.genAssetInstruction(ex.args, 2, vm.OpQRC20Balance)
 		}
 		// Internal function call in expression position: inline and load return.
@@ -1082,7 +1110,7 @@ func (g *codegen) genInlineCall(name string, args []expr, wantReturn bool) (int,
 
 	// Allocate a return-value slot if the callee has a return type.
 	retSlot := 0
-	if wantReturn && target.hasReturn {
+	if (wantReturn || g.profile == currentProfile) && target.hasReturn {
 		retSlot = g.nextLocal
 		g.nextLocal++
 	}
