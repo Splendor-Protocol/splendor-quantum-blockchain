@@ -54,6 +54,7 @@ func (d *SnapshotDownload) StageArchive(dir string) (*SnapshotDownload, error) {
 		cursor := stage.AfterKey()
 		var previous []byte
 		page := make([]types.StateLeaf, 0, 1024)
+		pageBytes := 0
 		err = forEachLeafJSONL(d.leavesPath(), func(l types.StateLeaf) error {
 			if len(l.Key) == 0 || bytes.Compare(l.Key, previous) <= 0 {
 				return errors.New("state: archive keys must be strictly increasing")
@@ -62,14 +63,19 @@ func (d *SnapshotDownload) StageArchive(dir string) (*SnapshotDownload, error) {
 			if bytes.Compare(l.Key, cursor) <= 0 {
 				return nil
 			}
+			leafBytes := len(l.Key) + len(l.Value)
+			// Match the export byte budget and let a single large leaf
+			// from an older archive occupy its own page.
+			if len(page) > 0 && (len(page) == cap(page) || pageBytes+leafBytes > MaxChunkBytes) {
+				if err := stage.AppendPage(page, page[len(page)-1].Key, false, ""); err != nil {
+					return err
+				}
+				clear(page)
+				page = page[:0]
+				pageBytes = 0
+			}
 			page = append(page, l)
-			if len(page) < cap(page) {
-				return nil
-			}
-			if err := stage.AppendPage(page, l.Key, false, ""); err != nil {
-				return err
-			}
-			page = page[:0]
+			pageBytes += leafBytes
 			return nil
 		})
 		if err != nil {

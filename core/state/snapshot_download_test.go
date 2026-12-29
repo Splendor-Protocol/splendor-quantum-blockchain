@@ -111,6 +111,67 @@ func TestReadOnlyArchiveStagesRecoverableCopy(t *testing.T) {
 	}
 }
 
+func TestStageArchiveBatchesByBytes(t *testing.T) {
+	leaves := testDownloadLeaves()
+	value := bytes.Repeat([]byte("a"), MaxChunkBytes/2)
+	for i := range leaves {
+		leaves[i].Value = value
+	}
+	head := &types.Block{Header: types.BlockHeader{Height: 8, StateRoot: SnapshotRoot(leaves)}, Hash: [32]byte{1}}
+	const limit = 4 * MaxChunkBytes
+	src := t.TempDir()
+	download, err := OpenSnapshotDownload(src, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := download.AcceptHead(head, 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := download.AppendPage(leaves, nil, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := OpenSnapshotArchive(src, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, resume := range []bool{false, true} {
+		name := "fresh"
+		if resume {
+			name = "resume"
+		}
+		t.Run(name, func(t *testing.T) {
+			dst := t.TempDir()
+			if resume {
+				stage, err := OpenSnapshotDownload(dst, limit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := stage.AcceptHead(head, 8); err != nil {
+					t.Fatal(err)
+				}
+				if err := stage.AppendPage(leaves[:1], leaves[0].Key, false, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := archive.StageArchive(dst); err != nil {
+				t.Fatal(err)
+			}
+			stage, err := OpenSnapshotDownload(dst, limit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Two leaves exceed the byte budget even though the count fits.
+			if got := stage.Progress(); !got.Done || got.LeafCount != len(leaves) || got.PageCount != len(leaves) {
+				t.Fatalf("staged progress: %+v", got)
+			}
+			if err := stage.VerifyRoot(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestSnapshotDownloadRejectsProgressThatDisagreesWithTheHead(t *testing.T) {
 	for _, tc := range []struct {
 		name string
