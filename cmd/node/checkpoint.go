@@ -75,6 +75,14 @@ func newExportCheckpointCmd() *cobra.Command {
 		if err := os.Mkdir(args[1], 0o700); err != nil {
 			return err
 		}
+		complete := false
+		defer func() {
+			if !complete {
+				if err := os.RemoveAll(args[1]); err != nil {
+					result = errors.Join(result, fmt.Errorf("remove incomplete checkpoint export: %w", err))
+				}
+			}
+		}()
 		d, err := state.OpenSnapshotDownload(args[1], limit)
 		if err != nil {
 			return err
@@ -103,6 +111,7 @@ func newExportCheckpointCmd() *cobra.Command {
 		if err := d.VerifyRoot(); err != nil {
 			return err
 		}
+		complete = true
 		_, err = fmt.Fprintf(cmd.OutOrStdout(), "height=%d block_hash=%x votes_hash=%x state_root=%x\n", d.Height(), d.BlockHash(), votesHash, d.StateRoot())
 		return err
 	}}
