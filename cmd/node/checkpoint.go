@@ -112,7 +112,8 @@ func newExportCheckpointCmd() *cobra.Command {
 			return err
 		}
 		complete = true
-		_, err = fmt.Fprintf(cmd.OutOrStdout(), "height=%d block_hash=%x votes_hash=%x state_root=%x\n", d.Height(), d.BlockHash(), votesHash, d.StateRoot())
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "height=%d block_hash=%x votes_hash=%x state_root=%x leaf_file_bytes=%d\n",
+			d.Height(), d.BlockHash(), votesHash, d.StateRoot(), d.Progress().LeafFileBytes)
 		return err
 	}}
 	cmd.Flags().Int64Var(&limit, "max-bytes", state.DefaultMaxSnapshotDiskBytes, "Maximum archive bytes")
