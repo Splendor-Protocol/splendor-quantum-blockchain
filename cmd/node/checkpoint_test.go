@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -72,6 +73,38 @@ func checkpointSource(t *testing.T) (string, *types.Block) {
 		t.Fatal(err)
 	}
 	return dir, head
+}
+
+func TestExportCheckpointCleansIncompleteOutput(t *testing.T) {
+	source, _ := checkpointSource(t)
+	dst := filepath.Join(t.TempDir(), "archive")
+	run := func(flags ...string) error {
+		cmd := newExportCheckpointCmd()
+		cmd.SetArgs(append([]string{source, dst}, flags...))
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		return cmd.Execute()
+	}
+	if err := run("--max-bytes", "1"); !errors.Is(err, state.ErrSnapshotDownloadTooLarge) {
+		t.Fatalf("small archive limit: got %v, want size-limit error", err)
+	}
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Fatalf("incomplete archive was retained, stat error = %v", err)
+	}
+	if err := run(); err != nil {
+		t.Fatalf("retry at the same destination: %v", err)
+	}
+	if err := run("--max-bytes", "1"); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("existing destination: got %v, want path-exists error", err)
+	}
+	archive, err := state.OpenSnapshotArchive(dst, state.DefaultMaxSnapshotDiskBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.VerifyRoot(); err != nil {
+		t.Fatalf("a rejected re-export changed the completed archive: %v", err)
+	}
 }
 
 func TestExportCheckpointExpectedPins(t *testing.T) {
