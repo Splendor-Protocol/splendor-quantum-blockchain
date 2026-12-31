@@ -144,9 +144,19 @@ func TestExportCheckpointExpectedPins(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			archive, err := state.OpenSnapshotArchive(dst, state.DefaultMaxSnapshotDiskBytes)
+			leaves, err := os.Stat(filepath.Join(dst, "leaves.jsonl"))
 			if err != nil {
 				t.Fatal(err)
+			}
+			if !strings.HasSuffix(out.String(), fmt.Sprintf(" leaf_file_bytes=%d\n", leaves.Size())) {
+				t.Fatalf("export did not report the unpacked leaf file size (%d bytes): %s", leaves.Size(), &out)
+			}
+			if _, err := state.OpenSnapshotArchive(dst, leaves.Size()-1); !errors.Is(err, state.ErrSnapshotDownloadTooLarge) {
+				t.Fatalf("import below reported size: got %v, want size-limit error", err)
+			}
+			archive, err := state.OpenSnapshotArchive(dst, leaves.Size())
+			if err != nil {
+				t.Fatalf("import at reported size: %v", err)
 			}
 			if err := archive.VerifyRoot(); err != nil {
 				t.Fatal(err)

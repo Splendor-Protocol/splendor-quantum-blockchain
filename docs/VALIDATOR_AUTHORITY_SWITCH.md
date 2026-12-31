@@ -35,15 +35,18 @@ lost in the middle of a round can stop the set until it returns.
    - Have the release branch ready except for the record. Tell follower operators
      the window, the flag and the new pins.
    - Measure the archive size and disk space needed for a rebuild before the
-     stop. Export and import each default to a 1 GiB archive limit. Set
-     `ARCHIVE_MAX_BYTES` to a byte count above the measured archive size with
-     room for growth, and check that each recovery host has space for the
-     archive, the retained databases and the rebuilt databases.
+     stop. Export and import each default to a 1 GiB limit for the unpacked
+     `leaves.jsonl` file. Set `ARCHIVE_MAX_BYTES` above the measured size of that
+     file with room for growth, and check that each recovery host has space for
+     the archive, the retained databases and the rebuilt databases.
 2. Stop every old validator. H is the highest block finalized before the stop.
 3. Snapshot every validator's data volume and one follower's. Keep them read-only.
 4. Run `sqc-node export-checkpoint --max-bytes "$ARCHIVE_MAX_BYTES" DATA NEW_DIR`
-   on one stopped validator. It prints height, block_hash, votes_hash and
-   state_root. NEW_DIR is the archive new nodes join from.
+   on one stopped validator. It prints `height`, `block_hash`, `votes_hash`,
+   `state_root` and `leaf_file_bytes`. NEW_DIR is the archive new nodes join from.
+   Share `leaf_file_bytes` with follower operators so they can set
+   `--checkpoint-max-bytes` at or above that value. For a compressed download,
+   publish its download size and checksum separately.
 5. Bring two followers to H, usually they stand at H-1. Restart that validator's
    node without `--validator` and with `--validator-pubkey-hex GENESIS_KEY`. Do
    not use `--vote-only`: it still signs. As a follower the node has a new
