@@ -107,6 +107,30 @@ func TestExportCheckpointCleansIncompleteOutput(t *testing.T) {
 	}
 }
 
+func TestExportCheckpointPreservesArchiveOnOutputError(t *testing.T) {
+	source, _ := checkpointSource(t)
+	dst := filepath.Join(t.TempDir(), "archive")
+	out, err := os.CreateTemp(t.TempDir(), "output")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cmd := newExportCheckpointCmd()
+	cmd.SetOut(out)
+	if err := cmd.RunE(cmd, []string{source, dst + string(os.PathSeparator)}); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("export with closed output stream = %v, want output error", err)
+	}
+	archive, err := state.OpenSnapshotArchive(dst, state.DefaultMaxSnapshotDiskBytes)
+	if err != nil {
+		t.Fatalf("completed archive is unavailable after the output error: %v", err)
+	}
+	if err := archive.VerifyRoot(); err != nil {
+		t.Fatalf("completed archive is invalid after the output error: %v", err)
+	}
+}
+
 func TestExportCheckpointExpectedPins(t *testing.T) {
 	source, head := checkpointSource(t)
 	blockHash := fmt.Sprintf("%x", head.Hash)
