@@ -77,6 +77,12 @@ refuses that sender's later ones.
 
 ## Recovery
 
+- To re-export a published checkpoint, work from a stopped copy whose
+  committed state is at H. Pass `--expect-height H --expect-block-hash HASH
+  --expect-votes-hash HASH` to `export-checkpoint` with the published pins.
+  The command checks the committed head before creating the archive. Keeping
+  block H in a database that has advanced past H is insufficient because the
+  export reads the current committed state.
 - "authority checkpoint not proven" at start-up: the database holds another
   block H, another certificate, or blocks above H made under the old rules.
   Rebuild it from the archive into empty `chain/` and `state/`:
