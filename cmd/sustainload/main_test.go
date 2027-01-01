@@ -2,6 +2,9 @@ package main
 
 import (
 	"math/big"
+	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -138,5 +141,26 @@ func TestNeedsTopUpWhenBalanceBelowReserve(t *testing.T) {
 	}
 	if needsTopUp(big.NewInt(1000), big.NewInt(1000)) {
 		t.Fatal("balance at the reserve must not request a top-up")
+	}
+}
+
+func TestWritePIDProtectsLiveDriverAndReplacesStaleFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "driver.pid")
+	if err := writePID(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePID(path); err == nil {
+		t.Fatal("accepted a second driver with a live PID")
+	}
+	// No supported platform assigns the largest signed 32-bit PID.
+	if err := os.WriteFile(path, []byte("2147483647\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePID(path); err != nil {
+		t.Fatalf("replace stale PID: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != strconv.Itoa(os.Getpid())+"\n" {
+		t.Fatalf("replaced PID = %q, error = %v", got, err)
 	}
 }

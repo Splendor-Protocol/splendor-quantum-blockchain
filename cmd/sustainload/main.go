@@ -650,7 +650,7 @@ func (d *driver) post(path string, body []byte) (int, string) {
 func writePID(path string) error {
 	if raw, err := os.ReadFile(path); err == nil {
 		if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
-			if err := syscall.Kill(pid, 0); err == nil {
+			if processRunning(pid) {
 				return fmt.Errorf("another sustainload is running (pid %d, %s); stop it first", pid, path)
 			}
 		}
