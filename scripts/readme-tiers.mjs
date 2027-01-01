@@ -1,26 +1,9 @@
 #!/usr/bin/env node
 /**
- * Regenerate the "The tiers" table in readme.md §20 from the tiers themselves.
- *
- *   npm run readme:tiers              rewrite the table in readme.md
- *   npm run readme:tiers -- --check   exit 1 when the committed table is stale
- *   npm run readme:tiers -- --dry-run print the table, write nothing
- *
- * WHY THIS EXISTS
- *
- * The table used to be edited by hand after a roll, so it described the tiers
- * as they were the last time somebody remembered: it said v1.0.11 while every
- * tier ran v1.0.12, and before that it carried a mainnet genesis hash of a
- * chain that had been reset away. A reader who pinned `--genesis-hash` from
- * that table followed a chain that no longer existed.
- *
- * release.mjs calls refreshReadmeTiers() after every VERIFIED rollout, so the
- * table follows the tiers. Everything between the two marker comments is
- * owned by this script; prose around the table stays hand-written.
- *
- * Nothing here is invented. Every live cell is read from the tier's own
- * /status, /block/0 and /idx/v1/health. A tier that does not answer is shown
- * as unreachable at that timestamp, not guessed.
+ * Refresh the dated network evidence independently of the README.
+ * npm run readme:tiers -- --check compares stable fields without writing.
+ * npm run readme:tiers -- --dry-run prints the observed table.
+ * Each network is probed three times to expose mixed deployments.
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -41,7 +24,7 @@ export const TIERS = [
     rpc: 'https://quantum-rpc-devnet.splendor.org',
     explorer: 'https://quantum-devnet-explorer.splendor.org',
     faucet: 'https://quantum-faucet.splendor.org',
-    purpose: 'Sandbox; new releases land here first',
+    purpose: 'Sandbox for candidate builds',
   },
   {
     key: 'test',
@@ -49,7 +32,7 @@ export const TIERS = [
     rpc: 'https://quantum-rpc-testnet.splendor.org',
     explorer: 'https://quantum-testnet-explorer.splendor.org',
     faucet: 'https://quantum-faucet.splendor.org',
-    purpose: "Rehearsal; mainnet's rules plus what mainnet has not adopted yet",
+    purpose: "Release rehearsal",
   },
   {
     key: 'prod',
@@ -57,7 +40,7 @@ export const TIERS = [
     rpc: 'https://quantum-rpc.splendor.org',
     explorer: 'https://quantum-explorer.splendor.org',
     faucet: null,
-    purpose: 'Real balances; promoted images only',
+    purpose: 'Production with real balances',
   },
 ];
 
@@ -70,7 +53,7 @@ const TIMEOUT_MS = 20000;
  * Rows whose value legitimately changes between two honest reads. `--check`
  * ignores them, otherwise a climbing height would make every check fail.
  */
-const VOLATILE_ROWS = new Set(['Height', 'Peers reported']);
+const VOLATILE_ROWS = new Set(['Height', 'Peers reported', 'Head transactions', 'Head certificate', 'Indexer checkpoint']);
 
 const fmtInt = new Intl.NumberFormat('en-US');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -113,7 +96,11 @@ async function observe(tier) {
     getJSON(`${tier.rpc}/block/0`),
     getJSON(`${tier.rpc}/idx/v1/health`),
   ]);
-  return { statuses, genesis, idx };
+  const height = statuses.at(-1)?.height;
+  const block = Number.isSafeInteger(height) ? await getJSON(`${tier.rpc}/block/${height}`) : null;
+  const header = block?.header;
+  const matches = header?.height === height && header?.chain_id === statuses.at(-1)?.chain_id;
+  return { statuses, genesis, idx, header: matches ? header : null };
 }
 
 /** Distinct values of a field across probes, as strings, in first-seen order. */
@@ -135,7 +122,7 @@ function cell(statuses, pick, render = (v) => v) {
   const vals = distinct(statuses, pick);
   if (vals.length === 0) return '—';
   if (vals.length === 1) return vals[0] === '—' ? '—' : render(vals[0]);
-  return `${vals.map((v) => (v === '—' ? '—' : render(v))).join(' / ')} (mixed — see note)`;
+  return `${vals.map((v) => (v === '—' ? '—' : render(v))).join(' / ')} (mixed)`;
 }
 
 /**
@@ -163,18 +150,6 @@ function forkSchedule(forks) {
     .join('; ');
 }
 
-function consensus(s) {
-  const mode = s.consensus_mode ?? '—';
-  if (mode === 'bft') {
-    const valid = s.head_qc_valid === true ? 'certificate valid' : 'certificate INVALID';
-    const votes = s.head_qc_votes != null && s.head_quorum_required != null
-      ? `, ${s.head_qc_votes} of ${s.head_quorum_required} vote${s.head_quorum_required === 1 ? '' : 's'}`
-      : '';
-    return `\`bft\`, ${valid}${votes}`;
-  }
-  return `\`${mode}\``;
-}
-
 function liveRows(observed, when) {
   const rows = [];
   const row = (label, f) => rows.push([label, ...observed.map(f)]);
@@ -198,18 +173,19 @@ function liveRows(observed, when) {
     : latest(o.statuses, (s) => s.height, (v) => fmtInt.format(Number(v)))));
   row('Fork schedule (`/status.forks`)', (o) => (unreachable(o)
     ? dash
-    : cell(o.statuses, (s) => JSON.stringify(s.forks ?? null), (v) => forkSchedule(JSON.parse(v)))));
-  row('Consensus (`/status.consensus_mode`, `head_qc_valid`)', (o) => (unreachable(o)
-    ? dash
-    : cell(o.statuses, (s) => JSON.stringify({
-      consensus_mode: s.consensus_mode ?? null,
-      head_qc_valid: s.head_qc_valid ?? null,
-      head_qc_votes: s.head_qc_votes ?? null,
-      head_quorum_required: s.head_quorum_required ?? null,
-    }), (v) => consensus(JSON.parse(v)))));
-  row('Registered validators (`validator_set_size`)', (o) => (unreachable(o)
-    ? dash
-    : cell(o.statuses, (s) => s.validator_set_size)));
+    : cell(o.statuses, (s) => forkSchedule(s.forks))));
+  row('RPC mode', (o) => (unreachable(o) ? dash : cell(o.statuses, (s) => s.consensus_mode)));
+  row('Voting validators', (o) => (unreachable(o) ? dash : cell(o.statuses, (s) => s.validator_set_size)));
+  row('Voting set source', (o) => (unreachable(o) ? dash : cell(o.statuses, (s) => s.validator_set_source)));
+  row('Voting addresses', (o) => (unreachable(o) ? dash : cell(o.statuses, (s) =>
+    Array.isArray(s.voting_set) ? s.voting_set.map((v) => `\`${v}\``).join('<br>') : null)));
+  row('Head certificate', (o) => (unreachable(o) ? dash : latest(o.statuses, (s) => {
+    if (!s.head_qc_present || s.head_qc_valid == null) return '—';
+    const validity = s.head_qc_valid ? 'valid' : 'invalid';
+    return `${validity}, ${s.head_qc_votes ?? '—'} vote${s.head_qc_votes === 1 ? '' : 's'}, quorum ${s.head_quorum_required ?? '—'}`;
+  })));
+  row('Head transactions', (o) => o.header?.tx_count ?? '—');
+  row('Indexer checkpoint', (o) => o.idx?.checkpoint ?? '—');
   row('Genesis block hash (`/status.genesis_hash`)', (o) => (unreachable(o)
     ? dash
     : cell(o.statuses, (s) => s.genesis_hash, (v) => `\`${v}\``)));
@@ -244,10 +220,8 @@ export async function renderTiersBlock({ now = new Date() } = {}) {
 
   const lines = [
     BEGIN,
-    `Live rows were read from each tier's \`/status\`, \`/block/0\` and`,
-    `\`/idx/v1/health\` at **${when}** by \`npm run readme:tiers\`, which`,
-    `\`npm run deploy\` runs after every verified rollout. Do not edit this table by`,
-    `hand; edit \`scripts/readme-tiers.mjs\` and regenerate.`,
+    `Observed at **${when}** using \`npm run readme:tiers\`. The command reads`,
+    `\`/status\`, \`/block/0\`, the reported head block and \`/idx/v1/health\`.`,
     '',
     `| | ${TIERS.map((t) => t.name).join(' | ')} |`,
     `|---|${TIERS.map(() => '---').join('|')}|`,
@@ -261,7 +235,7 @@ export async function renderTiersBlock({ now = new Date() } = {}) {
 function stable(block) {
   return block
     .split('\n')
-    .filter((line) => !line.startsWith('`/idx/v1/health` at **'))
+    .filter((line) => !line.startsWith('Observed at **'))
     .filter((line) => {
       const label = /^\| ([^|]+?) \|/.exec(line)?.[1]?.trim();
       return !(label && VOLATILE_ROWS.has(label));
@@ -269,13 +243,13 @@ function stable(block) {
     .join('\n');
 }
 
-function splitReadme(text) {
+function splitSnapshot(text) {
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
   const lf = text.split('\r\n').join('\n');
   const start = lf.indexOf(BEGIN);
   const stop = lf.indexOf(END);
   if (start < 0 || stop < 0 || stop < start) {
-    throw new Error(`readme.md has no ${BEGIN} … ${END} block to regenerate`);
+    throw new Error(`docs/NETWORK_STATUS.md has no ${BEGIN} … ${END} block to regenerate`);
   }
   return {
     eol,
@@ -287,35 +261,38 @@ function splitReadme(text) {
 
 /**
  * Rewrite the table in place. Returns true when the file changed.
- * Preserves the file's line endings: readme.md is CRLF, and converting the
- * whole file would turn a ten-line change into a two-thousand-line diff.
+ * Preserve the document's line endings and the surrounding explanation.
  */
 export async function refreshReadmeTiers({ cwd = process.cwd(), dryRun = false, check = false } = {}) {
-  const path = resolve(cwd, 'readme.md');
+  const path = resolve(cwd, 'docs/NETWORK_STATUS.md');
   const text = readFileSync(path, 'utf8');
-  const { eol, before, current, after } = splitReadme(text);
+  const { eol, before, current, after } = splitSnapshot(text);
   const { block, observed, when } = await renderTiersBlock();
 
-  const down = TIERS.filter((_, i) => observed[i].statuses.length === 0).map((t) => t.name);
+  const incomplete = TIERS.filter((_, i) => {
+    const { statuses } = observed[i];
+    return statuses.length !== PROBES || statuses.some((s) =>
+      !s.chain_id || !s.genesis_hash || !s.commit || !Number.isSafeInteger(s.height));
+  }).map((t) => t.name);
 
   if (dryRun) {
     process.stdout.write(block + '\n');
     return current !== block;
   }
+  if (incomplete.length) {
+    throw new Error(`cannot refresh the table: ${incomplete.join(', ')} incomplete or unreachable at ${when}`);
+  }
+  if (block.includes('(mixed)')) {
+    throw new Error('inconsistent network observations, inspect --dry-run before retrying');
+  }
   if (check) {
-    if (down.length) {
-      throw new Error(`cannot check the table: ${down.join(', ')} unreachable at ${when}`);
-    }
     if (stable(current) !== stable(block)) {
-      throw new Error('readme.md §20 is stale — run `npm run readme:tiers` and commit the result');
+      throw new Error('docs/NETWORK_STATUS.md is stale — run `npm run readme:tiers` and commit the result');
     }
     return false;
   }
   if (current === block) return false;
   writeFileSync(path, (before + block + after).split('\n').join(eol));
-  if (down.length) {
-    console.log(`  ! ${down.join(', ')} did not answer; the table says so rather than guessing.`);
-  }
   return true;
 }
 
@@ -326,9 +303,9 @@ if (invokedDirectly) {
   const mode = flags.has('--check') ? 'check' : flags.has('--dry-run') ? 'dry-run' : 'write';
   try {
     const changed = await refreshReadmeTiers({ dryRun: mode === 'dry-run', check: mode === 'check' });
-    if (mode === 'check') console.log('✓ readme.md §20 matches the tiers');
-    else if (mode === 'dry-run') console.log(changed ? '(readme.md would change)' : '(readme.md already matches)');
-    else console.log(changed ? '✓ readme.md §20 regenerated' : '· readme.md §20 already matches the tiers');
+    if (mode === 'check') console.log('✓ docs/NETWORK_STATUS.md matches the tiers');
+    else if (mode === 'dry-run') console.log(changed ? '(docs/NETWORK_STATUS.md would change)' : '(docs/NETWORK_STATUS.md already matches)');
+    else console.log(changed ? '✓ docs/NETWORK_STATUS.md regenerated' : '· docs/NETWORK_STATUS.md already matches the tiers');
   } catch (e) {
     console.error(`✗ ${e.message ?? e}`);
     process.exit(1);

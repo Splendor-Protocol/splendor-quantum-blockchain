@@ -3,8 +3,10 @@
 Replaces the key that sealed block 0 with a new validator set at a checkpoint H.
 No reset: block 0, the genesis document and every block up to H are unchanged.
 
-Every build carries the records of the networks that have switched: devnet
-(H = 6139085) and testnet (H = 7768427). Mainnet has none. A cutover release adds
+The [compiled records](../core/authority/networks.go) cover devnet
+(H = 6,139,085), testnet (H = 7,768,427) and mainnet (H = 5,908,121).
+See the [mainnet evidence](NETWORK_STATUS.md#mainnet-activation-record)
+for the boundary blocks and certificate. A cutover release adds
 one complete, reviewed record to `core/authority/networks.go`: chain id, genesis hash, retired
 genesis validator, H, and block H's hash, state root and certificate hash, plus
 the new public keys. A node started with `--authority-network NAME` refuses to

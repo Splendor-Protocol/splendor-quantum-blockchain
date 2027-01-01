@@ -8,11 +8,10 @@ to register or produce.
 
 ## What you must pin
 
-A follower needs four values. Take none of them from the peer you are about
-to trust without a second source. Immutable mainnet identity (chain id and
-block-0 hash) is also listed in [`NETWORK_MANIFEST.md`](NETWORK_MANIFEST.md).
-The table below and the tier table in
-[readme §20](../readme.md#20-live-networks-and-endpoints) are that source.
+Use a build that includes the [validator authority records](../core/authority/networks.go).
+Confirm the four pins below with an independent operator before trusting
+a peer. The [network manifest](NETWORK_MANIFEST.md) lists chain identities
+and the [status snapshot](NETWORK_STATUS.md) records observed builds.
 
 | Variable | Flag | What it is |
 | --- | --- | --- |
@@ -30,27 +29,25 @@ any allocation it likes unless the document hash is pinned. Pin both.
 mainnet runs: it names a different fork list and different allocations.
 Do not derive `GENESIS_DOC_HASH` from it.
 
-### Observed public pins (2026-09-10)
+### Observed public pins (2027-01-02 IST)
 
-Read from the public endpoints on 2026-09-10, node image `sqc-node:v1.0.12`
-(commit `a3964a4`) on both tiers. Heights climb; nothing else here should
-change without a reset, and every tier has been reset before. Re-derive
-before use (next section). If a value differs from this table, stop and
-ask; do not follow.
+These observations are from the public RPCs on January 2, 2027 (IST).
+Mainnet's commit matches v1.6.1 and testnet's matches v1.6.0. Re-derive
+each value and confirm it independently. A peer can rotate its identity
+or adopt a new fork schedule while keeping the same block 0.
 
 | | Mainnet | Testnet |
 | --- | --- | --- |
 | Chain id | `splendor-quantum-1` | `splendor-quantum-testnet-1` |
 | Bootnode (`--peer`) | `https://quantum-rpc.splendor.org` | `https://quantum-rpc-testnet.splendor.org` |
 | Block-0 hash | `d865193d3bd88fb4446626940e63b5658275342a0153638079cf9e962332a257` | `324d7f561493ae6d08062288cb99adfbb3f83297d352b783f611171251a1289f` |
-| Genesis document hash | re-minted 2026-09-21 — obtain from ops | `c7930eb20b110fd3dc261911b14cb7042c9b3352a151e7ed0f12b0d7ecfb6281` |
-| Bootnode identity, SHA3-256 of `node_pubkey` | `442e905612311035b942f3362ea9d4efa632c1d2581d36356afd2f281afacf7e` | `09f44c419a48c70579b1a532c60e5786ecacf4de76e606d1901dfaf21e9745a9` |
+| Genesis document hash | `2ac8e546c7857734ee6d2dc7cd5a0a0f82876230a76cafaccd0cafebc01dc38c` | `a184b4a25a5a51626b2c76d21a271951a76b8de9feb3b3624956e5854df4c25f` |
+| Bootnode identity, SHA3-256 of `node_pubkey` | `57e9285822b8a15324bb1ed5c4275a557550351ffb50bae4b14e8f9453c21cd0` | `90e9e6bdb99bd4e0fb248c942d77d4de4d4ff5e7823f098fa97c3d28e81cfeba` |
 
-The identity fingerprint is the tier's genesis validator address in readme
-§20: on the public tiers the node identity key is the validator key.
-
-Devnet is two chains behind one hostname (readme §20). Do not follow it
-from this guide.
+The peer fingerprint identifies the transport endpoint. Obtain the full
+key for `--peer-pin` from that endpoint and compare its fingerprint with
+the independently confirmed value. The voting key is listed separately in
+the [authority record](../core/authority/networks.go).
 
 ## Derive and cross-check
 
@@ -122,6 +119,7 @@ hold that same document locally. Do not use `--trust-peer-genesis`.
   --rpc-addr 127.0.0.1:8080 \
   --metrics-addr 127.0.0.1:9100 \
   --chain-id "$SQC_CHAIN_ID" \
+  --authority-network mainnet \
   --genesis /etc/sqc/genesis.json \
   --genesis-hash "$GENESIS_BLOCK_HASH" \
   --genesis-doc-hash "$GENESIS_DOC_HASH" \
@@ -131,7 +129,7 @@ hold that same document locally. Do not use `--trust-peer-genesis`.
   --log-level info
 ```
 
-Omit `--genesis` if `/etc/sqc/genesis.json` is not present. The `--peer-pin`
+Use `--authority-network testnet` for testnet. Omit `--genesis` if `/etc/sqc/genesis.json` is not present. The `--peer-pin`
 URL must name the same endpoint as `--peer`: the node canonicalises both
 (lower-cases scheme and host, drops a default port and a trailing slash)
 but `http://` and `https://` remain different pins. `--metrics-addr`
@@ -256,9 +254,10 @@ and the hashes.
    Applied genesis allocations allocations=... genesis_doc_hash=...
    ```
 
-   A follower does not store block 0: `/block/0` is 404 and
-   `/status.genesis_hash` is absent (the key is omitted) on it. Read those
-   from the bootnode, not from your node.
+   A checkpoint follower can lack block 0. In that case use an archival
+   node for `/block/0` and compare against the configured genesis pin.
+   Confirm the [authority checkpoint](VALIDATOR_AUTHORITY_SWITCH.md#recovery)
+   before accepting blocks above the switch.
 2. `chain_id` is the pinned one and the height climbs:
 
    ```bash
@@ -291,7 +290,7 @@ and the hashes.
 
 ### Start-up is single-shot
 
-The node fetches the pinned block 0 and the genesis document once, shortly
+During a fresh replay the node fetches the pinned block 0 and the genesis document once, shortly
 after start, and does not retry. Started while the bootnode is unreachable,
 it logs `no peer served a genesis block matching the pinned hash` or
 `genesis bootstrap from peer failed` once, stays up, and never syncs.
@@ -314,9 +313,9 @@ Restart it. The unit's `ExecStartPre` reachability wait exists for this.
   own identity, generated in the data dir. Encrypt it with
   `--node-key-pass-file` (a mode-0600 file) if the box has other users.
 
-Full replay from block 0 runs at a few blocks per second; a 140,000-block
+For a historical performance example, a 140,000-block
 chain takes hours. Verified 2026-09-10 (twice): a fresh follower started
-with the mainnet values above synced 546–600 blocks in 100 s over the
+with the pins in effect at that time synced 546–600 blocks in 100 s over the
 public endpoint, and a restart against the same `--data-dir` logged
 `Chain identity adopted from existing blocks from_height=546` and resumed
 from there.
@@ -347,9 +346,11 @@ For a consensus upgrade, install the agreed future fork schedule on every
 validator and follower. On the first restart with the extended document, use
 `--allow-fork-extension` and its independently verified `--genesis-doc-hash`.
 Keep the original `--genesis-hash` and data directory. The node accepts new
-entries above its own committed height. A follower that misses the receipt-root
-upgrade stops at the last compatible block and can catch up after updating.
-Before crediting deposits, check that the follower is advancing and matches a
-trusted mainnet block hash at the same recent height.
+entries above its own committed height. If a missing activation is at or
+below the local head, the extension flag cannot add it retroactively. Keep
+the old directory intact. Follow the [checkpoint recovery procedure](VALIDATOR_AUTHORITY_SWITCH.md#recovery)
+in a separate directory with the complete schedule and independently
+confirmed pins. Before crediting deposits, verify that the follower advances
+and matches a trusted mainnet block hash and state root at a shared height.
 
 API inventory: [`RPC_API.md`](RPC_API.md).
