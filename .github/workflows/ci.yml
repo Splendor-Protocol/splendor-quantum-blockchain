@@ -148,7 +148,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Test durable files, journals and snapshots
-        run: go test -count=1 -p 4 ./core/persist/... ./core/crypto ./core/state ./core/block ./consensus ./core/mempool ./rpc ./x402 ./cmd/netbench ./cmd/sustainload ./internal/sqpl ./cmd/sqpl-gateway
+        run: go test -count=1 -p 4 ./core/persist/... ./core/crypto ./core/state ./core/block ./consensus ./core/mempool ./rpc ./x402 ./cmd/netbench ./cmd/sustainload ./internal/sqpl ./cmd/sqpl-gateway ./bridge
 
   wasm-drift:
     name: signer WASM matches its source
