@@ -124,8 +124,10 @@ func TestManifestAndProofBytesAreCounted(t *testing.T) {
 		t.Fatalf("total bytes %.0f should exceed useful bytes %.0f because the manifest never increases rank",
 			res.avgBytesTotal, res.avgBytesUseful)
 	}
-	if res.avgAuthTime == 0 {
-		t.Fatal("auth time was not measured")
+	// A fast proof can finish within one clock tick. Count the timed
+	// operations instead of requiring a nonzero elapsed time.
+	if res.authSamples != 3*4 || res.avgAuthTime < 0 {
+		t.Fatalf("authentication samples = %d, average time = %v", res.authSamples, res.avgAuthTime)
 	}
 }
 

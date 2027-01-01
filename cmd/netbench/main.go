@@ -115,6 +115,7 @@ type trialResult struct {
 	avgBytesTotal    float64
 	avgBytesUseful   float64
 	avgManifestBytes float64
+	authSamples      int
 	avgAuthTime      time.Duration
 	avgDecodeTime    time.Duration
 }
@@ -192,6 +193,7 @@ func runTrialsScenario(codec coding.Codec, sourceCount, symbolSize int, lossPct,
 		totalBytesTotal    int64
 		totalBytesUseful   int64
 		totalManifestBytes int64
+		authSamples        int
 		totalAuthTime      time.Duration
 		totalDecodeTime    time.Duration
 		recovered          int
@@ -258,6 +260,7 @@ func runTrialsScenario(codec coding.Codec, sourceCount, symbolSize int, lossPct,
 		bytesUseful := int64(0)
 		symbolsUsed := 0
 		var authCPU, decodeCPU time.Duration
+		measured := 0
 		corrupted := false
 
 		for gen := 0; gen < endpoint.generations(); gen++ {
@@ -296,6 +299,7 @@ func runTrialsScenario(codec coding.Codec, sourceCount, symbolSize int, lossPct,
 				start := time.Now()
 				increased, err := endpoint.absorb(gen, proof)
 				authCPU += time.Since(start)
+				measured++
 				if errors.Is(err, objects.ErrUnauthenticatedSymbol) {
 					rejectedAuth++
 					continue
@@ -321,6 +325,7 @@ func runTrialsScenario(codec coding.Codec, sourceCount, symbolSize int, lossPct,
 		}
 		totalDecodeTime += decodeCPU
 		totalAuthTime += authCPU
+		authSamples += measured
 		totalSymbolsUsed += symbolsUsed
 		totalBytesTotal += bytesTotal
 		totalBytesUseful += bytesUseful
@@ -334,6 +339,7 @@ func runTrialsScenario(codec coding.Codec, sourceCount, symbolSize int, lossPct,
 		res.avgBytesTotal = float64(totalBytesTotal) / float64(recovered)
 		res.avgBytesUseful = float64(totalBytesUseful) / float64(recovered)
 		res.avgManifestBytes = float64(totalManifestBytes) / float64(recovered)
+		res.authSamples = authSamples
 		res.avgAuthTime = totalAuthTime / time.Duration(recovered)
 		res.avgDecodeTime = totalDecodeTime / time.Duration(recovered)
 	}
