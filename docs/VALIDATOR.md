@@ -1,26 +1,23 @@
 # Validator lifecycle
 
-> **Public admission has not launched.**
-> Do not register on live mainnet.
-> The chain does not enforce that. `validators_v1` and `multi_validator`
-> are active on all three public tiers (observed 2026-09-10: mainnet and
-> testnet since height 1, devnet since 74,075), so the router accepts a
-> 2,500 SPLD `register` on each today. Closed means no signed release
-> pins, no supported join path, and no promise that today's state
-> survives a reset. Every tier has been reset before.
-> This page documents the current CLI and the 2,500 SPLD registry.
-> Rehearse only on a scratch chain. Do not treat this as an invitation
-> to join production.
+Public validator onboarding is closed. The published networks use fixed
+voting sets above their [authority checkpoints](VALIDATOR_AUTHORITY_SWITCH.md).
+The [status snapshot](NETWORK_STATUS.md) shows one voting key on mainnet
+and four on devnet. Registration records a bond. Only the compiled
+replacement set can approve or revoke registrations after a switch, and
+registration grants no voting rights there. Use the examples below on a
+local rehearsal chain.
 
 The protocol rule is one bond, no tiers. Under `validators_v1` alone anyone
 who can fund **2,500 SPLD** can `register`. Once a tier schedules
 `validators_admission_v1`, `register` is accepted only from the block's own
-producer (the genesis validator enrolling itself) or from an address an
-active validator has `approve`d; everyone else gets a failed receipt and
-keeps the bond. See [`modules/validators.md`](modules/validators.md#admission-validators_admission_v1).
+producer or an approved address. Other callers receive a failed receipt
+and keep the bond. See [`modules/validators.md`](modules/validators.md#admission-validators_admission_v1).
 The bond locks existing native supply. It does not mint SPLD. After
 `unregister`, the bond returns at `finalize_exit` once **32 blocks** have
 passed.
+
+For two-key approvals see the [authorization paper](VALIDATOR_AUTHORIZATION.md).
 
 Authoritative module table: [`modules/validators.md`](modules/validators.md).
 
@@ -119,7 +116,7 @@ FEE=100000000000000000     # 0.1 SPLD; see the note on fees below
   --wait --require-success
 
 # approve / revoke — validators_admission_v1 only; the signer must be an
-# ACTIVE validator. Run approve from the tier's validator BEFORE a joiner
+# ACTIVE validator on this rehearsal chain. Run approve from the tier's validator BEFORE a joiner
 # submits register, or the joiner's register fails with "not approved".
 ./sqc-modcall write \
   --node "$NODE" --wallet "$WALLET" --pass-file "$PASS" --chain-id "$CHAIN_ID" \
@@ -211,7 +208,8 @@ curl -s -X POST "$NODE/call" -H 'Content-Type: application/json' \
 | Field | What it actually says |
 | --- | --- |
 | `local_validator` | Address of this process's wallet key when `--validator` loaded one; on a full node given `--validator-pubkey-hex`, the pinned key's address instead. Absent otherwise |
-| `validator_set_size` | `ListActive()` count |
+| `validator_set_size` | Effective voting set size at the reported height |
+| `validator_set_source`, `voting_set` | Source and addresses of the effective set when reported. After a switch the source is `authority_amendment`. |
 | `multi_validator` | Schedule bit: whether the rule is active at the head. Not a QC. |
 | `consensus_mode` | Engine this process is running: `follower`, `single`, or `bft` |
 | `head_qc_present` | Head block carries a certificate |
@@ -221,7 +219,7 @@ curl -s -X POST "$NODE/call" -H 'Content-Type: application/json' \
 | `validator_set_height` | Height the set was taken from |
 | `head_qc_reason` | Present only when the head QC is not valid |
 
-A producing validator on a `multi_validator` chain should show
+On a rehearsal chain using the registry, a producing validator should show
 `consensus_mode` of `bft`, `status` `active` at `/validators/{addr}`, and
 a head whose `head_qc_valid` is true with this address among the votes
 once it has been selected and a QC formed. `joined_height` is when the

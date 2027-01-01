@@ -1,51 +1,40 @@
 # Network identity manifest
 
-This file separates **immutable genesis identity** from the **mutable fork
-schedule**. It records only values that are already independently verified
-in-repo. Fields a public join still needs, but which this branch does not
-publish as a release pin, are listed as required and unpublished.
+The compiled chain ID and block-0 hash identify the network. An operator
+also needs the current genesis document, fork schedule and peer identity.
+Those values can change while the chain keeps the same history.
 
 Follower start: [`RPC_NODE.md`](RPC_NODE.md). API field names:
 [`RPC_API.md`](RPC_API.md).
 
 ## Immutable genesis (verified)
 
-These identify the current pre-public mainnet. They change only on a
-reset. Update them through a verified network-identity decision, not by
-copying whatever an untrusted peer says.
+The compiled [authority records](../core/authority/networks.go) bind each
+chain ID to its block-0 hash. Use the [observed network status](NETWORK_STATUS.md)
+to compare a live endpoint with these identities.
 
-| Field | Value | Source |
+| Network | Chain ID | Block 0 (`--genesis-hash`) |
 | --- | --- | --- |
-| Chain id | `splendor-quantum-1` | `/status.chain_id`; readme §20 |
-| Genesis block hash (`--genesis-hash`) | `d865193d3bd88fb4446626940e63b5658275342a0153638079cf9e962332a257` | `/status.genesis_hash` on a node that stores block 0; readme §20 |
+| Mainnet | `splendor-quantum-1` | `d865193d3bd88fb4446626940e63b5658275342a0153638079cf9e962332a257` |
+| Testnet | `splendor-quantum-testnet-1` | `324d7f561493ae6d08062288cb99adfbb3f83297d352b783f611171251a1289f` |
+| Devnet | `splendor-quantum-devnet-1` | `7eebab40716e1f884a331b8902ee99d447ff4f98c8479d56a7e0f1a94c7ac04c` |
 
-Genesis **document** hashing and block-zero hashing are different
-operations. This table pins block 0's header only.
+The genesis document includes the fork schedule. Use the independently
+confirmed document for the intended network. The repository template
+`genesis-production.json` is for local setup.
 
-Testnet's chain id (`splendor-quantum-testnet-1`) and block-0 hash live in
-readme §20. They are a different chain. Devnet is not a join target for
-this guide.
+## Operator inputs
 
-`genesis-production.json` in this repository is **not** mainnet's
-document. Do not derive any pin from it.
+See the [dated observations](RPC_NODE.md#observed-public-pins-2027-01-02-ist)
+and re-derive them before use. Confirm the document and peer identity
+with a separate trusted source.
 
-## Required, not release-pinned
-
-A verifying follower also needs the values below. This manifest does
-**not** pin them as release identity. Dated values **observed** from the
-public endpoints (and re-derived on 2026-09-10 by hashing the served
-document and fingerprinting the served `node_pubkey`) are in
-[`RPC_NODE.md` § Observed public pins](RPC_NODE.md#observed-public-pins-2026-09-10).
-An observation is not a signed release manifest: cross-check it against a
-second source as that page describes, and re-derive before every use. Do
-not invent a value here.
-
-| Field | Flag / check | Status |
-| --- | --- | --- |
-| Genesis document hash | `--genesis-doc-hash` (`sqc-node genesis-hash <file>`) | Observed (mainnet `4ff37194…`, testnet `c7930eb2…`), not release-signed. The live document is not the repo template |
-| Bootnode URL | `--peer` | The tier RPC hostnames in readme §20 are what the observed pins were read from; whether they remain the public bootstrap endpoints is an operator/release decision |
-| Bootnode identity hex | `--peer-pin URL=HEX` | Observed: on the public tiers the ML-DSA-65 `node_pubkey` (hex on the flag; base64 on `/p2p/identity`) hashes to the tier's genesis validator address. Not release-signed |
-| Image digest | container/runtime pin | `/status.image_tag` and `commit` name a build (`v1.0.12` / `a3964a4` observed 2026-09-10); a content digest is not recorded in this tree |
+| Input | Flag or check |
+| --- | --- |
+| Genesis document hash | `--genesis-doc-hash` from `sqc-node genesis-hash <file>` |
+| Peer URL and identity | `--peer` and `--peer-pin URL=HEX` using the ML-DSA-65 key served by `/p2p/identity` |
+| Release commit | Compare `/status.commit` with the release tag. Verify a container digest separately. |
+| Authority record | `--authority-network mainnet`, `testnet` or `devnet` for the matching chain |
 
 `--require-peer-pins` refuses trust-on-first-use once the identity hex is
 known. Do not use `--trust-peer-genesis` for a mainnet join.
@@ -58,7 +47,7 @@ disagree about an activation height do not fail at start-up — they split
 at that height.
 
 Read the schedule from `/status.forks` on an independently verified RPC
-(readme §20 snapshots it). Do not copy a schedule from
+(see the [status snapshot](NETWORK_STATUS.md)). Do not copy a schedule from
 `genesis-production.json`. Adopting a new fork on an existing chain is
 `--allow-fork-extension` and is a network-wide decision, not a join-time
 pin.

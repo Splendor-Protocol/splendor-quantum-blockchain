@@ -12,6 +12,15 @@ The bond is a lock of existing native supply. It does not mint SPLD. After
 passed. `validators_v1` alone required only that bond. Once
 `validators_admission_v1` is scheduled, `register` is approval/producer-based.
 
+## Published networks
+
+Above an [authority checkpoint](../VALIDATOR_AUTHORITY_SWITCH.md), only
+the replacement set can approve or revoke registrations. The retired
+genesis key cannot register or be approved. Registry changes leave the
+voting set fixed. The registry-based producer rules below describe chains
+without an amendment. When `auth_policy_admission_v1` is active, approvals
+and revocations also require the [two-key proof](auth_policy.md).
+
 ## Writes
 
 All are `TxCall` to the module router, gated by `validators_v1`
@@ -26,7 +35,7 @@ All are `TxCall` to the module router, gated by `validators_v1`
 | `revoke` | an active validator | Withdraws that approval; does not touch an existing registration |
 
 `register` params: `{ "pubkey": "<hex or base64 ML-DSA-65 public key>" }`.
-`approve` / `revoke` params: `{ "address": "SQ:…" }`.
+Before two-key enforcement, `approve` / `revoke` params: `{ "address": "SQ:…" }`.
 
 ## Admission (`validators_admission_v1`)
 

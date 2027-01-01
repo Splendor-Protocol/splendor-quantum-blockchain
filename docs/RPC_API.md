@@ -102,9 +102,8 @@ Those names are not routed native modules.
 Shapes below use the real field names from `rpc/server.go` and the
 block/tx/receipt types, checked against the public mainnet RPC on
 2026-09-10. 32-byte arrays are shortened to `[186, 116, …]`; base64
-strings to `"gJgu…"`. `/status.genesis_hash` is hex. A follower does not
-store block 0, so `/block/0` is 404 on it — read that from a node that has
-the block (a producer, or the published RPC).
+strings to `"gJgu…"`. `/status.genesis_hash` is hex. A checkpoint follower may lack
+block 0. In that case use an archival RPC for `/block/0`.
 
 ### `GET /status`
 
@@ -141,8 +140,9 @@ GET /status
 }
 ```
 
-`forks` is the mainnet schedule observed 2026-09-10 and is omitted on a
-chain that schedules none. `min_fee` is the pool's current floor: `1000`
+The example is historical. For current builds and schedules see the
+[network status snapshot](NETWORK_STATUS.md). A chain with no scheduled
+forks omits `forks`. `min_fee` is the pool's current floor: `1000`
 units on the public tiers (none schedules `min_fee_v1`), raised by the
 congestion multiplier as the pool fills. `genesis_hash` is omitted when
 this node has no block 0. `local_validator` appears when the process
@@ -339,6 +339,8 @@ This API does not expose Ethereum `finalized` / `safe` tags. What
 | `head_qc_valid` | That certificate verifies against the committed validator set |
 | `head_qc_votes` | Vote count on the head QC |
 | `head_quorum_required` | Votes required for quorum |
+| `validator_set_size` | Number of voting validators at the reported height |
+| `validator_set_source`, `voting_set` | Source and addresses of the effective set when reported, including the replacement keys after an authority switch |
 | `validator_set_height` | Height the set was taken from |
 | `head_qc_reason` | Set only when the head QC is not valid |
 
