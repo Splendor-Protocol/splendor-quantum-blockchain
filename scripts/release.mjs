@@ -153,8 +153,8 @@ if (!bumpOrVersion || !tierArg) {
   A bump on a commit that is already released promotes that release instead of
   cutting a new one, so the same commit never gets two versions.
 
-  The readme.md §20 tier table is NOT touched by a release: refresh it by
-  hand with \`npm run readme:tiers\` when you want the README to match.`);
+  The docs/NETWORK_STATUS.md snapshot is refreshed manually. Run
+  \`npm run readme:tiers\` to update the observed network data.`);
   process.exit(64);
 }
 if (!(tierArg in TIERS)) {
