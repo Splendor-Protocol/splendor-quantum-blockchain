@@ -22,6 +22,11 @@ func newVerifyFixture(t *testing.T, payerPub *qcrypto.PublicKey, payerPriv *qcry
 	if err != nil {
 		t.Fatalf("statedb: %v", err)
 	}
+	t.Cleanup(func() {
+		if err := sdb.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	payer := qcrypto.DeriveAddress(payerPub)
 	acc := types.NewAccount(payer)
 	acc.AddBalance(big.NewInt(1_000_000))

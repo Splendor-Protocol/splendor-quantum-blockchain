@@ -82,7 +82,8 @@ func fundedMempool(t *testing.T) (*Mempool, *state.StateDB, qcrypto.Address, *qc
 
 // A resubmitted (from, nonce) must be rejected so it can't pile up and hit the cap.
 func TestDuplicateNonceRejected(t *testing.T) {
-	m, _, from, priv := fundedMempool(t)
+	m, sdb, from, priv := fundedMempool(t)
+	defer closeState(t, sdb)
 	var to qcrypto.Address
 	for i := range to {
 		to[i] = 0x55
@@ -106,6 +107,7 @@ func TestDuplicateNonceRejected(t *testing.T) {
 // PruneStale must drop a pending tx once the sender's committed nonce passes it.
 func TestPruneStale(t *testing.T) {
 	m, sdb, from, priv := fundedMempool(t)
+	defer closeState(t, sdb)
 	var to qcrypto.Address
 	for i := range to {
 		to[i] = 0x55

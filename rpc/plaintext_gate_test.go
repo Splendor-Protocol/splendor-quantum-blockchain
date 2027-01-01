@@ -5,21 +5,12 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/mempool"
-	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 )
 
 func plaintextTestServer(t *testing.T, allowPlaintext bool) *Server {
 	t.Helper()
-	sdb, err := state.NewStateDB(t.TempDir())
-	if err != nil {
-		t.Fatalf("statedb: %v", err)
-	}
-	ex, err := block.NewExecutor(sdb, t.TempDir())
-	if err != nil {
-		t.Fatalf("executor: %v", err)
-	}
+	sdb, ex := openTestStores(t)
 	return New(Config{
 		ListenAddr:        ":0",
 		AuthToken:         "token",

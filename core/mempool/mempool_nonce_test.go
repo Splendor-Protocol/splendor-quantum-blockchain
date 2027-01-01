@@ -16,6 +16,7 @@ import (
 // only PruneStale will ever remove, while telling the sender it was accepted.
 func TestAddRejectsNonceBelowCommitted(t *testing.T) {
 	m, sdb, from, priv := fundedMempool(t)
+	defer closeState(t, sdb)
 	acc, _ := sdb.GetAccount(from)
 	acc.Nonce = 207
 	sdb.SetAccount(acc)

@@ -11,10 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
 	qcrypto "github.com/splendor-protocol/splendor-quantum-blockchain/core/crypto"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/mempool"
-	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/network"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/x402"
@@ -85,14 +83,7 @@ func TestAllowPrivatePeersToggle(t *testing.T) {
 
 func newTestServer(t *testing.T, authToken string) *Server {
 	t.Helper()
-	sdb, err := state.NewStateDB(t.TempDir())
-	if err != nil {
-		t.Fatalf("statedb: %v", err)
-	}
-	ex, err := block.NewExecutor(sdb, t.TempDir())
-	if err != nil {
-		t.Fatalf("executor: %v", err)
-	}
+	sdb, ex := openTestStores(t)
 	pool := mempool.New(100, sdb)
 	return New(Config{
 		ListenAddr: ":0",
