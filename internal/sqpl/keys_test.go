@@ -34,9 +34,7 @@ func TestKeyConfigAndRotation(t *testing.T) {
 	if err != nil || len(keys) != 1 || keys[0] != first {
 		t.Fatal("failed to load the generated private key")
 	}
-	if err := os.Chmod(path, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	makePublic(t, path)
 	if _, err := ReadGatewayKeyFile(path); err == nil {
 		t.Fatal("permissive private key file passed validation")
 	}
@@ -116,5 +114,21 @@ func TestReplayStoreRejectsMalformedState(t *testing.T) {
 	if replay, err := OpenReplayStore(path, 1); err == nil {
 		_ = replay.Close()
 		t.Fatal("malformed replay store opened")
+	}
+}
+
+func TestReplayStoreRefusesPublicDirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "replay")
+	store, err := OpenReplayStore(path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	makePublic(t, path)
+	if store, err := OpenReplayStore(path, 1); err == nil {
+		_ = store.Close()
+		t.Fatal("accepted a replay store with public access")
 	}
 }
