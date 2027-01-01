@@ -41,17 +41,32 @@ func fundedTransfer(t *testing.T, sdb *state.StateDB, nonce uint64) *types.Trans
 	return tx
 }
 
-func relayServer(t *testing.T, relay func(*types.Transaction)) (*Server, *state.StateDB) {
+func openTestStores(t *testing.T) (*state.StateDB, *block.Executor) {
 	t.Helper()
 	sdb, err := state.NewStateDB(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := sdb.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	ex, err := block.NewExecutor(sdb, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ex.Close(); sdb.Close() })
+	t.Cleanup(func() {
+		if err := ex.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return sdb, ex
+}
+
+func relayServer(t *testing.T, relay func(*types.Transaction)) (*Server, *state.StateDB) {
+	t.Helper()
+	sdb, ex := openTestStores(t)
 	pool := mempool.New(100, sdb)
 	return New(Config{ListenAddr: ":0", RelayTx: relay}, sdb, ex, pool, nil, nil), sdb
 }

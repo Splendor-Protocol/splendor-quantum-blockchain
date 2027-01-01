@@ -33,15 +33,19 @@ func OpenReplayStore(path string, capacity int) (*ReplayStore, error) {
 	if path == "" || capacity <= 0 || capacity > 1000000 {
 		return nil, errors.New("replay store requires a path and a capacity of 1–1000000")
 	}
-	if err := os.MkdirAll(path, 0o700); err != nil {
+	if err := createReplayDirectory(path); err != nil {
 		return nil, err
 	}
-	stat, err := os.Stat(path)
+	dir, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	if !stat.IsDir() || stat.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("replay store requires a private directory")
+	stat, err := dir.Stat()
+	if err == nil && (!stat.IsDir() || !privateStorage(dir, stat)) {
+		err = errors.New("replay store requires a private directory")
+	}
+	if err := errors.Join(err, dir.Close()); err != nil {
+		return nil, err
 	}
 	db, err := leveldb.OpenFile(path, &opt.Options{Strict: opt.StrictAll})
 	if err != nil {

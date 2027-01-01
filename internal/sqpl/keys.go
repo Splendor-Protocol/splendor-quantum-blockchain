@@ -63,7 +63,7 @@ func GenerateGatewayKey(id uint8, expiresAt time.Time, name string) (GatewayKey,
 }
 
 func WriteGatewayKeyFile(path string, key GatewayKey) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := createPrivateKeyFile(path)
 	if err != nil {
 		return err
 	}
@@ -80,7 +80,7 @@ func ReadGatewayKeyFile(path string) ([]GatewayKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !stat.Mode().IsRegular() || stat.Mode().Perm()&0o077 != 0 || stat.Size() > 64<<10 {
+	if !stat.Mode().IsRegular() || !privateStorage(f, stat) || stat.Size() > 64<<10 {
 		return nil, errors.New("key file must be a private regular file of at most 64 KiB")
 	}
 	decoder := json.NewDecoder(io.LimitReader(f, 64<<10))

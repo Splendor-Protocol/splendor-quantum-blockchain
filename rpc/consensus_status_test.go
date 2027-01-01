@@ -6,10 +6,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/forks"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/mempool"
-	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
 
@@ -73,14 +71,7 @@ func TestStatusReportsConsensusEngineAndHeadCertificate(t *testing.T) {
 // construction: a producer that moves from the single path to BFT at the
 // activation height must be reported as bft from then on, without a restart.
 func TestStatusConsensusModeIsReadLive(t *testing.T) {
-	sdb, err := state.NewStateDB(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ex, err := block.NewExecutor(sdb, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	sdb, ex := openTestStores(t)
 	mode := ConsensusModeSingle
 	s := New(Config{
 		ListenAddr:    ":0",
