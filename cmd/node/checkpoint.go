@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/block"
+	"github.com/splendor-protocol/splendor-quantum-blockchain/core/persist"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/state"
 	"github.com/splendor-protocol/splendor-quantum-blockchain/core/types"
 )
@@ -110,6 +111,11 @@ func newExportCheckpointCmd() *cobra.Command {
 		}
 		if err := d.VerifyRoot(); err != nil {
 			return err
+		}
+		// The archive files are durable inside the directory. Persist the
+		// new directory entry as well before reporting a completed export.
+		if err := persist.SyncDir(filepath.Dir(filepath.Clean(d.Dir()))); err != nil {
+			return fmt.Errorf("sync checkpoint output parent: %w", err)
 		}
 		complete = true
 		_, err = fmt.Fprintf(cmd.OutOrStdout(), "height=%d block_hash=%x votes_hash=%x state_root=%x leaf_file_bytes=%d\n",
